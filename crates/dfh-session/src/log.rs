@@ -56,22 +56,24 @@ impl Session {
     }
 
     pub fn attach(session_dir: &Path, data: Value) -> Result<Session> {
+        // before anything is moved or truncated: a renamed folder would have its seals written under a wrong id
+        let id = writable_session_id(session_dir)?;
         let log_path = session_dir.join(LOG);
         let file = OpenOptions::new().read(true).append(true).open(&log_path).map_err(io(&log_path))?;
         lock(&file, session_dir)?;
         let mut bytes = Vec::new();
         (&file).read_to_end(&mut bytes).map_err(io(&log_path))?;
-        let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |pos| pos + 1);
-        let fragment = bytes.split_off(complete);
-        let stored = parse_lines(&bytes, &log_path)?;
+        let (lines, fragment) = split_log(&bytes);
+        let complete = bytes.len() - fragment.len();
+        let stored = parse_lines(&lines, &log_path)?;
         let fragment_info = if fragment.is_empty() {
             None
         } else {
-            let sha = hex::encode(Sha256::digest(&fragment));
+            let sha = hex::encode(Sha256::digest(fragment));
             let dir = session_dir.join("fragments");
             std::fs::create_dir_all(&dir).map_err(io(&dir))?;
             let target = dir.join(&sha);
-            std::fs::write(&target, &fragment).map_err(io(&target))?;
+            std::fs::write(&target, fragment).map_err(io(&target))?;
             File::open(&target).and_then(|f| f.sync_all()).map_err(io(&target))?;
             // the fragment is the only copy of those bytes once the log is truncated
             File::open(&dir).and_then(|f| f.sync_all()).map_err(io(&dir))?;
@@ -80,17 +82,12 @@ impl Session {
             file.sync_all().map_err(io(&log_path))?;
             Some((fragment.len(), sha))
         };
-        let id = session_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.split_once('_'))
-            .map(|(_, id)| id.to_string())
-            .ok_or_else(|| SessionError::Malformed(format!("{} is not a session directory", session_dir.display())))?;
         let mut session = Session::new(id, session_dir.to_path_buf(), file, stored, complete as u64);
+        // `resume` starts the new attachment's clock, so `recovered`, timed by that clock, must come after it
+        session.append(EntryType::Resume, data)?;
         if let Some((size, sha256)) = fragment_info {
             session.append(EntryType::Recovered, json!({"size": size, "sha256": sha256}))?;
         }
-        session.append(EntryType::Resume, data)?;
         Ok(session)
     }
 
@@ -218,15 +215,32 @@ fn make_private_dir(dir: &Path) -> Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(io(dir))
 }
 
-fn parse_lines(complete: &[u8], path: &Path) -> Result<Vec<(Entry, Hash)>> {
-    let text = std::str::from_utf8(complete)
-        .map_err(|error| SessionError::Malformed(format!("{} is not UTF-8: {error}", path.display())))?;
-    text.lines()
+/// The complete lines of a log and the fragment after them. A line is what lies between two `\n`, byte for byte
+/// (a `\r` or nothing at all included); the bytes after the last `\n` are no line. Writer, sealer and verifier all
+/// count and hash the lines this gives.
+pub(crate) fn split_log(bytes: &[u8]) -> (Vec<&[u8]>, &[u8]) {
+    let mut lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    // split always yields a last piece: empty when the log ends with "\n", else the fragment
+    let fragment = lines.pop().unwrap_or_default();
+    (lines, fragment)
+}
+
+fn parse_lines(lines: &[&[u8]], path: &Path) -> Result<Vec<(Entry, Hash)>> {
+    lines
+        .iter()
         .enumerate()
-        .map(|(number, line)| {
-            let entry = Entry::from_line(line)
-                .map_err(|error| SessionError::Malformed(format!("{} line {}: {error}", path.display(), number + 1)))?;
-            Ok((entry, merkle::leaf_hash(line.as_bytes())))
+        .map(|(index, raw)| {
+            let number = index + 1;
+            let text = std::str::from_utf8(raw)
+                .map_err(|_| SessionError::Malformed(format!("{} line {number} is not UTF-8", path.display())))?;
+            let entry = Entry::from_line(text).map_err(|error| {
+                let why = match error {
+                    SessionError::Malformed(why) => why,
+                    other => other.to_string(),
+                };
+                SessionError::Malformed(format!("{} line {number}: {why}", path.display()))
+            })?;
+            Ok((entry, merkle::leaf_hash(raw)))
         })
         .collect()
 }
@@ -235,8 +249,8 @@ fn parse_lines(complete: &[u8], path: &Path) -> Result<Vec<(Entry, Hash)>> {
 pub fn read_entries(session_dir: &Path) -> Result<Vec<Entry>> {
     let path = session_dir.join(LOG);
     let bytes = std::fs::read(&path).map_err(io(&path))?;
-    let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |pos| pos + 1);
-    Ok(parse_lines(&bytes[..complete], &path)?.into_iter().map(|(entry, _)| entry).collect())
+    let (lines, _) = split_log(&bytes);
+    Ok(parse_lines(&lines, &path)?.into_iter().map(|(entry, _)| entry).collect())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -266,14 +280,47 @@ fn session_dirs(sessions_root: &Path, workdir: Option<&Path>) -> Vec<PathBuf> {
     keys.iter().flat_map(|key| subdirs(key)).filter(|dir| dir.join(LOG).is_file()).collect()
 }
 
-pub(crate) fn id_of(dir: &Path) -> Option<String> {
-    dir.file_name()?.to_str()?.split_once('_').map(|(_, id)| id.to_string())
+/// The session id of a directory named `<compact utc>_<uuid>`, as `create` names it: the part after the first `_`,
+/// when the part before it is a compact UTC time and the part after it a UUID. `None` for any other name.
+pub(crate) fn session_id(dir: &Path) -> Option<String> {
+    let (time, id) = dir.file_name()?.to_str()?.split_once('_')?;
+    (is_compact_utc(time) && uuid::Uuid::parse_str(id).is_ok()).then(|| id.to_string())
+}
+
+/// `20261112T104000417Z`: what `compact_utc` makes of `utc_now`.
+fn is_compact_utc(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 19
+        && bytes.iter().enumerate().all(|(at, byte)| match at {
+            8 => *byte == b'T',
+            18 => *byte == b'Z',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+/// An export folder: `session/` holds the log, the folder itself holds none.
+pub(crate) fn is_export_folder(dir: &Path) -> bool {
+    !dir.join(LOG).is_file() && dir.join("session").join(LOG).is_file()
+}
+
+/// The id of a session directory that may be written to (attached, sealed, exported); refuses an export folder and
+/// a directory whose name does not carry the id.
+pub(crate) fn writable_session_id(dir: &Path) -> Result<String> {
+    if is_export_folder(dir) {
+        return Err(SessionError::Refused(format!(
+            "{} is an export folder; seal or export the original session.",
+            dir.display()
+        )));
+    }
+    session_id(dir).ok_or_else(|| {
+        SessionError::Refused(format!("{} is not named `<utc>_<uuid>`; restore its name.", dir.display()))
+    })
 }
 
 pub fn list_sessions(sessions_root: &Path, workdir: Option<&Path>) -> Result<Vec<SessionInfo>> {
     let mut sessions = Vec::new();
     for dir in session_dirs(sessions_root, workdir) {
-        let Some(id) = id_of(&dir) else { continue };
+        let Some(id) = session_id(&dir) else { continue };
         let entries = read_entries(&dir)?;
         let first_prompt = entries
             .iter()
@@ -296,28 +343,26 @@ pub fn list_sessions(sessions_root: &Path, workdir: Option<&Path>) -> Result<Vec
     Ok(sessions)
 }
 
-/// A session directory or export folder given as a path, else a unique id prefix under `sessions_root`.
+/// A session directory or export folder given as a path, returned as given, else a unique id prefix under
+/// `sessions_root`. An export folder is not narrowed to its `session/`: `verify` checks its manifest too.
 pub fn resolve_session(sessions_root: &Path, arg: &str) -> Result<PathBuf> {
     let as_path = Path::new(arg);
-    if as_path.join(LOG).is_file() {
+    if as_path.join(LOG).is_file() || is_export_folder(as_path) {
         return Ok(as_path.to_path_buf());
-    }
-    if as_path.join("session").join(LOG).is_file() {
-        return Ok(as_path.join("session"));
     }
     let matches: Vec<PathBuf> = if arg.is_empty() {
         Vec::new()
     } else {
         session_dirs(sessions_root, None)
             .into_iter()
-            .filter(|dir| id_of(dir).is_some_and(|id| id.starts_with(arg)))
+            .filter(|dir| session_id(dir).is_some_and(|id| id.starts_with(arg)))
             .collect()
     };
     match matches.as_slice() {
         [] => Err(SessionError::NotFound(arg.to_string())),
         [one] => Ok(one.clone()),
         many => {
-            let ids: Vec<String> = many.iter().filter_map(|dir| id_of(dir)).collect();
+            let ids: Vec<String> = many.iter().filter_map(|dir| session_id(dir)).collect();
             Err(SessionError::Ambiguous(format!("{arg} ({})", ids.join(", "))))
         }
     }

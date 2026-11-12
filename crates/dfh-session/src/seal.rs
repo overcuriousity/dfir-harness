@@ -1,4 +1,5 @@
 use crate::canonical::{canonical_json, compact_utc, utc_now};
+use crate::log::{split_log, writable_session_id};
 use crate::merkle;
 use crate::{FORMAT, Gpg, Hash, Result, SessionError};
 use serde_json::{Value, json};
@@ -64,14 +65,14 @@ pub fn seal_payload(session_id: &str, tree_size: u64, root_hex: &str, created_ut
 pub(crate) fn log_state(session_dir: &Path) -> Result<(u64, Hash)> {
     let path = session_dir.join("log.jsonl");
     let bytes = std::fs::read(&path).map_err(io(&path))?;
-    let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |pos| pos + 1);
-    let leaves: Vec<Hash> =
-        bytes[..complete].split(|b| *b == b'\n').filter(|line| !line.is_empty()).map(merkle::leaf_hash).collect();
+    let (lines, _) = split_log(&bytes);
+    let leaves: Vec<Hash> = lines.into_iter().map(merkle::leaf_hash).collect();
     Ok((leaves.len() as u64, merkle::root(&leaves)))
 }
 
 /// Seals the session directory as it is on disk; appends nothing, so a closed session stays untouched.
 pub fn seal(session_dir: &Path, reason: SealReason, signing: &Signing) -> Result<Option<SealOutcome>> {
+    writable_session_id(session_dir)?;
     let (size, root) = log_state(session_dir)?;
     write_seal(session_dir, size, &root, reason, signing)
 }
@@ -109,8 +110,7 @@ pub(crate) fn write_seal_at(
     created_utc: &str,
     signing: &Signing,
 ) -> Result<SealOutcome> {
-    let id = crate::log::id_of(session_dir)
-        .ok_or_else(|| SessionError::Malformed(format!("{} is not a session directory", session_dir.display())))?;
+    let id = writable_session_id(session_dir)?;
     let root_hash = hex::encode(root);
     let payload = seal_payload(&id, size, &root_hash, created_utc, reason);
     let stem = format!("{size}_{}", compact_utc(created_utc));
@@ -124,8 +124,9 @@ pub(crate) fn write_seal_at(
                     SessionError::Gpg(message) => message,
                     other => other.to_string(),
                 };
+                let why = why.trim_end_matches('.');
                 warnings.push(format!(
-                    "The seal was written unsigned: {why}. Sign it later with: dfir-harness seal <id> --sign-unsigned"
+                    "The seal was written unsigned ({why}); sign it later with `dfir-harness seal {id} --sign-unsigned`."
                 ));
                 None
             }
@@ -192,11 +193,10 @@ fn write_durably(dir: &Path, name: &str, content: &[u8]) -> Result<()> {
 /// Clearsigns every unsigned seal with its original payload (so its `created_utc` still shows it was signed late),
 /// then removes the `.json` locally and in `seal_dir`.
 pub fn sign_unsigned(session_dir: &Path, signing: &Signing) -> Result<Vec<PathBuf>> {
+    let id = writable_session_id(session_dir)?;
     let (Some(gpg), Some(key)) = (signing.gpg, signing.key) else {
-        return Err(SessionError::Gpg("signing needs gpg and a key; set log.gpg_key and install gpg".into()));
+        return Err(SessionError::Refused("Signing needs gpg and a key; install gpg and set `log.gpg_key`.".into()));
     };
-    let id = crate::log::id_of(session_dir)
-        .ok_or_else(|| SessionError::Malformed(format!("{} is not a session directory", session_dir.display())))?;
     let seals = session_dir.join(SEALS);
     let mut done = Vec::new();
     for name in file_names(&seals)? {

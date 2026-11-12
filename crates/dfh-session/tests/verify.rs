@@ -202,3 +202,16 @@ fn a_request_hash_that_does_not_rebuild_is_a_failure() {
         assert!(report.render(true).contains("NOTE request_unchecked: "));
     }
 }
+
+#[test]
+fn an_absent_seal_folder_is_one_warning_that_names_it() {
+    let Some(keys) = Keys::new() else { return skip("an_absent_seal_folder_is_one_warning_that_names_it", "gpg") };
+    let fixture = Fixture::build(&keys, &case("an_absent_seal_folder"));
+    let report = verify(&fixture.session_dir, &fixture.options()).unwrap();
+    let missing: Vec<_> = report.findings.iter().filter(|finding| finding.code == "seal_copy_missing").collect();
+    assert_eq!(missing.len(), 1, "{}", report.render(true));
+    let folder = fixture.seal_dir.as_ref().unwrap().display().to_string();
+    assert_eq!(missing[0].message, format!("the seal folder {folder} does not exist, so no seal copy was checked"));
+    assert_eq!((missing[0].level, missing[0].seal.as_deref()), (Level::Warn, None));
+    assert_eq!(ok_seals(&fixture).len(), 2, "the seals themselves still verify");
+}

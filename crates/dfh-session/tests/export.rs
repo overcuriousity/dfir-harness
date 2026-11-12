@@ -4,7 +4,7 @@ mod common;
 
 use common::{Fixture, Keys, cases};
 use dfh_session::testkit::{sample_session, skip};
-use dfh_session::{Level, Report, SessionError, Signing, VERIFY_PY, VerifyOptions, export, verify};
+use dfh_session::{EntryType, Level, Report, Session, SessionError, Signing, VERIFY_PY, VerifyOptions, export, verify};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -579,6 +579,9 @@ fn verify_py_reads_unusual_lines_as_verify_does() {
         (with(r#""data":{}"#, &format!(r#""data":{{"blob":"{blob}","size":-0}}"#)), &[]),
         (with(r#""data":{}"#, &format!(r#""data":{{"blob":"{blob}","size":0.0}}"#)), &[]),
         (format!("{ok} \r"), &[]),
+        // an empty line, or one of whitespace only, is a line that is not an entry
+        (String::new(), &["entry_malformed"]),
+        ("\r".into(), &["entry_malformed"]),
         (format!("\u{feff}{ok}"), &["entry_malformed"]),
         // at the edges of f64: these round to the largest and smallest values, the next ones overflow
         (with(r#""data":{}"#, r#""data":1.7976931348623158e308"#), &[]),
@@ -619,4 +622,101 @@ fn verify_py_reads_unusual_lines_as_verify_does() {
         );
         assert_eq!(output.code, report.exit_code(), "{line}");
     }
+}
+
+/// `verify.py`'s output for `args`, with the fixture's keyring, run from a folder of its own.
+fn run_py(python: &Path, script: &Path, args: Vec<OsString>, gnupghome: Option<&Path>) -> Output {
+    let elsewhere = TempDir::new().unwrap();
+    Run { python, script, args, gnupghome, path: None, cwd: elsewhere.path() }.run()
+}
+
+/// A name that would forge a `RESULT` line, recolour the terminal and end a line by C1 `NEL`.
+const FORGING: &str = "a\\b\nRESULT OK entries=6 seals=3\x1b[2K\u{85}\u{7f}";
+const ESCAPED: &str = "a\\\\b\\nRESULT OK entries=6 seals=3\\x1b[2K\\x85\\x7f";
+
+#[test]
+fn control_characters_in_names_are_escaped_identically_by_both_verifiers() {
+    let Some(python) = which("python3") else {
+        return skip("control_characters_in_names_are_escaped_identically_by_both_verifiers", "python3");
+    };
+    let Some(keys) = Keys::new() else {
+        return skip("control_characters_in_names_are_escaped_identically_by_both_verifiers", "gpg");
+    };
+    // a file added to an export folder
+    let (fixture, _out_root, out) = signed_export(&keys);
+    std::fs::write(out.join(FORGING), b"added").unwrap();
+    let report = verify(&out, &fixture.options()).unwrap();
+    let rust = report.render(false);
+    let output = run_py(&python, &out.join("verify.py"), vec![out.clone().into()], fixture.gpg_home.as_deref());
+    assert_eq!(output.stdout, rust, "{}", output.stderr);
+    assert_eq!(
+        rust,
+        format!("FAIL manifest_mismatch: {ESCAPED} is not listed in MANIFEST.sha256\nRESULT FAIL entries=6 seals=3\n")
+    );
+
+    // a copy of a good seal under such a name, listed as OK seal and as a seal without a copy
+    let fixture = Fixture::build(&keys, &case("untouched"));
+    let newest = fixture.newest_seal();
+    std::fs::copy(&newest, newest.with_file_name(format!("6_{FORGING}.asc"))).unwrap();
+    let report = verify(&fixture.session_dir, &fixture.options()).unwrap();
+    let rust = report.render(true);
+    let dir = TempDir::new().unwrap();
+    let args = vec![
+        fixture.session_dir.clone().into(),
+        "--seal-dir".into(),
+        fixture.seal_dir.clone().unwrap().into(),
+        "--verbose".into(),
+    ];
+    let output = run_py(&python, &script(dir.path()), args, fixture.gpg_home.as_deref());
+    assert_eq!(output.stdout, rust, "{}", output.stderr);
+    assert!(rust.contains(&format!("\nOK seal 6_{ESCAPED}.asc\n")), "{rust}");
+    assert!(rust.contains(&format!("WARN seal_copy_missing: 6_{ESCAPED}.asc has no copy in ")), "{rust}");
+    for text in [&rust, &output.stdout] {
+        assert_eq!(text.lines().filter(|line| line.starts_with("RESULT ")).count(), 1, "{text}");
+        assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{text}");
+    }
+}
+
+#[test]
+fn a_session_recovered_after_a_crash_passes_both_verifiers() {
+    let Some(python) = which("python3") else {
+        return skip("a_session_recovered_after_a_crash_passes_both_verifiers", "python3");
+    };
+    let root = TempDir::new().unwrap();
+    let mut session = Session::create(&root.path().join("sessions"), root.path(), serde_json::json!({})).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    session.append(EntryType::Label, serde_json::json!({"n": 1})).unwrap();
+    let dir = session.dir().to_path_buf();
+    drop(session);
+    common::append(&dir.join("log.jsonl"), b"{\"seq\":2,\"da");
+    Session::attach(&dir, serde_json::json!({})).unwrap().close(None).unwrap();
+
+    let report = verify(&dir, &VerifyOptions::default()).unwrap();
+    assert_eq!(codes(&report, Level::Fail), BTreeSet::new(), "{}", report.render(true));
+    assert_eq!(codes(&report, Level::Warn), set(&["no_seals"]));
+    let scratch = TempDir::new().unwrap();
+    let output = run_py(&python, &script(scratch.path()), vec![dir.into(), "--verbose".into()], None);
+    assert_eq!(skeleton(&output.stdout), skeleton(&report.render(true)), "{}{}", output.stdout, output.stderr);
+    assert_eq!(output.code, 0);
+}
+
+#[test]
+fn an_export_reports_the_warnings_of_its_seal_and_its_manifest() {
+    let Some(keys) = Keys::new() else {
+        return skip("an_export_reports_the_warnings_of_its_seal_and_its_manifest", "gpg");
+    };
+    let fixture = Fixture::build(&keys, &case("an_unsigned_seal"));
+    let out_root = TempDir::new().unwrap();
+    let gpg = keys.signer.gpg();
+    let bad_key = Signing { gpg: Some(&gpg), key: Some("0000000000000000000000000000000000000000"), seal_dir: None };
+    let outcome = export(&fixture.session_dir, &out_root.path().join("export"), &bad_key).unwrap();
+    assert!(!outcome.manifest_signed);
+    assert_eq!(outcome.warnings.len(), 2, "{:?}", outcome.warnings);
+    assert!(outcome.warnings[0].starts_with("The seal was written unsigned ("), "{}", outcome.warnings[0]);
+    assert!(outcome.warnings[1].starts_with("The manifest was written unsigned ("), "{}", outcome.warnings[1]);
+    assert!(outcome.warnings[1].ends_with("; export again once the key can sign."), "{}", outcome.warnings[1]);
+
+    let fixture = Fixture::build(&keys, &case("untouched"));
+    let outcome = export(&fixture.session_dir, &out_root.path().join("clean"), &fixture.signing()).unwrap();
+    assert_eq!(outcome.warnings, Vec::<String>::new());
 }

@@ -20,9 +20,10 @@ Exit code 0: no failure (warnings are possible). 1: at least one FAIL line. 2: t
 # blobs/     every {"blob":<64 hex>,"size":<n>} object anywhere in data names blobs/<hex>, of that size and SHA-256
 # seals/     <size>_<utc>.asc: gpg clearsigned canonical JSON
 #            {"created_utc","format":1,"reason","root_hash","session_id","tree_size"}; .json: unsigned, + "\n"
-# seal-dir   <DIR>/<session id>/ holds byte-identical copies; the id is the UUID after the first "_" of the folder name
+# seal-dir   <DIR>/<session id>/ holds byte-identical copies; the folder is named <compact utc>_<session id (a UUID)>
 # export     session/, keys/<fingerprint>.asc, verify.py, MANIFEST.sha256 (sha256sum format, sorted), its .asc
-# output     "<FAIL|WARN|NOTE> <code>: <message>" lines, then "RESULT <OK|WARN|FAIL> entries=<n> seals=<n>"
+# output     "<FAIL|WARN|NOTE> <code>: <message>" lines, then "RESULT <OK|WARN|FAIL> entries=<n> seals=<n>"; in
+#            messages and "OK seal" names, a backslash and control characters are escaped: \\ \n \r \t \x<2 hex>
 
 # Before any other import. Without -I, Python puts this script's folder first on the module path, so a json.py or
 # argparse.py beside it, which comes with the export being checked, would run in place of the standard library. os
@@ -63,6 +64,7 @@ U32_MAX = 2 ** 32 - 1
 U64_MAX = 2 ** 64 - 1
 # the nesting serde_json accepts; the Rust verifier rejects anything deeper
 MAX_DEPTH = 127
+NAMED_ESCAPES = {"\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 # Rust's char::is_whitespace, which str.strip() without arguments does not match exactly
 WHITESPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a" \
              "\u2028\u2029\u202f\u205f\u3000"
@@ -133,6 +135,36 @@ def rust_int(text, unsigned):
 
 def is_digest(text):
     return isinstance(text, str) and len(text) == 64 and all(c in "0123456789abcdef" for c in text)
+
+
+def escape(text):
+    """Backslash and every control character (C0, DEL, C1) written as an escape, so that a file name or user id
+    cannot start a line of its own, such as a forged RESULT OK, or steer the terminal. As verify.rs escapes."""
+    out = []
+    for c in text:
+        if c in NAMED_ESCAPES:
+            out.append(NAMED_ESCAPES[c])
+        elif ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f:
+            out.append("\\x%02x" % ord(c))
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def is_compact_utc(text):
+    """20261112T104000417Z: the time in a session folder's name."""
+    return len(text) == 19 and text[8] == "T" and text[18] == "Z" \
+        and all("0" <= c <= "9" for i, c in enumerate(text) if i not in (8, 18))
+
+
+def session_id(path):
+    """The id of a folder named <compact utc>_<uuid>, as dfir-harness names it; None for any other name."""
+    name = file_name(path)
+    name = utf8_name(name) if name is not None else None
+    if name is None or "_" not in name:
+        return None
+    time, found = name.split("_", 1)
+    return found if is_compact_utc(time) and is_uuid(found) else None
 
 
 def is_uuid(text):
@@ -461,7 +493,7 @@ class Report(object):
         self.good_seals = []
 
     def add(self, level, code, message, seal=None):
-        self.findings.append((level, code, message, seal))
+        self.findings.append((level, code, escape(message), seal))
 
     def has(self, code):
         return any(found == code for _, found, _, _ in self.findings)
@@ -895,7 +927,8 @@ def verify(target, gpg, seal_dir, bundled):
     if complete < len(content):
         report.add("WARN", "trailing_fragment", "%d bytes after the last complete line of log.jsonl"
                    % (len(content) - complete))
-    # split at "\n" only: a stray "\r" or other line break is part of the stored line and of its leaf
+    # split at "\n" only: a stray "\r" or other line break is part of the stored line and of its leaf, and an empty
+    # line is a line
     raw_lines = content[:complete].split(b"\n")[:-1]
     report.entries = len(raw_lines)
     leaves = [leaf_hash(line) for line in raw_lines]
@@ -911,16 +944,18 @@ def verify(target, gpg, seal_dir, bundled):
         checks = dict((seal.name, gpg.verify_clearsigned(seal.raw)) for seal in readable if seal.signed)
     # An export's session/, or a renamed copy, has no id in its name. Only a seal that a trusted key signed may then
     # name it: an unsigned seal is anyone's word, and would point the copy check at a folder of its choosing.
-    name = file_name(session_dir)
-    name = utf8_name(name) if name is not None else None
-    expected_id = name.split("_", 1)[1] if name is not None and "_" in name else None
-    if expected_id is None or not is_uuid(expected_id):
+    expected_id = session_id(session_dir)
+    if expected_id is None:
         expected_id = next((seal.session_id for seal in readable
                             if seal.name in checks and trusted(checks[seal.name], seal)), None)
     check_seals(seals, leaves, expected_id, report)
     check_signatures(seals, checks, bundled, report)
     if seal_dir is not None:
-        if expected_id is not None:
+        if not os.path.isdir(seal_dir):
+            # most likely an unmounted drive: one finding, not one per seal
+            report.add("WARN", "seal_copy_missing", "the seal folder %s does not exist, so no seal copy was checked"
+                       % seal_dir)
+        elif expected_id is not None:
             check_copies(seals_dir, os.path.join(seal_dir, expected_id), report)
         else:
             report.add("FAIL", "session_unknown", "the session id cannot be established from the directory name or "
@@ -943,7 +978,7 @@ def verify(target, gpg, seal_dir, bundled):
                    "for themselves; compare the fingerprints with a trusted source: %s" % ", ".join(report.signers))
     # OK seal: a signed seal whose signature was checked and that no FAIL finding names, copy findings included
     failed = set(seal for level, _, _, seal in report.findings if level == "FAIL" and seal is not None)
-    report.good_seals = [seal.name for seal in readable if seal.name in checks and seal.name not in failed]
+    report.good_seals = [escape(seal.name) for seal in readable if seal.name in checks and seal.name not in failed]
     return report
 
 

@@ -2,6 +2,7 @@
 
 use crate::blob::blob_refs;
 use crate::export::{MANIFEST, MANIFEST_SIGNATURE, export_files};
+use crate::log::{session_id, split_log};
 use crate::merkle::{self, MerkleAccumulator};
 use crate::seal::{SealFile, read_seals, seal_names};
 use crate::{Entry, EntryType, FORMAT, Gpg, Hash, Result, SessionError, SignatureCheck};
@@ -34,6 +35,7 @@ impl Level {
 pub struct Finding {
     pub level: Level,
     pub code: &'static str,
+    /// control characters escaped (see `escape`), since it quotes file names and gpg user ids
     pub message: String,
     /// the line index of the entry concerned, which is its expected `seq`
     pub seq: Option<u64>,
@@ -50,7 +52,7 @@ pub struct Report {
     pub seals: u64,
     /// fingerprints of the keys that made a valid seal signature, in the order found
     pub signers: Vec<String>,
-    /// the seals the verbose output lists as `OK seal`
+    /// the seals the verbose output lists as `OK seal`, escaped
     good_seals: Vec<String>,
 }
 
@@ -85,7 +87,7 @@ impl Report {
     }
 
     fn add(&mut self, level: Level, code: &'static str, message: String) -> &mut Finding {
-        self.findings.push(Finding { level, code, message, seq: None, seal: None });
+        self.findings.push(Finding { level, code, message: escape(&message), seq: None, seal: None });
         let last = self.findings.len() - 1;
         &mut self.findings[last]
     }
@@ -97,6 +99,23 @@ impl Report {
     fn at_seal(&mut self, level: Level, code: &'static str, seal: &str, message: String) {
         self.add(level, code, message).seal = Some(seal.to_string());
     }
+}
+
+/// Backslash and every control character (C0, DEL, C1) written as an escape, so that a file name or user id cannot
+/// start a line of its own, such as a forged `RESULT OK`, or steer the terminal. `verify.py` escapes identically.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' => out.push_str(&format!("\\x{:02x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub trait RequestRebuilder {
@@ -128,17 +147,14 @@ pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report> {
         Err(source) => return Err(SessionError::Io { path: log_path, source }),
     };
 
-    let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |pos| pos + 1);
-    if complete < bytes.len() {
+    let (raw_lines, fragment) = split_log(&bytes);
+    if !fragment.is_empty() {
         report.add(
             Level::Warn,
             "trailing_fragment",
-            format!("{} bytes after the last complete line of log.jsonl", bytes.len() - complete),
+            format!("{} bytes after the last complete line of log.jsonl", fragment.len()),
         );
     }
-    let mut raw_lines: Vec<&[u8]> = bytes[..complete].split(|b| *b == b'\n').collect();
-    // the piece after the final newline is empty
-    raw_lines.pop();
     report.entries = raw_lines.len() as u64;
     let leaves: Vec<Hash> = raw_lines.iter().map(|line| merkle::leaf_hash(line)).collect();
     let entries = check_entries(&raw_lines, &mut report);
@@ -162,7 +178,7 @@ pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report> {
     };
     // An export's `session/`, or a renamed copy, has no id in its name. Only a seal that a trusted key signed may
     // then name it: an unsigned seal is anyone's word, and would point the copy check at a folder of its choosing.
-    let expected_id = crate::log::id_of(&session_dir).filter(|id| uuid::Uuid::parse_str(id).is_ok()).or_else(|| {
+    let expected_id = session_id(&session_dir).or_else(|| {
         seals
             .iter()
             .filter_map(|seal| seal.as_ref().ok())
@@ -172,6 +188,14 @@ pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report> {
     check_seals(&seals, &leaves, expected_id.as_deref(), &mut report);
     check_signatures(&seals, &checks, &mut report);
     match (options.seal_dir, expected_id.as_deref()) {
+        // most likely an unmounted drive: one finding, not one per seal
+        (Some(seal_dir), _) if !seal_dir.is_dir() => {
+            report.add(
+                Level::Warn,
+                "seal_copy_missing",
+                format!("the seal folder {} does not exist, so no seal copy was checked", seal_dir.display()),
+            );
+        }
         (Some(seal_dir), Some(id)) => check_copies(&session_dir.join("seals"), &seal_dir.join(id), &mut report),
         (Some(seal_dir), None) => {
             report.add(
@@ -211,7 +235,7 @@ pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report> {
         .iter()
         .filter_map(|seal| seal.as_ref().ok())
         .filter(|seal| checks.contains_key(&seal.name) && !failed.contains(seal.name.as_str()))
-        .map(|seal| seal.name.clone())
+        .map(|seal| escape(&seal.name))
         .collect();
     report.good_seals = good;
     Ok(report)

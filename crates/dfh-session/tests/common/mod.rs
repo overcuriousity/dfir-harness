@@ -40,8 +40,8 @@ pub struct Case {
     pub verifier: Verifier,
     /// the tampering, done after both seals are written
     pub mutate: fn(&Fixture),
-    /// after `mutate`, the session directory is renamed to a name without a session id (`RENAMED`)
-    pub renamed: bool,
+    /// after `mutate`, the session directory is renamed to this name, which carries no session id
+    pub renamed: Option<&'static str>,
     pub fails: &'static [&'static str],
     pub warns: &'static [&'static str],
 }
@@ -55,7 +55,7 @@ const BASE: Case = Case {
     signed: true,
     verifier: Verifier::Signer,
     mutate: nothing,
-    renamed: false,
+    renamed: None,
     fails: &[],
     warns: &[],
 };
@@ -217,7 +217,19 @@ pub fn cases() -> Vec<Case> {
             ..BASE
         },
         Case { name: "signed_seals_without_gpg", verifier: Verifier::NoGpg, fails: &["gpg_missing"], ..BASE },
-        Case { name: "a_renamed_session_directory", renamed: true, ..BASE },
+        Case { name: "a_renamed_session_directory", renamed: Some(RENAMED), ..BASE },
+        // the UUID differs from the seals' session id, but without the time before it the name carries no id
+        Case {
+            name: "a_directory_renamed_to_another_uuid_without_its_time",
+            renamed: Some("case_6f1c2a3e-0000-4000-8000-0000000000ff"),
+            ..BASE
+        },
+        Case {
+            name: "an_absent_seal_folder",
+            mutate: |f| std::fs::remove_dir_all(f.seal_dir.as_ref().unwrap()).unwrap(),
+            warns: &["seal_copy_missing"],
+            ..BASE
+        },
         Case {
             name: "seals_removed_from_a_renamed_directory",
             mutate: |f| {
@@ -225,7 +237,7 @@ pub fn cases() -> Vec<Case> {
                     std::fs::remove_file(seal).unwrap();
                 }
             },
-            renamed: true,
+            renamed: Some(RENAMED),
             fails: &["session_unknown"],
             warns: &["no_seals"],
             ..BASE
@@ -240,7 +252,7 @@ pub fn cases() -> Vec<Case> {
                 f.write_json_seal(4, "x");
                 f.write_json_seal(6, "x");
             },
-            renamed: true,
+            renamed: Some(RENAMED),
             fails: &["session_unknown"],
             warns: &["seal_unsigned"],
             ..BASE
@@ -333,8 +345,8 @@ impl Fixture {
             assert_eq!((outcome.signed, outcome.warning.as_deref()), (case.signed, None), "{}", case.name);
         }
         (case.mutate)(&fixture);
-        if case.renamed {
-            let renamed = fixture._root.path().join(RENAMED);
+        if let Some(name) = case.renamed {
+            let renamed = fixture._root.path().join(name);
             std::fs::rename(&fixture.session_dir, &renamed).unwrap();
             fixture.session_dir = renamed;
         }

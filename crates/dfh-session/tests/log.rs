@@ -2,7 +2,8 @@
 
 use dfh_session::merkle::{self, leaf_hash};
 use dfh_session::{
-    ALL_TYPES, Entry, EntryType, Session, SessionError, list_sessions, read_entries, resolve_session, workdir_key,
+    ALL_TYPES, Entry, EntryType, Level, Session, SessionError, VerifyOptions, list_sessions, read_entries,
+    resolve_session, verify, workdir_key,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -177,10 +178,12 @@ fn a_trailing_fragment_is_set_aside_and_recorded_on_attach() {
     let log = std::fs::read(dir.join("log.jsonl")).unwrap();
     assert!(log.ends_with(b"\n"));
     assert!(!String::from_utf8(log).unwrap().contains("\"da\n"));
+    // resume first: it starts the clock that recovered is timed by
     let tail: Vec<_> = attached.entries().iter().rev().take(2).collect();
-    assert_eq!(tail[1].ty, EntryType::Recovered);
-    assert_eq!(tail[1].data, json!({"size": 12, "sha256": sha}));
-    assert_eq!(tail[0].ty, EntryType::Resume);
+    assert_eq!(tail[1].ty, EntryType::Resume);
+    assert_eq!(tail[0].ty, EntryType::Recovered);
+    assert_eq!(tail[0].data, json!({"size": 12, "sha256": sha}));
+    assert_eq!(tail[0].parent.as_deref(), Some(tail[1].id.as_str()));
     assert_eq!(read_entries(&dir).unwrap().len(), attached.entries().len());
 }
 
@@ -208,8 +211,87 @@ fn a_complete_line_that_does_not_parse_refuses_the_attach() {
     std::fs::write(dir.join("log.jsonl"), lines.join("\n") + "\n").unwrap();
     let error = Session::attach(&dir, json!({})).unwrap_err();
     assert!(matches!(error, SessionError::Malformed(_)));
-    assert!(error.to_string().contains("line 2"), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("line 2: "), "{message}");
+    assert_eq!(message.matches("malformed").count(), 1, "{message}");
+    assert!(message.ends_with('.') && !message.ends_with(".."), "{message}");
     assert!(matches!(read_entries(&dir), Err(SessionError::Malformed(_))));
+}
+
+#[test]
+fn an_empty_line_is_a_line_that_refuses_the_attach() {
+    let (root, work) = dirs();
+    let session = Session::create(root.path(), work.path(), json!({})).unwrap();
+    let dir = session.dir().to_path_buf();
+    session.close(None).unwrap();
+    let text = std::fs::read_to_string(dir.join("log.jsonl")).unwrap();
+    let (first, rest) = text.split_once('\n').unwrap();
+    std::fs::write(dir.join("log.jsonl"), format!("{first}\n\n{rest}")).unwrap();
+    let error = Session::attach(&dir, json!({})).unwrap_err();
+    assert!(matches!(error, SessionError::Malformed(_)), "{error}");
+    assert!(error.to_string().contains("line 2: "), "{error}");
+}
+
+#[test]
+fn a_line_ending_in_a_carriage_return_is_hashed_as_stored() {
+    let (root, work) = dirs();
+    let session = Session::create(root.path(), work.path(), json!({})).unwrap();
+    let dir = session.dir().to_path_buf();
+    session.close(None).unwrap();
+    let text = std::fs::read_to_string(dir.join("log.jsonl")).unwrap();
+    std::fs::write(dir.join("log.jsonl"), text.replacen('\n', "\r\n", 1)).unwrap();
+    let attached = Session::attach(&dir, json!({})).unwrap();
+    let bytes = std::fs::read(dir.join("log.jsonl")).unwrap();
+    let mut lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    assert_eq!(lines.pop(), Some(&b""[..]));
+    assert!(lines[0].ends_with(b"\r"));
+    let leaves: Vec<_> = lines.iter().map(|line| leaf_hash(line)).collect();
+    assert_eq!(attached.head().root, merkle::root(&leaves));
+}
+
+#[test]
+fn a_directory_without_the_id_in_its_name_is_refused_before_anything_changes() {
+    let (root, work) = dirs();
+    let session = Session::create(root.path(), work.path(), json!({})).unwrap();
+    let dir = session.dir().to_path_buf();
+    let id = session.id().to_string();
+    session.close(None).unwrap();
+    std::fs::OpenOptions::new().append(true).open(dir.join("log.jsonl")).unwrap().write_all(b"{\"seq\"").unwrap();
+    let time = dir.file_name().unwrap().to_str().unwrap().split_once('_').unwrap().0.to_string();
+    let mut current = dir.clone();
+    for name in ["case_42".to_string(), format!("case_{id}"), format!("{time}_42"), format!("{time}-{id}")] {
+        let renamed = dir.with_file_name(&name);
+        std::fs::rename(&current, &renamed).unwrap();
+        current = renamed.clone();
+        let before = std::fs::read(renamed.join("log.jsonl")).unwrap();
+        let error = Session::attach(&renamed, json!({})).unwrap_err();
+        assert!(matches!(error, SessionError::Refused(_)), "{name}: {error}");
+        assert_eq!(error.to_string(), format!("{} is not named `<utc>_<uuid>`; restore its name.", renamed.display()));
+        assert_eq!(std::fs::read(renamed.join("log.jsonl")).unwrap(), before, "{name}");
+        assert!(!renamed.join("fragments").exists(), "{name}");
+    }
+}
+
+#[test]
+fn a_session_recovered_after_a_crash_has_no_time_running_backwards() {
+    let (root, work) = dirs();
+    let mut session = Session::create(root.path(), work.path(), json!({})).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    session.append(EntryType::Label, json!({"n": 1})).unwrap();
+    let dir = session.dir().to_path_buf();
+    drop(session);
+    std::fs::OpenOptions::new().append(true).open(dir.join("log.jsonl")).unwrap().write_all(b"{\"seq\":2").unwrap();
+    Session::attach(&dir, json!({})).unwrap().close(None).unwrap();
+
+    let types: Vec<EntryType> = read_entries(&dir).unwrap().iter().map(|entry| entry.ty).collect();
+    assert_eq!(
+        types,
+        [EntryType::Session, EntryType::Label, EntryType::Resume, EntryType::Recovered, EntryType::Close]
+    );
+    let options = VerifyOptions::default();
+    let report = verify(&dir, &options).unwrap();
+    let codes: Vec<_> = report.findings.iter().map(|finding| (finding.level, finding.code)).collect();
+    assert_eq!(codes, [(Level::Warn, "no_seals")], "{}", report.render(true));
 }
 
 #[test]
@@ -232,10 +314,11 @@ fn a_session_is_found_by_path_by_id_and_by_unique_prefix() {
     assert_eq!(resolve_session(root.path(), &id[..8]).unwrap(), dir);
     assert!(matches!(resolve_session(root.path(), "zzzzzzzz"), Err(SessionError::NotFound(_))));
 
+    // an export folder is returned as given, so that verify checks its manifest
     let export = TempDir::new().unwrap();
     std::fs::create_dir(export.path().join("session")).unwrap();
     std::fs::write(export.path().join("session/log.jsonl"), "").unwrap();
-    assert_eq!(resolve_session(root.path(), export.path().to_str().unwrap()).unwrap(), export.path().join("session"));
+    assert_eq!(resolve_session(root.path(), export.path().to_str().unwrap()).unwrap(), export.path());
 
     // two sessions whose ids share the first hex digit, found by brute force
     let mut ids = vec![id.clone()];

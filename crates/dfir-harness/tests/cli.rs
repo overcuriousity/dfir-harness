@@ -148,7 +148,8 @@ fn verify_accepts_a_path_an_id_and_a_unique_prefix() {
 fn an_ambiguous_prefix_is_refused_and_lists_both_sessions() {
     let Some(env) = keyed() else { return };
     let (a, dir) = env.session(2);
-    let b = format!("{a}-copy");
+    // another session id with the same first eight characters
+    let b = format!("{}{}", &a[..35], if a.ends_with('0') { '1' } else { '0' });
     let twin = dir.with_file_name(dir.file_name().unwrap().to_string_lossy().replace(&a, &b));
     let copied = Command::new("cp").arg("-r").arg(&dir).arg(&twin).status().unwrap();
     assert!(copied.success());

@@ -101,7 +101,9 @@ fn a_key_that_cannot_sign_still_leaves_an_unsigned_seal_and_a_warning() {
     assert_eq!(outcome.file.extension().unwrap(), "json");
     let warning = outcome.warning.unwrap();
     assert!(warning.contains("unsigned"), "{warning}");
-    assert!(warning.contains("--sign-unsigned"), "{warning}");
+    let command = format!("`dfir-harness seal {} --sign-unsigned`.", session.id());
+    assert!(warning.ends_with(&command), "{warning}");
+    assert!(!warning.contains(".;") && !warning.contains(".)"), "{warning}");
 }
 
 #[test]
@@ -246,5 +248,80 @@ fn closing_without_signing_options_seals_nothing() {
 fn a_directory_that_is_not_a_session_cannot_be_sealed() {
     let tmp = TempDir::new().unwrap();
     let error = seal(tmp.path(), SealReason::Manual, &none()).unwrap_err();
-    assert!(matches!(error, SessionError::Io { .. } | SessionError::Malformed(_)), "{error}");
+    assert!(matches!(error, SessionError::Refused(_)), "{error}");
+}
+
+/// A closed session with an unsigned seal, its directory renamed to `name`.
+fn renamed_session(name: &str) -> (TempDir, PathBuf) {
+    let (root, work) = dirs();
+    let session = sample_session(root.path(), work.path(), 3);
+    let dir = session.dir().to_path_buf();
+    session.close(Some(&none())).unwrap();
+    let renamed = dir.with_file_name(name);
+    std::fs::rename(&dir, &renamed).unwrap();
+    (root, renamed)
+}
+
+#[test]
+fn a_renamed_session_directory_is_neither_sealed_nor_signed() {
+    let Some(home) = GpgHome::new(UID) else {
+        return skip("a_renamed_session_directory_is_neither_sealed_nor_signed", "gpg");
+    };
+    let (_root, dir) = renamed_session("case_42");
+    let copies = TempDir::new().unwrap();
+    let gpg = home.gpg();
+    let key = home.fingerprint();
+    let signing = Signing { gpg: Some(&gpg), key: Some(&key), seal_dir: Some(copies.path()) };
+    let expected = format!("{} is not named `<utc>_<uuid>`; restore its name.", dir.display());
+    let before = seal_files(&dir);
+    for error in [seal(&dir, SealReason::Manual, &signing).unwrap_err(), sign_unsigned(&dir, &signing).unwrap_err()] {
+        assert!(matches!(error, SessionError::Refused(_)), "{error}");
+        assert_eq!(error.to_string(), expected);
+    }
+    assert_eq!(seal_files(&dir), before);
+    assert_eq!(std::fs::read_dir(copies.path()).unwrap().count(), 0, "nothing was copied under a wrong id");
+}
+
+#[test]
+fn an_export_folder_is_neither_sealed_nor_signed() {
+    let (_root, dir) = renamed_session("20261112T104000000Z_6f1c2a3e-0000-4000-8000-000000000009");
+    let out = TempDir::new().unwrap();
+    std::fs::create_dir(out.path().join("session")).unwrap();
+    std::fs::copy(dir.join("log.jsonl"), out.path().join("session/log.jsonl")).unwrap();
+    let expected = format!("{} is an export folder; seal or export the original session.", out.path().display());
+    let errors = [
+        seal(out.path(), SealReason::Manual, &none()).unwrap_err(),
+        sign_unsigned(out.path(), &none()).unwrap_err(),
+        dfh_session::export(out.path(), &out.path().join("again"), &none()).unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(error.to_string(), expected);
+    }
+    assert!(!out.path().join("again").exists() && !out.path().join("seals").exists());
+}
+
+#[test]
+fn an_empty_line_is_sealed_as_a_line_as_verify_counts_it() {
+    let (root, work) = dirs();
+    let session = sample_session(root.path(), work.path(), 3);
+    let dir = session.dir().to_path_buf();
+    drop(session);
+    let text = std::fs::read_to_string(dir.join("log.jsonl")).unwrap();
+    let (head, last) = text.trim_end().rsplit_once('\n').unwrap();
+    std::fs::write(dir.join("log.jsonl"), format!("{head}\n\n{last}\n")).unwrap();
+    let outcome = seal(&dir, SealReason::Manual, &none()).unwrap().unwrap();
+    assert_eq!(outcome.tree_size, 4);
+    let report = dfh_session::verify(&dir, &dfh_session::VerifyOptions::default()).unwrap();
+    let fails: Vec<&str> =
+        report.findings.iter().filter(|f| f.level == dfh_session::Level::Fail).map(|f| f.code).collect();
+    assert_eq!(fails, ["entry_malformed", "entry_seq"], "{}", report.render(true));
+    assert_eq!(report.entries, 4);
+}
+
+#[test]
+fn signing_without_gpg_or_a_key_is_refused_with_what_to_set() {
+    let (root, work) = dirs();
+    let session = sample_session(root.path(), work.path(), 2);
+    let error = sign_unsigned(session.dir(), &none()).unwrap_err();
+    assert_eq!(error.to_string(), "Signing needs gpg and a key; install gpg and set `log.gpg_key`.");
 }

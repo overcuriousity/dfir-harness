@@ -1,5 +1,6 @@
 //! The export folder: a sealed copy of a session that verifies on its own, with `verify.py` and the signers' keys.
 
+use crate::log::writable_session_id;
 use crate::seal::read_seals;
 use crate::verify::file_digest;
 use crate::{Result, SealReason, SessionError, Signing, seal};
@@ -19,6 +20,8 @@ pub struct ExportOutcome {
     pub manifest_signed: bool,
     /// fingerprints of the keys that made a valid seal signature, whose public keys are in `keys/`
     pub signers: Vec<String>,
+    /// one sentence each: the export seal left unsigned or not copied, the manifest left unsigned
+    pub warnings: Vec<String>,
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> SessionError + '_ {
@@ -29,6 +32,7 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> SessionError + '_ {
 /// `MANIFEST.sha256` and, when the key can sign, `MANIFEST.sha256.asc`. A non-empty `out_dir` is refused before
 /// anything is written.
 pub fn export(session_dir: &Path, out_dir: &Path, signing: &Signing) -> Result<ExportOutcome> {
+    writable_session_id(session_dir)?;
     match std::fs::read_dir(out_dir) {
         Ok(mut entries) => {
             if entries.next().is_some() {
@@ -45,7 +49,8 @@ pub fn export(session_dir: &Path, out_dir: &Path, signing: &Signing) -> Result<E
             out_dir.display()
         )));
     }
-    seal(session_dir, SealReason::Export, signing)?;
+    let mut warnings: Vec<String> =
+        seal(session_dir, SealReason::Export, signing)?.and_then(|outcome| outcome.warning).into_iter().collect();
     let session_copy = out_dir.join("session");
     std::fs::create_dir_all(&session_copy).map_err(io(&session_copy))?;
     copy_regular_files(session_dir, &session_copy)?;
@@ -83,7 +88,19 @@ pub fn export(session_dir: &Path, out_dir: &Path, signing: &Signing) -> Result<E
     std::fs::write(&manifest_path, &manifest).map_err(io(&manifest_path))?;
     // a key that cannot sign leaves the manifest unsigned, as it leaves a seal unsigned; verify reports both
     let signature = match (signing.gpg, signing.key) {
-        (Some(gpg), Some(key)) => gpg.detach_sign(key, manifest.as_bytes()).ok(),
+        (Some(gpg), Some(key)) => match gpg.detach_sign(key, manifest.as_bytes()) {
+            Ok(signature) => Some(signature),
+            Err(error) => {
+                let why = match error {
+                    SessionError::Gpg(message) => message,
+                    other => other.to_string(),
+                };
+                let why = why.trim_end_matches('.');
+                warnings
+                    .push(format!("The manifest was written unsigned ({why}); export again once the key can sign."));
+                None
+            }
+        },
         _ => None,
     };
     if let Some(signature) = &signature {
@@ -95,6 +112,7 @@ pub fn export(session_dir: &Path, out_dir: &Path, signing: &Signing) -> Result<E
         files: files.len() as u64,
         manifest_signed: signature.is_some(),
         signers,
+        warnings,
     })
 }
 
