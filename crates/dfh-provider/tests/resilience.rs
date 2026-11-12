@@ -1,0 +1,449 @@
+//! Retry, overflow detection, the idle timeout and abort, over both wire formats.
+//!
+//! The paused-time tests set `idle_timeout_s = 0`: with the clock paused tokio jumps to the next timer
+//! whenever the runtime is idle, and an armed idle timer could fire while a loopback read is merely pending.
+//! The idle timeout itself is tested in real time.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::time::{Duration, Instant};
+
+use dfh_provider::testkit::{FakeServer, Reply};
+use dfh_provider::{
+    Api, Block, Client, Message, ModelConfig, ProviderError, Request, StopReason, StreamEvent, is_overflow,
+    is_thinking_binding_error,
+};
+use tokio_util::sync::CancellationToken;
+
+const APIS: [Api; 2] = [Api::Openai, Api::Anthropic];
+
+fn config(api: Api, base_url: &str) -> ModelConfig {
+    ModelConfig {
+        name: "m".into(),
+        api,
+        base_url: base_url.into(),
+        model: "m".into(),
+        context_window: 32768,
+        max_tokens: 1024,
+        images: false,
+        api_key: None,
+        idle_timeout_s: 30,
+        proxy: None,
+        sampling: serde_json::Map::new(),
+    }
+}
+
+fn request() -> Request {
+    Request {
+        system: "S".into(),
+        messages: vec![Message::User { content: vec![Block::Text { text: "hi".into() }] }],
+        tools: vec![],
+    }
+}
+
+fn raw(status: u16, headers: &[(&str, &str)], body: &str) -> Reply {
+    let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    Reply::Raw { status, headers, body: body.into() }
+}
+
+async fn send_with(
+    model: ModelConfig,
+    cancel: &CancellationToken,
+) -> (Result<Message, ProviderError>, Vec<StreamEvent>) {
+    let client = Client::new(&model).unwrap();
+    let body = client.body(&request());
+    let mut events = Vec::new();
+    let outcome = client.send(&body, cancel, &mut |e| events.push(e)).await;
+    (outcome, events)
+}
+
+/// Runs `script` against `api` with `idle_timeout_s`; returns the server too, for its request count.
+async fn run(
+    api: Api,
+    idle_timeout_s: u64,
+    script: Vec<Reply>,
+) -> (FakeServer, Result<Message, ProviderError>, Vec<StreamEvent>) {
+    let server = FakeServer::start(script).await;
+    let mut model = config(api, &server.url());
+    model.idle_timeout_s = idle_timeout_s;
+    let (outcome, events) = send_with(model, &CancellationToken::new()).await;
+    (server, outcome, events)
+}
+
+fn retries(events: &[StreamEvent]) -> Vec<(u32, u64, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Retry { attempt, delay_ms, reason } => Some((*attempt, *delay_ms, reason.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn retry(attempt: u32, delay_ms: u64, reason: &str) -> (u32, u64, String) {
+    (attempt, delay_ms, reason.to_string())
+}
+
+fn assistant(message: &Message) -> (&[Block], StopReason) {
+    match message {
+        Message::Assistant { content, stop, .. } => (content, *stop),
+        other => panic!("not an assistant message: {other:?}"),
+    }
+}
+
+fn text(t: &str) -> Block {
+    Block::Text { text: t.into() }
+}
+
+/// A port nothing listens on.
+async fn closed_port() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn path(api: Api) -> &'static str {
+    match api {
+        Api::Openai => "chat/completions",
+        Api::Anthropic => "messages",
+    }
+}
+
+#[test]
+fn the_known_overflow_messages_are_recognised() {
+    for body in [
+        "prompt is too long: 213462 tokens > 200000 maximum",
+        "This model's maximum context length is 8192 tokens",
+        "context_length_exceeded",
+        "the request exceeds the available context size",
+        "exceed_context_size_error",
+        "input is too long for requested model",
+        "greater than the context length",
+    ] {
+        assert!(is_overflow(400, body), "{body}");
+    }
+    assert!(is_overflow(413, ""));
+    assert!(!is_overflow(400, "invalid api key"));
+    assert!(!is_overflow(500, "prompt is too long"));
+}
+
+#[test]
+fn the_other_overflow_messages_of_pi_are_recognised_without_regard_to_case() {
+    for body in [
+        r#"{"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}"#,
+        "Your input exceeds the context window of this model",
+        "Requested token count exceeds the model's maximum context length of 131072 tokens",
+        "litellm.ContextWindowExceededError: Context Window exceeded for given call.",
+        "Input length (265330) exceeds model's maximum context length (262144).",
+        "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)",
+        "This model's maximum prompt length is 131072 but the request contains 537812 tokens",
+        "Please reduce the length of the messages or completion",
+        "Input length 9 exceeds the maximum allowed input length of 8 tokens.",
+        "The input (9 tokens) is longer than the model's context length (8 tokens).",
+        "prompt token count of 9 exceeds the limit of 8",
+        "invalid params, context window exceeds limit",
+        "Your request exceeded model token limit: 9 (requested: 10)",
+        "Prompt has 9 tokens, but the configured context size is 8 tokens",
+        "Prompt contains 9 tokens, too large for model with 8 maximum context length",
+        r#"{"code":"1261","message":"Prompt too long"}"#,
+        r#"{"code":"1261","message":"Prompt exceeds max length"}"#,
+        "model_context_window_exceeded",
+        "prompt too long; exceeded max context length by 9 tokens",
+        "Range of input length should be [1, 8]",
+        "CONTEXT LENGTH EXCEEDED",
+        "too many tokens",
+        "token limit exceeded",
+    ] {
+        assert!(is_overflow(400, body), "{body}");
+    }
+    assert!(!is_overflow(400, "ThrottlingException: Too many tokens, please wait before trying again."));
+    assert!(!is_overflow(400, "the image exceeds the limit of the upload size"));
+    assert!(!is_overflow(429, "too many tokens"));
+}
+
+#[test]
+fn the_thinking_binding_error_is_recognised() {
+    let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#;
+    assert!(is_thinking_binding_error(400, body));
+    assert!(!is_thinking_binding_error(500, body));
+    assert!(!is_thinking_binding_error(400, "prompt is too long"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_503_is_retried_after_2_then_4_seconds_and_then_succeeds() {
+    for api in APIS {
+        let script = vec![raw(503, &[], "busy"), raw(503, &[], "busy"), Reply::Text("Hello".into())];
+        let (server, outcome, events) = run(api, 0, script).await;
+        let message = outcome.unwrap();
+        assert_eq!(assistant(&message), ([text("Hello")].as_slice(), StopReason::Stop), "{api:?}");
+        assert_eq!(retries(&events), [retry(1, 2000, "HTTP 503"), retry(2, 4000, "HTTP 503")], "{api:?}");
+        assert_eq!(server.requests().len(), 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn three_failures_end_with_the_last_error() {
+    for api in APIS {
+        let script = vec![raw(503, &[], "one"), raw(502, &[], "two"), raw(503, &[], "three")];
+        let (server, outcome, events) = run(api, 0, script).await;
+        match outcome {
+            Err(ProviderError::Status { code: 503, body }) => assert_eq!(body, "three"),
+            other => panic!("{api:?}: {other:?}"),
+        }
+        assert_eq!(retries(&events), [retry(1, 2000, "HTTP 503"), retry(2, 4000, "HTTP 502")]);
+        assert_eq!(server.requests().len(), 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_is_honoured() {
+    for api in APIS {
+        let script = vec![
+            raw(429, &[("retry-after", "7")], "slow down"),
+            raw(503, &[("Retry-After", "600")], "later"),
+            Reply::Text("ok".into()),
+        ];
+        let (_, outcome, events) = run(api, 0, script).await;
+        outcome.unwrap();
+        assert_eq!(retries(&events), [retry(1, 7000, "HTTP 429"), retry(2, 60_000, "HTTP 503")], "capped at 60 s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_date_is_ignored_and_408_is_retried() {
+    for api in APIS {
+        let script = vec![raw(408, &[("retry-after", "Wed, 21 Oct 2026 07:28:00 GMT")], ""), Reply::Text("ok".into())];
+        let (_, outcome, events) = run(api, 0, script).await;
+        outcome.unwrap();
+        assert_eq!(retries(&events), [retry(1, 2000, "HTTP 408")]);
+    }
+}
+
+#[tokio::test]
+async fn a_400_is_not_retried() {
+    for api in APIS {
+        let (server, outcome, events) = run(api, 30, vec![raw(400, &[], "bad request"), Reply::Text("x".into())]).await;
+        assert!(matches!(outcome, Err(ProviderError::Status { code: 400, .. })), "{api:?}: {outcome:?}");
+        assert!(retries(&events).is_empty());
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_connection_is_retried_and_reported_as_connect() {
+    let port = closed_port().await;
+    let outcomes = both(|api| {
+        let model = config(api, &format!("http://127.0.0.1:{port}"));
+        async move { send_with(model, &CancellationToken::new()).await }
+    })
+    .await;
+    for (api, (outcome, events)) in outcomes {
+        match outcome {
+            Err(ProviderError::Connect(message)) => {
+                let url = format!("http://127.0.0.1:{port}/{}", path(api));
+                assert!(message.contains(&url), "{message}");
+            }
+            other => panic!("{api:?}: {other:?}"),
+        }
+        assert_eq!(retries(&events), [retry(1, 2000, "connection failed"), retry(2, 4000, "connection failed")]);
+    }
+}
+
+#[tokio::test]
+async fn a_connect_error_names_its_cause_and_no_secret() {
+    const KEY: &str = "sk-very-secret-0123456789";
+    let port = closed_port().await;
+    let outcomes = both(|api| {
+        let mut model = config(api, &format!("http://user:hunter2@127.0.0.1:{port}/v1"));
+        model.api_key = Some(KEY.into());
+        async move { send_with(model, &CancellationToken::new()).await }
+    })
+    .await;
+    for (api, (outcome, _)) in outcomes {
+        let Err(ProviderError::Connect(message)) = outcome else { panic!("{api:?}: {outcome:?}") };
+        assert!(message.contains(&format!("http://127.0.0.1:{port}/v1/{}", path(api))), "{message}");
+        assert!(message.contains("Connection refused"), "the source chain is in it: {message}");
+        assert!(!message.contains("hunter2") && !message.contains(KEY), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn an_overflow_answer_is_an_overflow_error_and_not_retried() {
+    let overflow = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 213462 tokens > 200000 maximum"}}"#;
+    for api in APIS {
+        let (server, outcome, events) = run(api, 30, vec![raw(400, &[], overflow), Reply::Text("x".into())]).await;
+        match outcome {
+            Err(ProviderError::Overflow(body)) => assert!(body.contains("prompt is too long"), "{body}"),
+            other => panic!("{api:?}: {other:?}"),
+        }
+        assert!(retries(&events).is_empty());
+        assert_eq!(server.requests().len(), 1);
+        let (_, outcome, _) = run(api, 30, vec![raw(413, &[], "")]).await;
+        assert!(matches!(outcome, Err(ProviderError::Overflow(_))), "{api:?}: {outcome:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_overflow_error_inside_an_anthropic_stream_is_an_overflow_error() {
+    let error = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 9 tokens > 8 maximum"}}"#;
+    let (server, outcome, _) = run(Api::Anthropic, 30, vec![Reply::Sse(vec![error.into()])]).await;
+    assert!(matches!(outcome, Err(ProviderError::Overflow(_))), "{outcome:?}");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_stalled_stream_times_out_after_the_idle_timeout_and_is_retried() {
+    let outcomes = both(|api| async move {
+        let begin = Instant::now();
+        let outcome = run(api, 1, vec![Reply::Stall, Reply::Text("late".into())]).await;
+        (begin.elapsed(), outcome)
+    })
+    .await;
+    for (api, (elapsed, (server, outcome, events))) in outcomes {
+        let message = outcome.unwrap();
+        assert_eq!(assistant(&message).0, [text("late")], "{api:?}");
+        assert_eq!(retries(&events), [retry(1, 2000, "no data for 1 s")]);
+        assert_eq!(server.requests().len(), 2);
+        assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_idle_timeout_after_the_stop_reason_is_not_an_error() {
+    let openai = vec![
+        r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"done"},"finish_reason":null}]}"#.to_string(),
+        r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#.to_string(),
+    ];
+    let anthropic = vec![
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#.to_string(),
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"done"}}"#.to_string(),
+        r#"{"type":"content_block_stop","index":0}"#.to_string(),
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#.to_string(),
+    ];
+    for (api, frames) in [(Api::Openai, openai), (Api::Anthropic, anthropic)] {
+        // The frames, then the connection stays open: an Sse reply followed by nothing would close it.
+        let server = held_open(frames).await;
+        let mut model = config(api, &server);
+        model.idle_timeout_s = 1;
+        let (outcome, events) = send_with(model, &CancellationToken::new()).await;
+        let message = outcome.unwrap();
+        assert_eq!(assistant(&message), ([text("done")].as_slice(), StopReason::Stop), "{api:?}");
+        assert!(retries(&events).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cancelling_returns_the_partial_message_as_aborted() {
+    for api in APIS {
+        let server =
+            FakeServer::start(vec![Reply::Slow(vec!["Hel".into(), "lo".into()], Duration::from_secs(30))]).await;
+        let client = Client::new(&config(api, &server.url())).unwrap();
+        let body = client.body(&request());
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let mut events = Vec::new();
+        let begin = Instant::now();
+        let message = client
+            .send(&body, &cancel, &mut |e| {
+                events.push(e);
+                trigger.cancel();
+            })
+            .await
+            .unwrap();
+        assert_eq!(assistant(&message), ([text("Hel")].as_slice(), StopReason::Aborted), "{api:?}");
+        assert_eq!(events, [StreamEvent::Text("Hel".into())]);
+        assert!(begin.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[tokio::test]
+async fn cancelling_during_a_retry_wait_returns_at_once() {
+    for api in APIS {
+        let server = FakeServer::start(vec![raw(503, &[], "busy"), Reply::Text("never".into())]).await;
+        let client = Client::new(&config(api, &server.url())).unwrap();
+        let body = client.body(&request());
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let mut events = Vec::new();
+        let begin = Instant::now();
+        let message = client
+            .send(&body, &cancel, &mut |e| {
+                if matches!(e, StreamEvent::Retry { .. }) {
+                    trigger.cancel();
+                }
+                events.push(e);
+            })
+            .await
+            .unwrap();
+        assert!(begin.elapsed() < Duration::from_secs(1), "{:?}", begin.elapsed());
+        assert_eq!(assistant(&message), ([].as_slice(), StopReason::Aborted), "{api:?}");
+        assert_eq!(retries(&events), [retry(1, 2000, "HTTP 503")]);
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_stream_cut_after_content_arrived_is_not_retried() {
+    let openai = vec![r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}"#];
+    let anthropic = vec![
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#,
+    ];
+    for (api, frames) in [(Api::Openai, openai), (Api::Anthropic, anthropic)] {
+        let cut = Reply::Sse(frames.into_iter().map(String::from).collect());
+        let (server, outcome, events) = run(api, 30, vec![cut, Reply::Text("again".into())]).await;
+        assert!(matches!(outcome, Err(ProviderError::Protocol(_))), "{api:?}: {outcome:?}");
+        assert_eq!(events, [StreamEvent::Text("Hel".into())]);
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_event_after_content_is_not_retried() {
+    let error = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+    let frames = vec![
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#.to_string(),
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hel"}}"#.to_string(),
+        error.to_string(),
+    ];
+    let (server, outcome, _) = run(Api::Anthropic, 0, vec![Reply::Sse(frames), Reply::Text("x".into())]).await;
+    assert!(matches!(outcome, Err(ProviderError::Status { code: 529, .. })), "{outcome:?}");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_base_url_with_a_trailing_slash_is_joined_with_one_slash() {
+    for api in APIS {
+        for suffix in ["/", "/v1/"] {
+            let server = FakeServer::start(vec![Reply::Text("ok".into())]).await;
+            let model = config(api, &format!("{}{suffix}", server.url()));
+            send_with(model, &CancellationToken::new()).await.0.unwrap();
+            let expected = format!("{}{}", suffix, path(api));
+            assert_eq!(server.raw_requests()[0].path, expected, "{api:?}");
+        }
+    }
+}
+
+/// `f` for both formats at once (the real-time retry tests wait seconds), in the order of `APIS`.
+async fn both<F: std::future::Future>(f: impl Fn(Api) -> F) -> [(Api, F::Output); 2] {
+    let (openai, anthropic) = tokio::join!(f(Api::Openai), f(Api::Anthropic));
+    [(Api::Openai, openai), (Api::Anthropic, anthropic)]
+}
+
+/// A one-shot server that answers 200 with `frames` as server-sent events and keeps the socket open.
+async fn held_open(frames: Vec<String>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 65536];
+        let _ = stream.read(&mut buf).await;
+        let mut answer = String::from("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n");
+        for frame in frames {
+            answer.push_str(&format!("data: {frame}\n\n"));
+        }
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    url
+}

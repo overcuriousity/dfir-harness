@@ -375,9 +375,16 @@ async fn a_stream_that_ends_inside_a_tool_call_is_a_protocol_error() {
     assert!(matches!(outcome, Err(ProviderError::Protocol(_))), "{outcome:?}");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_error_object_inside_the_stream_is_a_status_error() {
-    let (_, outcome, _) = run(vec![Reply::Sse(vec![r#"{"error":{"message":"boom"}}"#.into()])]).await;
+    // A 500 is retried: the script answers all three attempts. No idle timer under paused time.
+    let server = FakeServer::start(vec![Reply::Sse(vec![r#"{"error":{"message":"boom"}}"#.into()]); 3]).await;
+    let mut model = config(&server.url());
+    model.idle_timeout_s = 0;
+    let client = Client::new(&model).unwrap();
+    let body = client.body(&request(vec![user("hi")], vec![]));
+    let outcome = client.send(&body, &CancellationToken::new(), &mut |_| {}).await;
+    assert_eq!(server.requests().len(), 3);
     match outcome {
         Err(ProviderError::Status { code, body }) => {
             assert_eq!(code, 500);
@@ -453,7 +460,7 @@ async fn server_info_is_the_models_answer_or_none() {
     assert_eq!(Client::new(&config(&url)).unwrap().server_info().await, None);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unreachable_server_is_a_connect_error_naming_the_url() {
     let client = Client::new(&config("http://127.0.0.1:1")).unwrap();
     let body = client.body(&request(vec![user("hi")], vec![]));
@@ -526,4 +533,30 @@ async fn a_tool_name_repeated_in_every_fragment_is_set_once() {
     let message = outcome.unwrap();
     assert_eq!(parts(&message).0, [call("c1", json!({"path":"a"}))]);
     assert_eq!(events, [StreamEvent::ToolCallStarted { name: "read".into() }]);
+}
+
+#[tokio::test]
+async fn finish_reason_tool_calls_without_a_call_and_end_are_stop() {
+    for reason in ["tool_calls", "end"] {
+        let (_, outcome, _) = run(vec![sse(&[delta(json!({"content":"plain"})), finish(reason)])]).await;
+        let message = outcome.unwrap();
+        assert_eq!((parts(&message).0, parts(&message).2), ([text("plain")].as_slice(), StopReason::Stop), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_finish_reason_with_a_tool_call_is_tool_use() {
+    let start = delta(json!({"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{}"}}]}));
+    let (_, outcome, _) = run(vec![Reply::Sse(vec![start.to_string(), "[DONE]".into()])]).await;
+    let message = outcome.unwrap();
+    assert_eq!((parts(&message).0, parts(&message).2), ([call("c1", json!({}))].as_slice(), StopReason::ToolUse));
+}
+
+#[tokio::test]
+async fn an_empty_data_keep_alive_is_skipped() {
+    let chunks =
+        vec![String::new(), delta(json!({"content":"x"})).to_string(), String::new(), finish("stop").to_string()];
+    let (_, outcome, _) = run(vec![Reply::Sse(chunks)]).await;
+    let message = outcome.unwrap();
+    assert_eq!(parts(&message).0, [text("x")]);
 }

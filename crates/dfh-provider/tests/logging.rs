@@ -35,37 +35,48 @@ async fn the_api_key_is_never_logged() {
     let capture = Capture::default();
     let subscriber =
         tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_writer(capture.clone()).finish();
-    let server = FakeServer::start(vec![
-        Reply::Text("a".into()),
-        Reply::Raw { status: 401, headers: vec![], body: "no".into() },
-    ])
-    .await;
-    let model = ModelConfig {
-        name: "m".into(),
-        api: Api::Openai,
-        base_url: server.url(),
-        model: "m".into(),
-        context_window: 1000,
-        max_tokens: 100,
-        images: false,
-        api_key: Some(KEY.into()),
-        idle_timeout_s: 30,
-        proxy: None,
-        sampling: serde_json::Map::new(),
-    };
     let _guard = tracing::subscriber::set_default(subscriber);
-    let client = Client::new(&model).unwrap();
-    let request = Request {
-        system: "S".into(),
-        messages: vec![Message::User { content: vec![Block::Text { text: "hi".into() }] }],
-        tools: vec![],
-    };
-    let body = client.body(&request);
-    client.send(&body, &CancellationToken::new(), &mut |_| {}).await.unwrap();
-    assert!(client.send(&body, &CancellationToken::new(), &mut |_| {}).await.is_err());
-    assert!(client.server_info().await.is_some());
+    for api in [Api::Openai, Api::Anthropic] {
+        let server = FakeServer::start(vec![
+            Reply::Text("a".into()),
+            Reply::Raw { status: 401, headers: vec![], body: "no".into() },
+        ])
+        .await;
+        let model = ModelConfig {
+            name: "m".into(),
+            api,
+            base_url: server.url(),
+            model: "m".into(),
+            context_window: 1000,
+            max_tokens: 100,
+            images: false,
+            api_key: Some(KEY.into()),
+            idle_timeout_s: 30,
+            proxy: None,
+            sampling: serde_json::Map::new(),
+        };
+        let client = Client::new(&model).unwrap();
+        let request = Request {
+            system: "S".into(),
+            messages: vec![Message::User { content: vec![Block::Text { text: "hi".into() }] }],
+            tools: vec![],
+        };
+        let body = client.body(&request);
+        client.send(&body, &CancellationToken::new(), &mut |_| {}).await.unwrap();
+        assert!(client.send(&body, &CancellationToken::new(), &mut |_| {}).await.is_err());
+        assert!(client.server_info().await.is_some());
+        let sent = server.raw_requests();
+        assert!(
+            sent.iter().all(|r| r.header("authorization").or(r.header("x-api-key")).is_some_and(|v| v.contains(KEY))),
+            "{api:?}: the key was sent"
+        );
+        assert!(!format!("{model:?}").contains(KEY));
+    }
     let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-    assert!(logged.contains("model request answered"), "something was logged: {logged:?}");
+    assert_eq!(
+        logged.matches("model request answered").count(),
+        4,
+        "something was logged for both formats: {logged:?}"
+    );
     assert!(!logged.contains(KEY), "the key is in the log");
-    assert!(!format!("{model:?}").contains(KEY));
 }

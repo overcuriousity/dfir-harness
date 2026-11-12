@@ -140,6 +140,12 @@ pub enum StreamEvent {
     Retry { attempt: u32, delay_ms: u64, reason: String },
 }
 
+/// The stop reason of a complete reply that named none: both formats call it `ToolUse` when it carries
+/// structured tool calls.
+pub(crate) fn missing_stop(has_calls: bool) -> StopReason {
+    if has_calls { StopReason::ToolUse } else { StopReason::Stop }
+}
+
 /// Characters / 3.5 rounded up, plus 1200 per image.
 pub fn estimate_tokens(text_chars: usize, images: usize) -> u64 {
     let chars = text_chars as u64;

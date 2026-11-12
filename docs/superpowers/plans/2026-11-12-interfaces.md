@@ -475,6 +475,9 @@ impl Client {
 pub enum ProviderError { Overflow(String), Status { code: u16, body: String }, Connect(String),
                          Protocol(String), Config(String) }
 
+pub fn is_overflow(status: u16, body: &str) -> bool;                // 413, or a 4xx (not 429) with a known overflow message
+pub fn is_thinking_binding_error(status: u16, body: &str) -> bool;  // 400 and "`signature` in `thinking` block" (D24)
+
 pub fn request_body(model: &ModelConfig, request: &Request) -> serde_json::Value;   // deterministic, no client needed
 pub fn body_bytes(body: &serde_json::Value) -> Vec<u8>;             // the bytes sent and hashed
 
@@ -489,6 +492,13 @@ pub mod testkit { pub struct FakeServer; /* I5 testkit below */ }
 
 - `send` returns `Ok` with `stop: Aborted` and the partial content when cancelled. It returns `Err` after the retries
   are used up; the agent turns that into an assistant message with `stop: Error`.
+- Retry: three attempts; connection errors, the idle timeout, 408, 429 and 5xx (also as an in-stream error) are
+  retried after 2 s, then 4 s, or after `Retry-After` whole seconds (at most 60 s; an HTTP date is ignored). Each
+  retry first emits `Retry { attempt, delay_ms, reason }`, `reason` one phrase: "HTTP 503", "connection failed",
+  "no data for 30 s". Nothing is retried once a content event was emitted. An overflow answer (`is_overflow`) is
+  `Overflow`, not retried. The idle timeout also covers the wait for the response headers; once the stop reason has
+  arrived, a stream that goes quiet is complete. A `Connect` message names the endpoint URL (no user name or
+  password) and the error's source chain.
 - A tool call whose arguments cannot be repaired carries `arguments: Value::String(<raw text>)`.
 - `testkit::FakeServer::start(script: Vec<Reply>) -> FakeServer` (async); `url() -> String` (base URL);
   `requests() -> Vec<serde_json::Value>` (bodies received, in order, `GET /models` excluded);

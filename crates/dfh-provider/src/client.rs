@@ -7,6 +7,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProviderError, Result};
+use crate::retry::{self, Failure};
 use crate::sse::{SseEvent, SseParser};
 use crate::types::{Api, Message, ModelConfig, Request, StreamEvent};
 use crate::{anthropic, openai};
@@ -52,6 +53,14 @@ impl Wire {
         match self {
             Wire::Openai(stream) => stream.finish(ended),
             Wire::Anthropic(stream) => stream.finish(ended),
+        }
+    }
+
+    /// Whether the reply's stop reason has arrived, so a stream that goes quiet now is complete.
+    fn stopped(&self) -> bool {
+        match self {
+            Wire::Openai(stream) => stream.stopped(),
+            Wire::Anthropic(stream) => stream.stopped(),
         }
     }
 }
@@ -100,7 +109,9 @@ impl Client {
     }
 
     /// Sends `body` and reads the streamed reply into an assistant message. When `cancel` fires it returns
-    /// what has arrived with `stop: Aborted`.
+    /// what has arrived with `stop: Aborted`. A connection error, an idle timeout, 408, 429 or 5xx is
+    /// retried (three attempts in all, each announced by a `Retry` event), but never once a content event
+    /// was emitted: a second attempt would repeat it. An overflow answer is `Overflow`.
     pub async fn send(
         &self,
         body: &Value,
@@ -108,8 +119,33 @@ impl Client {
         on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<Message> {
         let bytes = body_bytes(body);
-        // Retry, overflow detection and their `Retry` events wrap this call.
-        self.attempt(bytes, cancel, on_event).await
+        let mut emitted = false;
+        let mut attempt = 1;
+        loop {
+            let mut forward = |event: StreamEvent| {
+                emitted = true;
+                on_event(event);
+            };
+            let failure = match self.attempt(bytes.clone(), cancel, &mut forward).await {
+                Ok(message) => return Ok(message),
+                Err(failure) => failure,
+            };
+            let cause = match failure.cause {
+                Some(cause) if !emitted && attempt < retry::ATTEMPTS => cause,
+                _ => return Err(failure.error),
+            };
+            let delay = retry::delay(attempt, failure.retry_after);
+            let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+            let reason = cause.reason();
+            tracing::info!(attempt, delay_ms, %reason, error = %failure.error, "model request retried");
+            on_event(StreamEvent::Retry { attempt, delay_ms, reason });
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Wire::new(&self.model).finish(Ended::Aborted),
+                () = tokio::time::sleep(delay) => {}
+            }
+            attempt += 1;
+        }
     }
 
     /// `GET {base_url}/models` with the same authorisation: the parsed answer, or `None` on any failure.
@@ -149,25 +185,56 @@ impl Client {
         format!("{}/{path}", self.model.base_url.trim_end_matches('/'))
     }
 
-    /// One request and one stream read.
+    /// The URL of the streaming endpoint as errors show it: without user name or password.
+    fn shown_url(&self) -> String {
+        let url = self.url(self.endpoint());
+        match reqwest::Url::parse(&url) {
+            Ok(mut parsed) => {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                parsed.to_string()
+            }
+            Err(_) => url,
+        }
+    }
+
+    /// The idle timeout, `None` for no limit.
+    fn idle(&self) -> Option<Duration> {
+        Some(Duration::from_secs(self.model.idle_timeout_s)).filter(|idle| !idle.is_zero())
+    }
+
+    fn idle_failure(&self) -> Failure {
+        let seconds = self.model.idle_timeout_s;
+        Failure::idle(ProviderError::Connect(format!("{}: no data for {seconds} s", self.shown_url())), seconds)
+    }
+
+    /// One request and one stream read. The idle timeout also covers the wait for the response headers.
     async fn attempt(
         &self,
         bytes: Vec<u8>,
         cancel: &CancellationToken,
         on_event: &mut (dyn FnMut(StreamEvent) + Send),
-    ) -> Result<Message> {
-        let mut stream = Wire::new(&self.model);
+    ) -> std::result::Result<Message, Failure> {
+        let mut wire = Wire::new(&self.model);
+        let request = async {
+            match self.idle() {
+                None => self.request(bytes).await,
+                Some(idle) => {
+                    tokio::time::timeout(idle, self.request(bytes)).await.unwrap_or_else(|_| Err(self.idle_failure()))
+                }
+            }
+        };
         let response = tokio::select! {
             biased;
-            () = cancel.cancelled() => return stream.finish(Ended::Aborted),
-            response = self.request(bytes) => response?,
+            () = cancel.cancelled() => return Ok(wire.finish(Ended::Aborted)?),
+            response = request => response?,
         };
-        let ended = self.read_stream(response, cancel, |event| stream.push(&event, on_event)).await?;
-        stream.finish(ended)
+        let ended = self.read_stream(response, cancel, &mut wire, on_event).await?;
+        Ok(wire.finish(ended)?)
     }
 
     /// Makes the request; a non-2xx answer is a `Status` error carrying the start of its body.
-    async fn request(&self, bytes: Vec<u8>) -> Result<reqwest::Response> {
+    async fn request(&self, bytes: Vec<u8>) -> std::result::Result<reqwest::Response, Failure> {
         let url = self.url(self.endpoint());
         let request = self
             .http
@@ -175,35 +242,38 @@ impl Client {
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "text/event-stream")
             .body(bytes);
-        let response = self.authorize(request).send().await.map_err(|e| connect_error(&url, e))?;
+        let response = self.authorize(request).send().await.map_err(|e| self.connect_error(e))?;
         let status = response.status();
-        tracing::debug!(%url, status = status.as_u16(), "model request answered");
+        tracing::debug!(url = %self.shown_url(), status = status.as_u16(), "model request answered");
         if status.is_success() {
             return Ok(response);
         }
+        let retry_after = retry::retry_after(response.headers());
         let body = match tokio::time::timeout(INFO_TIMEOUT, response.text()).await {
             Ok(Ok(text)) => text,
             _ => String::new(),
         };
-        Err(ProviderError::Status { code: status.as_u16(), body: openai::clip(&body, openai::ERROR_TEXT_MAX) })
+        let error = ProviderError::Status { code: status.as_u16(), body: openai::clip(&body, openai::ERROR_TEXT_MAX) };
+        Err(Failure { retry_after, ..Failure::from(error) })
     }
 
-    /// Reads the response body as events until `handle` says stop, the server closes, `cancel` fires, or no
-    /// data comes for `idle_timeout_s` seconds (0: no limit).
+    /// Reads the response body into `wire` until it says stop, the server closes, `cancel` fires, or no
+    /// data comes for `idle_timeout_s` seconds (0: no limit) — which ends the stream normally once the
+    /// stop reason has arrived.
     async fn read_stream(
         &self,
         mut response: reqwest::Response,
         cancel: &CancellationToken,
-        mut handle: impl FnMut(SseEvent) -> Result<bool>,
-    ) -> Result<Ended> {
-        let idle = Duration::from_secs(self.model.idle_timeout_s);
+        wire: &mut Wire,
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
+    ) -> std::result::Result<Ended, Failure> {
+        let idle = self.idle();
         let mut parser = SseParser::new();
         loop {
             let next = async {
-                if idle.is_zero() {
-                    Ok(response.chunk().await)
-                } else {
-                    tokio::time::timeout(idle, response.chunk()).await
+                match idle {
+                    None => Ok(response.chunk().await),
+                    Some(idle) => tokio::time::timeout(idle, response.chunk()).await,
                 }
             };
             let chunk = tokio::select! {
@@ -212,28 +282,38 @@ impl Client {
                 chunk = next => chunk,
             };
             let chunk = match chunk {
-                Err(_) => {
-                    return Err(ProviderError::Connect(format!(
-                        "{}: no data for {} s",
-                        self.url(self.endpoint()),
-                        idle.as_secs()
-                    )));
-                }
-                Ok(Err(e)) => return Err(connect_error(&self.url(self.endpoint()), e)),
+                Err(_) if wire.stopped() => return Ok(Ended::Eof),
+                Err(_) => return Err(self.idle_failure()),
+                Ok(Err(e)) => return Err(self.connect_error(e)),
                 Ok(Ok(None)) => return Ok(Ended::Eof),
                 Ok(Ok(Some(chunk))) => chunk,
             };
             for event in parser.push(&chunk) {
-                if handle(event)? {
+                // A cancel from inside `on_event` takes effect before the next event of the same chunk.
+                if cancel.is_cancelled() {
+                    return Ok(Ended::Aborted);
+                }
+                if wire.push(&event, on_event)? {
                     return Ok(Ended::Done);
                 }
             }
         }
     }
-}
 
-fn connect_error(url: &str, error: reqwest::Error) -> ProviderError {
-    ProviderError::Connect(format!("{url}: {}", error.without_url()))
+    /// The URL and the whole source chain: reqwest's own text says only "error sending request".
+    fn connect_error(&self, error: reqwest::Error) -> Failure {
+        let error = error.without_url();
+        let mut text = error.to_string();
+        let mut source = std::error::Error::source(&error);
+        while let Some(inner) = source {
+            let part = inner.to_string();
+            if !text.ends_with(&part) {
+                text = format!("{text}: {part}");
+            }
+            source = inner.source();
+        }
+        Failure::from(ProviderError::Connect(format!("{}: {text}", self.shown_url())))
+    }
 }
 
 /// The request body of `request` for `model`. Deterministic: it depends on nothing but its arguments.

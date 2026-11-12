@@ -457,10 +457,14 @@ async fn an_unknown_stop_reason_is_an_error_naming_it() {
     assert!(error.unwrap().contains("pause_turn"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_error_event_ends_the_stream_as_a_status_error() {
+    // A 529 is retried: the script answers all three attempts. No idle timer under paused time.
     let error = json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}});
-    let (_, outcome, _) = run(vec![sse(&[start(json!({"input_tokens":1})), error])]).await;
+    let mut model = config("http://unused");
+    model.idle_timeout_s = 0;
+    let (server, outcome, _) = run_with(model, vec![sse(&[start(json!({"input_tokens":1})), error]); 3]).await;
+    assert_eq!(server.requests().len(), 3);
     match outcome {
         Err(ProviderError::Status { code, body }) => {
             assert_eq!(code, 529);
@@ -534,4 +538,61 @@ async fn a_cancelled_send_returns_what_it_has_as_aborted_without_the_tool_call()
     });
     let message = client.send(&body, &cancel, &mut |_| {}).await.unwrap();
     assert_eq!(parts(&message).2, StopReason::Aborted);
+}
+
+#[tokio::test]
+async fn a_missing_stop_reason_with_a_tool_call_is_tool_use() {
+    let events = [
+        start(json!({"input_tokens":1})),
+        block_start(0, json!({"type":"tool_use","id":"t1","name":"read","input":{}})),
+        block_stop(0),
+        json!({"type":"message_stop"}),
+    ];
+    let (_, outcome, _) = run(vec![sse(&events)]).await;
+    let message = outcome.unwrap();
+    assert_eq!((parts(&message).0, parts(&message).2), ([call("t1", json!({}))].as_slice(), StopReason::ToolUse));
+}
+
+#[tokio::test]
+async fn on_abort_a_thinking_block_is_kept_only_when_its_block_was_closed() {
+    let events = [
+        start(json!({"input_tokens":1})),
+        block_start(0, json!({"type":"thinking","thinking":""})),
+        block_delta(0, json!({"type":"thinking_delta","thinking":"first"})),
+        block_delta(0, json!({"type":"signature_delta","signature":"sig"})),
+        block_stop(0),
+        block_start(1, json!({"type":"thinking","thinking":""})),
+        block_delta(1, json!({"type":"thinking_delta","thinking":"second"})),
+        block_delta(1, json!({"type":"signature_delta","signature":"half"})),
+    ];
+    let server = FakeServer::start(vec![sse(&events)]).await;
+    let client = Client::new(&config(&server.url())).unwrap();
+    let body = client.body(&request(vec![user("hi")], vec![]));
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let mut on_event = |event: StreamEvent| {
+        if event == StreamEvent::Thinking("second".into()) {
+            trigger.cancel();
+        }
+    };
+    let message = client.send(&body, &cancel, &mut on_event).await.unwrap();
+    assert_eq!(
+        (parts(&message).0, parts(&message).2),
+        ([thinking("first", Some("sig"))].as_slice(), StopReason::Aborted)
+    );
+}
+
+#[test]
+fn an_empty_signature_is_not_replayed() {
+    let body = body_of(vec![user("q"), assistant(vec![thinking("t", Some("")), text("a")]), user("r")]);
+    assert_eq!(body["messages"][1]["content"], json!([{"type":"text","text":"a"}]));
+}
+
+#[test]
+fn tool_call_arguments_that_are_not_an_object_are_replayed_as_an_empty_object() {
+    for arguments in [json!([1, 2]), json!("[1]"), json!("broken"), json!(7), Value::Null] {
+        let body =
+            body_of(vec![user("q"), assistant(vec![call("c1", arguments.clone())]), result("c1", vec![text("ok")])]);
+        assert_eq!(body["messages"][1]["content"][0]["input"], json!({}), "{arguments}");
+    }
 }

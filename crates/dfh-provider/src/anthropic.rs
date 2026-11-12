@@ -7,7 +7,9 @@ use crate::error::{ProviderError, Result};
 use crate::openai::{ERROR_TEXT_MAX, clip};
 use crate::sse::SseEvent;
 use crate::toolcall::repair_json;
-use crate::types::{Block, Message, ModelConfig, Request, StopReason, StreamEvent, Usage, estimate_tokens};
+use crate::types::{
+    Block, Message, ModelConfig, Request, StopReason, StreamEvent, Usage, estimate_tokens, missing_stop,
+};
 
 /// The request body. `sampling` is merged into the top level after `max_tokens` (so it can override it)
 /// and before `messages`, `model`, `stream`, `system` and `tools` (so it cannot).
@@ -104,15 +106,18 @@ fn assistant_blocks(content: &[Block], same_model: bool) -> Vec<Value> {
             Block::Text { text } if !text.is_empty() => Some(json!({"type": "text", "text": text})),
             Block::Thinking { text, signature, redacted } if same_model => match (redacted, signature) {
                 (Some(data), _) => Some(json!({"type": "redacted_thinking", "data": data})),
-                (None, Some(signature)) => Some(json!({"type": "thinking", "thinking": text, "signature": signature})),
-                (None, None) => None,
+                (None, Some(signature)) if !signature.is_empty() => {
+                    Some(json!({"type": "thinking", "thinking": text, "signature": signature}))
+                }
+                (None, _) => None,
             },
             Block::ToolCall { id, name, arguments, .. } => {
                 // Arguments that could not be repaired are text; the API wants an object.
                 let input = match arguments {
-                    Value::String(raw) => serde_json::from_str(raw).unwrap_or_else(|_| json!({})),
+                    Value::String(raw) => serde_json::from_str(raw).unwrap_or(Value::Null),
                     other => other.clone(),
                 };
+                let input = if input.is_object() { input } else { json!({}) };
                 Some(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
             }
             _ => None,
@@ -126,6 +131,9 @@ enum Part {
         text: String,
         signature: Option<String>,
         redacted: Option<String>,
+        /// Whether its `content_block_stop` arrived: an aborted reply keeps only closed thinking blocks,
+        /// since a cut-off one with a signature would be refused when replayed.
+        closed: bool,
     },
     Call {
         id: String,
@@ -180,6 +188,14 @@ impl Stream {
             }
             "content_block_start" => self.start(&value, on_event),
             "content_block_delta" => self.delta(&value, on_event),
+            "content_block_stop" => {
+                let index = value["index"].as_u64().unwrap_or(0);
+                if let Some(position) = self.indexes.iter().rposition(|i| *i == index)
+                    && let Part::Thinking { closed, .. } = &mut self.parts[position]
+                {
+                    *closed = true;
+                }
+            }
             "message_delta" => {
                 if let Some(reason) = value["delta"]["stop_reason"].as_str() {
                     self.stop = Some(reason.to_string());
@@ -202,7 +218,6 @@ impl Stream {
                     body: clip(&error.to_string(), ERROR_TEXT_MAX),
                 });
             }
-            // `content_block_stop` needs nothing: the tool input is parsed once, when the message is built.
             // `ping` and event types this client does not know are ignored.
             _ => {}
         }
@@ -228,12 +243,14 @@ impl Stream {
                     text: text.to_string(),
                     signature: block["signature"].as_str().map(str::to_string),
                     redacted: None,
+                    closed: false,
                 }
             }
             "redacted_thinking" => Part::Thinking {
                 text: String::new(),
                 signature: None,
                 redacted: Some(block["data"].as_str().unwrap_or("").to_string()),
+                closed: false,
             },
             "tool_use" => {
                 let name = block["name"].as_str().unwrap_or("").to_string();
@@ -277,16 +294,23 @@ impl Stream {
         }
     }
 
+    /// Whether `message_stop` or a stop reason has arrived.
+    pub fn stopped(&self) -> bool {
+        self.done || self.stop.is_some()
+    }
+
     /// The assistant message, once the stream has ended as `ended` says.
     pub fn finish(self, ended: Ended) -> Result<Message> {
         if ended == Ended::Aborted {
             return Ok(self.message(StopReason::Aborted, None, false));
         }
-        if !self.done {
+        if !self.stopped() {
             return Err(ProviderError::Protocol("the stream ended before the reply was complete".into()));
         }
+        let has_calls = self.parts.iter().any(|part| matches!(part, Part::Call { .. }));
         let (stop, error) = match self.stop.as_deref() {
-            None | Some("end_turn" | "stop_sequence") => (StopReason::Stop, None),
+            None => (missing_stop(has_calls), None),
+            Some("end_turn" | "stop_sequence") => (StopReason::Stop, None),
             Some("max_tokens") => (StopReason::Length, None),
             Some("tool_use") => (StopReason::ToolUse, None),
             Some("refusal") => (StopReason::Error, Some(self.refusal.clone().unwrap_or_else(refusal_default))),
@@ -295,7 +319,8 @@ impl Stream {
         Ok(self.message(stop, error, true))
     }
 
-    /// `complete: false` (an abort) drops tool calls: their input may be cut off.
+    /// `complete: false` (an abort) drops tool calls, whose input may be cut off, and thinking blocks that
+    /// were not closed.
     fn message(self, stop: StopReason, error: Option<String>, complete: bool) -> Message {
         let mut content = Vec::new();
         let mut chars = 0;
@@ -307,8 +332,11 @@ impl Stream {
                         content.push(Block::Text { text: text.clone() });
                     }
                 }
-                Part::Thinking { text, signature, redacted } => {
+                Part::Thinking { text, signature, redacted, closed } => {
                     chars += text.chars().count();
+                    if !complete && !closed {
+                        continue;
+                    }
                     content.push(Block::Thinking {
                         text: text.clone(),
                         signature: signature.clone(),

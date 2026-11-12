@@ -6,7 +6,9 @@ use crate::client::Ended;
 use crate::error::{ProviderError, Result};
 use crate::sse::SseEvent;
 use crate::toolcall::{repair_json, text_tool_calls};
-use crate::types::{Block, Message, ModelConfig, Request, StopReason, StreamEvent, Usage, estimate_tokens};
+use crate::types::{
+    Block, Message, ModelConfig, Request, StopReason, StreamEvent, Usage, estimate_tokens, missing_stop,
+};
 
 /// The longest stretch of server text kept in an error.
 pub(crate) const ERROR_TEXT_MAX: usize = 2000;
@@ -172,6 +174,10 @@ impl Stream {
     /// Takes one event. Returns whether the stream is over (`[DONE]`).
     pub fn push(&mut self, event: &SseEvent, on_event: &mut (dyn FnMut(StreamEvent) + Send)) -> Result<bool> {
         let data = event.data.trim();
+        // An empty `data:` line is a keep-alive.
+        if data.is_empty() {
+            return Ok(false);
+        }
         if data == "[DONE]" {
             self.done = true;
             return Ok(true);
@@ -254,18 +260,24 @@ impl Stream {
         }
     }
 
+    /// Whether `[DONE]` or a finish reason has arrived.
+    pub fn stopped(&self) -> bool {
+        self.done || self.finish.is_some()
+    }
+
     /// The assistant message, once the stream has ended as `ended` says.
     pub fn finish(self, ended: Ended) -> Result<Message> {
         if ended == Ended::Aborted {
             return Ok(self.message(StopReason::Aborted, false));
         }
-        if !self.done && self.finish.is_none() {
+        if !self.stopped() {
             return Err(ProviderError::Protocol("the stream ended before the reply was complete".into()));
         }
+        // `tool_calls` without a call is a plain stop; `message` makes any reply with calls `ToolUse`.
         let stop = match self.finish.as_deref() {
-            None | Some("stop") => StopReason::Stop,
+            None => missing_stop(!self.calls.is_empty()),
+            Some("stop" | "end" | "tool_calls" | "function_call") => StopReason::Stop,
             Some("length") => StopReason::Length,
-            Some("tool_calls" | "function_call") => StopReason::ToolUse,
             Some(other) => {
                 return Err(ProviderError::Protocol(format!("the server ended the reply with `{other}`")));
             }
