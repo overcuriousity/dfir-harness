@@ -54,6 +54,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: shellcheck install.sh scripts/bundle.sh # repo-specific
 
+  sandbox:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash # -eo pipefail, so that tee does not hide a failing test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: As the runner starts (AppArmor may restrict user namespaces)
+        run: cargo test -p dfh-sandbox -- --nocapture 2>&1 | tee restricted.log
+      - name: Unprivileged, user namespaces allowed
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          cargo test -p dfh-sandbox -- --nocapture 2>&1 | tee full.log
+          ! grep -E '^SKIPPED .*: user namespaces' full.log
+      - name: With a delegated cgroup
+        # The test binary runs alone in the scope: cargo would stay in it as a member process, and a cgroup with
+        # member processes cannot enable controllers for its children.
+        run: |
+          uid=$(id -u)
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          bin=$(cargo test -p dfh-sandbox --test cgroup --no-run --message-format=json | jq -r 'select(.target.name == "cgroup" and .executable) | .executable')
+          systemd-run --user --scope -p Delegate=yes -- "$bin" --nocapture 2>&1 | tee cgroup.log
+          ! grep -E '^SKIPPED .*: delegated cgroup v2' cgroup.log
+
   build-musl:
     runs-on: ubuntu-latest
     strategy:

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{skip, userns_available, worker};
+use common::{host_python3, skip, userns_available, worker};
 
 #[test]
 fn a_program_runs_as_the_invoking_user_inside_a_fresh_root() {
@@ -39,10 +39,6 @@ fn the_program_runs_with_no_capabilities_and_an_empty_bounding_set() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(text.lines().any(|l| l == "CapEff:\t0000000000000000"), "{text}");
     assert!(text.lines().any(|l| l == "CapBnd:\t0000000000000000"), "{text}");
-}
-
-fn host_python3() -> Option<std::path::PathBuf> {
-    ["/usr/bin/python3", "/usr/local/bin/python3"].iter().map(std::path::PathBuf::from).find(|p| p.exists())
 }
 
 #[test]

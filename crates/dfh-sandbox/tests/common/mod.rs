@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 pub fn worker() -> Command {
@@ -22,4 +23,8 @@ pub fn userns_available() -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+pub fn host_python3() -> Option<PathBuf> {
+    ["/usr/bin/python3", "/usr/local/bin/python3"].iter().map(PathBuf::from).find(|p| p.exists())
 }

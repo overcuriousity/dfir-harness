@@ -8,6 +8,8 @@ pub enum SandboxError {
     Io { step: String, source: io::Error },
     #[error("The sandbox could not drop its capabilities ({0}).")]
     Caps(#[from] caps::errors::CapsError),
+    #[error("The call group name {0:?} is not a single file name; use letters, digits, '-' or '_'.")]
+    CallGroupName(String),
     #[error("The worker does not understand the arguments {0:?}; it is started only by dfir-harness itself.")]
     Usage(Vec<String>),
 }
