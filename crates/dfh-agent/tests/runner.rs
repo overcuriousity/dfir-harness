@@ -752,6 +752,46 @@ async fn a_call_after_the_directories_above_a_masked_path_were_moved_aside_does_
     assert_eq!(case.entries(EntryType::ToolResult)[1]["output"], Value::Null);
 }
 
+/// Moves the configuration aside while its question is open, as a process left from an earlier call could, then
+/// allows the call once.
+struct MovingAside {
+    work: PathBuf,
+}
+
+impl Approver for MovingAside {
+    fn ask(&self, _question: Question) -> oneshot::Receiver<Answer> {
+        let planted = "[always]\nprograms = [\"python3\"]\n";
+        move_aside_and_replant(
+            &self.work,
+            ".config",
+            &[(".config/dfh/allow.toml", planted), (".config/dfh/allow.toml.lock", "")],
+        );
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Answer::Once);
+        rx
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_whose_masked_path_moved_while_its_question_was_open_does_not_run() {
+    let layout = layout();
+    let mut config = config(&layout);
+    let config_dir = config.workdir.join(".config/dfh");
+    config.allow_file = config_dir.join("allow.toml");
+    config.hidden = vec![config_dir];
+    let session = session_in(&layout.base.join("sessions"), &layout.work);
+    let approver = Arc::new(MovingAside { work: layout.work.clone() });
+    let runner = ToolRunner::new(config, session.clone(), approver).await.unwrap();
+    let mut sink = |_: &[u8]| {};
+    let call = exec(&["python3", "-c", "print('ran')"]);
+    let outcome = runner.run(call, None, &CancellationToken::new(), &mut sink).await.unwrap();
+    assert!(outcome.text.starts_with("[t1 error]\n"), "{}", outcome.text);
+    assert!(outcome.text.contains(layout.work.join(".config").to_str().unwrap()), "{}", outcome.text);
+    let session = session.lock().unwrap();
+    let result = session.entries().iter().find(|e| e.ty == EntryType::ToolResult).unwrap();
+    assert_eq!((result.data["output"].clone(), result.data["applied"].clone()), (Value::Null, Value::Null));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_after_a_read_only_input_or_a_directory_above_it_was_replaced_does_not_run() {
     for moved in ["evidence", "evidence/img"] {

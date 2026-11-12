@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use dfh_agent::{
     Answer, Approver, DenyAll, Question, QuestionKind, RunnerConfig, SharedSession, ToolCall, ToolOutcome, ToolRunner,
 };
-use dfh_sandbox::{Applied, LevelRequest, probe_command};
+use dfh_sandbox::{Applied, LevelRequest};
 use dfh_session::Session;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,14 +29,20 @@ pub fn run(context: &Context, flags: &RunFlags) -> Result<i32> {
     // Canonical before the session exists, so that a missing input leaves no session behind.
     config.workdir = canonical(&config.workdir, "working directory")?;
     config.ro_paths = config.ro_paths.iter().map(|path| canonical(path, "read-only path")).collect::<Result<_>>()?;
-    let available = probe(&config.exe)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::Message(format!("The async runtime could not start: {error}.")))?;
+    // With the view of this run, so that the `session` entry names what the view needs (an input inside the
+    // working directory at the degraded level).
+    let available = runtime.block_on(ToolRunner::probe(&config))?;
     let session =
         Session::create(&context.config.sessions_root, &config.workdir, session_entry(&config, available.clone())?)?;
     // The one probe: the runner takes its result instead of probing again.
     config.probed = Some(available);
     eprintln!("session: {}", session.dir().display());
     let shared: SharedSession = Arc::new(Mutex::new(session));
-    let outcome = execute(config, call, shared.clone());
+    let outcome = execute(&runtime, config, call, shared.clone());
     let closed = close(context, shared);
     let outcome = match (outcome, &closed) {
         (Ok(outcome), _) => outcome,
@@ -60,11 +66,12 @@ pub fn run(context: &Context, flags: &RunFlags) -> Result<i32> {
     Ok(i32::from(outcome.is_error))
 }
 
-fn execute(config: RunnerConfig, call: ToolCall, session: SharedSession) -> Result<ToolOutcome> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| CliError::Message(format!("The async runtime could not start: {error}.")))?;
+fn execute(
+    runtime: &tokio::runtime::Runtime,
+    config: RunnerConfig,
+    call: ToolCall,
+    session: SharedSession,
+) -> Result<ToolOutcome> {
     let approver: Arc<dyn Approver> = match TtyApprover::open() {
         Some(tty) => Arc::new(tty),
         None => Arc::new(DenyAll),
@@ -142,20 +149,6 @@ fn close(context: &Context, session: SharedSession) -> Result<()> {
 fn canonical(path: &Path, what: &str) -> Result<PathBuf> {
     path.canonicalize()
         .map_err(|error| CliError::Message(format!("The {what} {} cannot be used: {error}.", path.display())))
-}
-
-/// The layers this machine offers, for the `session` entry, which is written before the runner exists.
-fn probe(exe: &Path) -> Result<Applied> {
-    let failed = |why: String| CliError::Message(format!("The startup probe of the sandbox failed: {why}."));
-    let output = probe_command(exe).stdin(std::process::Stdio::null()).output().map_err(|e| failed(e.to_string()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match stdout.lines().next().map(serde_json::from_str::<Applied>) {
-        Some(Ok(applied)) if output.status.success() => Ok(applied),
-        _ => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(failed(stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it printed nothing").into()))
-        }
-    }
 }
 
 /// The `session` entry of interface I3. There is no model, so `model`, `system_prompt` and `builder` are null.

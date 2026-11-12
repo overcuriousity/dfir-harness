@@ -367,7 +367,8 @@ pub enum BuiltinResult {               // stdout of read / write / edit / hash_t
 //                                  `errors` only (serde default 0); the walk goes on
 // A path (and a link target) is escaped: `\` as `\\`, each control byte (0x00-0x1f, 0x7f) and each byte that is
 // not part of valid UTF-8 as `\xHH` (lowercase hex); other UTF-8 is kept. Roots are taken at their real paths, and
-// one that equals or lies under another is dropped, so each file is listed once.
+// one that the walk of another reaches (equal to it, or under it with no other device on the way) is dropped, so
+// each file is listed once; a root that is a mount point inside another root is walked as a root of its own.
 
 pub fn fixed_path(view: &FsView) -> Vec<PathBuf>;                    // tools dir, then system bin dirs
 pub fn resolve_program(argv0: &str, view: &FsView) -> Result<Program, Unresolved>;
@@ -548,11 +549,9 @@ pub struct RunnerConfig { pub exe: PathBuf, pub workdir: PathBuf, pub ro_paths: 
     pub probed: Option<dfh_sandbox::Applied> }                       // a startup probe the caller already ran (it
                                                                      // wrote `sandbox.available` into the `session`
                                                                      // entry before the runner existed): `new` takes
-                                                                     // it as `available` and probes no more; `None`:
-                                                                     // `new` probes with the session's view (a probe
-                                                                     // without one, as run-tool's, lacks the degraded
-                                                                     // phrases only that view needs, e.g. RO_INSIDE;
-                                                                     // each call's `applied` still has them)
+                                                                     // it as `available` and probes no more (from
+                                                                     // `ToolRunner::probe`); `None`: `new` probes
+                                                                     // with the session's view
 pub struct SandboxSettings { pub level: dfh_sandbox::LevelRequest, pub memory_mb: u64, pub pids: u64,
     pub timeout_s: u64, pub max_timeout_s: u64, pub tmp_exec: bool, pub tools_dir: PathBuf,
     pub system_paths: Vec<PathBuf>, pub env: BTreeMap<String, String> }
@@ -561,6 +560,10 @@ pub type SharedSession = std::sync::Arc<std::sync::Mutex<dfh_session::Session>>;
 pub struct ToolRunner { /* private */ }
 impl ToolRunner {
     pub async fn new(config: RunnerConfig, session: SharedSession, approver: Arc<dyn Approver>) -> Result<ToolRunner>;
+    /// The startup probe before a session exists (run-tool, `Agent::start`): the view `new` builds, without the
+    /// session's own directory and stored outputs, the harness's files that exist masked; refuses what `new`
+    /// refuses and creates the tools directory. Its result goes into the `session` entry and `probed`.
+    pub async fn probe(config: &RunnerConfig) -> Result<dfh_sandbox::Applied>;
     pub fn available(&self) -> &dfh_sandbox::Applied;                // from the startup probe
     pub async fn run(&self, call: ToolCall, provider_id: Option<String>, cancel: &CancellationToken,
                      on_output: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ToolOutcome>;
@@ -599,7 +602,9 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
   (`[t12 error]` naming the path) when one of them has become a link, gone, changed kind or become another file
   (the allow file itself, which every append replaces, only by kind): the full level pins those directories, the
   flat level cannot. The check runs first in `run`, before the policy and any question, so nothing is asked or
-  remembered for such a call; its `tool_call` has `policy` deny with `by` `view_changed`. `AllowFile::open` keeps
+  remembered for such a call; its `tool_call` has `policy` deny with `by` `view_changed`. It runs again right
+  before the worker starts (after the hash, the question and the `tool_call` entry): a change found then is a
+  `[t12 error]` result whose `tool_call` was already written as allowed. `AllowFile::open` keeps
   the allow file's directory open, so a directory swapped in later is never read or written as the user's rules.
 - An approver whose `can_answer()` is false makes a denial `no_approver`, for programs and connections alike.
 - `exec` resolves its program with `resolve_program`; either `Unresolved` is an `[t12 error]` result (`policy.by`
@@ -715,7 +720,7 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
   namespace confines the call (the level `off` included) (R40); the result text on stdout; exit 1 when the result
   is an error. The result is printed before a failure to close or seal the session is reported, as one sentence on
   stderr with exit 1. Questions go to `/dev/tty` when it opens, else `DenyAll`. The `session` entry has `model`,
-  `system_prompt` and `builder` null (I3). run-tool probes once and passes the result as `RunnerConfig.probed`.
+  `system_prompt` and `builder` null (I3). run-tool probes once, with `ToolRunner::probe`, and passes the result as `RunnerConfig.probed`.
 - `RunFlags` given before a subcommand name still select it: `dfir-harness --sandbox off run-tool` runs run-tool
   with them (a flag after `run-tool` wins, `--ro` paths add up). Any other argument of the agent before a
   subcommand, or run flags before one other than `run-tool`, is a usage error (exit 2); a word that is not a

@@ -86,7 +86,7 @@ pub(super) fn hash_tree(roots: &[PathBuf]) -> BuiltinResult {
     BuiltinResult::Hashed { files, bytes, errors: error_lines, listing }
 }
 
-/// The roots at their real places, without one that equals or lies under another, so that no file is walked twice.
+/// The roots at their real places, without one that the walk of another reaches, so that no file is walked twice.
 /// A root that cannot be resolved is kept as given; walking it lists its error.
 fn distinct(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut real: Vec<PathBuf> =
@@ -95,11 +95,21 @@ fn distinct(roots: &[PathBuf]) -> Vec<PathBuf> {
     real.sort();
     let mut kept: Vec<PathBuf> = Vec::new();
     for root in real {
-        if !kept.iter().any(|outer| root.starts_with(outer)) {
+        if !kept.iter().any(|outer| root.starts_with(outer) && reaches(outer, &root)) {
             kept.push(root);
         }
     }
     kept
+}
+
+/// Whether the walk of `outer` reaches `inner`, which lies under it: no directory on the way, `inner` included,
+/// is on another device (the walk lists such a one as a mount and does not enter it).
+fn reaches(outer: &Path, inner: &Path) -> bool {
+    let Ok(device) = fs::symlink_metadata(outer).map(|meta| meta.dev()) else { return true };
+    inner
+        .ancestors()
+        .take_while(|dir| *dir != outer)
+        .all(|dir| fs::symlink_metadata(dir).map_or(true, |meta| !meta.is_dir() || meta.dev() == device))
 }
 
 /// A path as one field of a line: a backslash doubled, every control byte and every byte that is not part of

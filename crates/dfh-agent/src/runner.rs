@@ -106,8 +106,8 @@ pub struct RunnerConfig {
     /// directory, the model files and key files. One that does not exist is created as a directory. The running
     /// session's directory and `allow_file` are hidden as well without being listed.
     pub hidden: Vec<PathBuf>,
-    /// The layers a startup probe of the caller found; `None`: `new` runs the probe. The caller probes when it
-    /// writes `sandbox.available` into the `session` entry before the runner exists, so that it runs once.
+    /// The layers [`ToolRunner::probe`] found for the caller; `None`: `new` runs the probe. The caller probes when
+    /// it writes `sandbox.available` into the `session` entry before the runner exists, so that it runs once.
     pub probed: Option<Applied>,
 }
 
@@ -175,30 +175,10 @@ impl ToolRunner {
             (session.dir().to_path_buf(), session.blobs_dir())
         };
         let outputs = real(&blobs, "stored outputs directory")?;
-        // Every refusal before anything is created, so that a refused start leaves nothing behind.
         let tools = planned(&config.sandbox.tools_dir);
-        let shown = [(&config.workdir, "working directory"), (&tools, "tools directory")]
-            .into_iter()
-            .chain(config.ro_paths.iter().map(|path| (path, "read-only path")))
-            .chain([(&outputs, "stored outputs directory")]);
-        for (path, what) in shown {
-            outside_fresh_mounts(path, what)?;
-        }
-        if let Some(input) = config.ro_paths.iter().find(|input| config.workdir.starts_with(input)) {
-            return Err(AgentError::WorkdirInInput { workdir: config.workdir.clone(), input: input.clone() });
-        }
         let hidden = config.hidden.iter().map(|path| planned(path)).chain([session_dir.clone()]);
-        if let Some(path) = hidden.into_iter().find(|path| config.workdir.starts_with(path)) {
-            return Err(AgentError::MaskedWorkdir { workdir: config.workdir.clone(), path });
-        }
-        fs::create_dir_all(&tools).map_err(|source| AgentError::Path {
-            what: "tools directory",
-            path: tools,
-            source,
-        })?;
-        config.sandbox.tools_dir = real(&config.sandbox.tools_dir, "tools directory")?;
-        // Again at its real path, which a link created meanwhile could have moved.
-        outside_fresh_mounts(&config.sandbox.tools_dir, "tools directory")?;
+        refuse(&config.workdir, &config.ro_paths, &tools, Some(&outputs), hidden)?;
+        config.sandbox.tools_dir = tools_dir(&config.sandbox.tools_dir, tools)?;
         let (mut masked, allow_file) = harness_files(&config, session_dir)?;
         let allow = AllowFile::open(&allow_file, &config.workdir);
         masked.sort();
@@ -217,7 +197,7 @@ impl ToolRunner {
         };
         let available = match &config.probed {
             Some(probed) => probed.clone(),
-            None => probe(&config.exe, &view).await?,
+            None => run_probe(&config.exe, &view).await?,
         };
         let expected = match config.sandbox.level {
             LevelRequest::Off => Applied { level: "off".into(), ..Applied::default() },
@@ -243,6 +223,40 @@ impl ToolRunner {
             ids,
             runtime_dir,
         })
+    }
+
+    /// The startup probe before a session exists, for its `session` entry; the caller passes the result on as
+    /// [`RunnerConfig::probed`]. The view is the one `new` builds without the session's own directory and stored
+    /// outputs, with the harness's files that exist already masked. It refuses what `new` refuses and creates the
+    /// tools directory as `new` would.
+    pub async fn probe(config: &RunnerConfig) -> Result<Applied> {
+        let workdir = real(&config.workdir, "working directory")?;
+        let ro_paths: Vec<PathBuf> =
+            config.ro_paths.iter().map(|path| real(path, "read-only path")).collect::<Result<_>>()?;
+        let tools = planned(&config.sandbox.tools_dir);
+        refuse(&workdir, &ro_paths, &tools, None, config.hidden.iter().map(|path| planned(path)))?;
+        let tools_dir = tools_dir(&config.sandbox.tools_dir, tools)?;
+        let allow = fs::canonicalize(&config.allow_file).ok();
+        let lock = allow.as_ref().map(|allow| {
+            let mut lock = allow.clone().into_os_string();
+            lock.push(".lock");
+            PathBuf::from(lock)
+        });
+        // Only what exists: the worker refuses a mask whose target is missing.
+        let mut masked: Vec<PathBuf> = config.hidden.iter().filter_map(|path| fs::canonicalize(path).ok()).collect();
+        masked.extend(allow.into_iter().chain(lock).filter(|path| path.exists()));
+        masked.sort();
+        masked.dedup();
+        let view = FsView {
+            workdir,
+            ro_paths,
+            tools_dir,
+            outputs_dir: None,
+            system_paths: config.sandbox.system_paths.clone(),
+            tmp_exec: config.sandbox.tmp_exec,
+            masked,
+        };
+        run_probe(&config.exe, &view).await
     }
 
     /// The layers the startup probe found.
@@ -564,6 +578,13 @@ impl ToolRunner {
         on_output: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<ToolOutcome> {
         let exec = matches!(run.request, ToolRequest::Exec { .. });
+        // Again right before the worker: the question and the hash took time, and a process left from an earlier
+        // call at the flat level could have moved a path meanwhile.
+        if let Some(message) = self.guarded.iter().find_map(Guarded::changed) {
+            release(run.group).await;
+            let text = format!("[{} error]\n{message}", run.id);
+            return self.finish(run.id, Finished { text, is_error: true, ..Finished::default() }).await;
+        }
         let writer = lock(&self.session).blob_writer();
         let writer = match writer {
             Ok(writer) => writer,
@@ -1165,7 +1186,45 @@ fn runtime_dir(view: &FsView) -> Option<PathBuf> {
         .find(|dir| !dir.starts_with(&view.workdir) && !dir.starts_with(&view.tools_dir))
 }
 
-async fn probe(exe: &Path, view: &FsView) -> Result<Applied> {
+/// The refusals of `new` (I6), made before anything is created, so that a refused start leaves nothing behind.
+/// `tools` and `hidden` are where those paths will be ([`planned`]).
+fn refuse(
+    workdir: &Path,
+    ro_paths: &[PathBuf],
+    tools: &Path,
+    outputs: Option<&Path>,
+    mut hidden: impl Iterator<Item = PathBuf>,
+) -> Result<()> {
+    let shown = [(workdir, "working directory"), (tools, "tools directory")]
+        .into_iter()
+        .chain(ro_paths.iter().map(|path| (path.as_path(), "read-only path")))
+        .chain(outputs.map(|path| (path, "stored outputs directory")));
+    for (path, what) in shown {
+        outside_fresh_mounts(path, what)?;
+    }
+    if let Some(input) = ro_paths.iter().find(|input| workdir.starts_with(input)) {
+        return Err(AgentError::WorkdirInInput { workdir: workdir.to_path_buf(), input: input.clone() });
+    }
+    if let Some(path) = hidden.find(|path| workdir.starts_with(path)) {
+        return Err(AgentError::MaskedWorkdir { workdir: workdir.to_path_buf(), path });
+    }
+    Ok(())
+}
+
+/// Creates the tools directory at `planned` and returns its real path, checked again: a link created meanwhile
+/// could have moved it.
+fn tools_dir(configured: &Path, planned: PathBuf) -> Result<PathBuf> {
+    fs::create_dir_all(&planned).map_err(|source| AgentError::Path {
+        what: "tools directory",
+        path: planned,
+        source,
+    })?;
+    let real = real(configured, "tools directory")?;
+    outside_fresh_mounts(&real, "tools directory")?;
+    Ok(real)
+}
+
+async fn run_probe(exe: &Path, view: &FsView) -> Result<Applied> {
     let bytes = serde_json::to_vec(view)?;
     let mut command = tokio::process::Command::from(probe_command(exe));
     command.kill_on_drop(true);

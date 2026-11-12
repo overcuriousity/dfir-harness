@@ -153,6 +153,10 @@ fn hash_tree_does_not_enter_a_directory_on_another_device_but_walks_a_root_that_
     let (files, _, _, listing) = hashed(&dirs, vec![mounted.clone()]);
     assert_eq!(files, 1, "{listing}");
     assert!(listing.contains(&format!("  1  {}/inside\n", mounted.display())), "{listing}");
+    // An input that is a mount point inside another input is walked as a root of its own.
+    let (files, _, _, listing) = hashed(&dirs, vec![dirs.ro.clone(), mounted.clone()]);
+    assert_eq!(files, 2, "{listing}");
+    assert!(listing.contains(&format!("  1  {}/inside\n", mounted.display())), "{listing}");
 }
 
 /// Unmounts on drop, so that a failing test leaves no mount behind.
