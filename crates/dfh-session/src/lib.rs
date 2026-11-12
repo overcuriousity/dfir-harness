@@ -1,5 +1,6 @@
 //! Session log and evidence records.
 
+mod blob;
 pub mod canonical;
 mod entry;
 mod error;
@@ -7,6 +8,7 @@ mod log;
 pub mod merkle;
 mod paths;
 
+pub use blob::{BlobRef, BlobWriter};
 pub use entry::{ALL_TYPES, Entry, EntryType, TreeHead};
 pub use error::SessionError;
 pub use log::{Session, SessionInfo, list_sessions, read_entries, resolve_session};
