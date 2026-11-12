@@ -68,6 +68,8 @@ crates/dfir-harness/           bin `dfir-harness`; depends on dfh-agent (and thr
 
 ## I2. `dfh-session`
 
+Checked against 2475264, no changes.
+
 ```rust
 pub const FORMAT: u32 = 1;
 pub type Hash = [u8; 32];
