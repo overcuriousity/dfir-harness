@@ -27,6 +27,9 @@ pub struct Session {
     accumulator: MerkleAccumulator,
     leaf: Option<String>,
     started: Instant,
+    /// Length of log.jsonl up to the last entry known to be fully written.
+    len: u64,
+    poisoned: bool,
 }
 
 impl Session {
@@ -46,7 +49,7 @@ impl Session {
             OpenOptions::new().read(true).append(true).create_new(true).open(&log_path).map_err(io(&log_path))?;
         lock(&file, &dir)?;
         File::open(&dir).and_then(|handle| handle.sync_all()).map_err(io(&dir))?;
-        let mut session = Session::new(id, dir, file, Vec::new());
+        let mut session = Session::new(id, dir, file, Vec::new(), 0);
         session.append(EntryType::Session, data)?;
         Ok(session)
     }
@@ -69,6 +72,9 @@ impl Session {
             let target = dir.join(&sha);
             std::fs::write(&target, &fragment).map_err(io(&target))?;
             File::open(&target).and_then(|f| f.sync_all()).map_err(io(&target))?;
+            // the fragment is the only copy of those bytes once the log is truncated
+            File::open(&dir).and_then(|f| f.sync_all()).map_err(io(&dir))?;
+            File::open(session_dir).and_then(|f| f.sync_all()).map_err(io(session_dir))?;
             file.set_len(complete as u64).map_err(io(&log_path))?;
             file.sync_all().map_err(io(&log_path))?;
             Some((fragment.len(), sha))
@@ -79,7 +85,7 @@ impl Session {
             .and_then(|name| name.split_once('_'))
             .map(|(_, id)| id.to_string())
             .ok_or_else(|| SessionError::Malformed(format!("{} is not a session directory", session_dir.display())))?;
-        let mut session = Session::new(id, session_dir.to_path_buf(), file, stored);
+        let mut session = Session::new(id, session_dir.to_path_buf(), file, stored, complete as u64);
         if let Some((size, sha256)) = fragment_info {
             session.append(EntryType::Recovered, json!({"size": size, "sha256": sha256}))?;
         }
@@ -87,7 +93,7 @@ impl Session {
         Ok(session)
     }
 
-    fn new(id: String, dir: PathBuf, file: File, stored: Vec<(Entry, Hash)>) -> Session {
+    fn new(id: String, dir: PathBuf, file: File, stored: Vec<(Entry, Hash)>, stored_len: u64) -> Session {
         let mut accumulator = MerkleAccumulator::new();
         let mut index = HashMap::new();
         for (position, (entry, leaf)) in stored.iter().enumerate() {
@@ -95,8 +101,9 @@ impl Session {
             index.insert(entry.id.clone(), position);
         }
         let entries: Vec<Entry> = stored.into_iter().map(|(entry, _)| entry).collect();
+        let len = stored_len;
         let leaf = entries.last().map(|entry| entry.id.clone());
-        Session { id, dir, file, entries, index, accumulator, leaf, started: Instant::now() }
+        Session { id, dir, file, entries, index, accumulator, leaf, started: Instant::now(), len, poisoned: false }
     }
 
     pub fn id(&self) -> &str {
@@ -124,6 +131,11 @@ impl Session {
     }
 
     pub fn append(&mut self, ty: EntryType, data: Value) -> Result<Entry> {
+        if self.poisoned {
+            return Err(SessionError::Refused(
+                "an earlier write to this session failed, so it accepts no more entries; reopen the session".into(),
+            ));
+        }
         let mut id = new_id();
         while self.index.contains_key(&id) {
             id = new_id();
@@ -142,8 +154,13 @@ impl Session {
         let mut record = line.clone().into_bytes();
         record.push(b'\n');
         let path = self.dir.join(LOG);
-        self.file.write_all(&record).map_err(io(&path))?;
-        self.file.sync_data().map_err(io(&path))?;
+        if let Err(source) = self.file.write_all(&record).and_then(|()| self.file.sync_data()) {
+            // a partial line mid-file would make the session unattachable: cut back to the last good entry
+            self.poisoned = true;
+            let _ = self.file.set_len(self.len).and_then(|()| self.file.sync_data());
+            return Err(SessionError::Io { path, source });
+        }
+        self.len += record.len() as u64;
         self.accumulator.add(merkle::leaf_hash(line.as_bytes()));
         self.index.insert(entry.id.clone(), self.entries.len());
         self.leaf = Some(entry.id.clone());
@@ -292,5 +309,32 @@ pub fn resolve_session(sessions_root: &Path, arg: &str) -> Result<PathBuf> {
             let ids: Vec<String> = many.iter().filter_map(|dir| id_of(dir)).collect();
             Err(SessionError::Ambiguous(format!("{arg} ({})", ids.join(", "))))
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_write_poisons_the_session_and_leaves_the_log_parseable() {
+        let root = tempfile::TempDir::new().unwrap();
+        let work = tempfile::TempDir::new().unwrap();
+        let mut session = Session::create(root.path(), work.path(), json!({})).unwrap();
+        session.append(EntryType::Label, json!({"n": 1})).unwrap();
+        let log = session.dir.join(LOG);
+        let before = std::fs::read(&log).unwrap();
+        // a read-only handle makes the real write_all fail with EBADF
+        session.file = File::open(&log).unwrap();
+
+        let error = session.append(EntryType::Label, json!({"n": 2})).unwrap_err();
+        assert!(matches!(error, SessionError::Io { .. }), "{error}");
+        let again = session.append(EntryType::Label, json!({"n": 3})).unwrap_err();
+        assert!(matches!(again, SessionError::Refused(_)), "{again}");
+        assert_eq!(std::fs::read(&log).unwrap(), before);
+        assert_eq!(session.entries().len(), 2);
+        assert_eq!(read_entries(&session.dir).unwrap().len(), 2);
+        assert_eq!(session.head().size, 2);
     }
 }
