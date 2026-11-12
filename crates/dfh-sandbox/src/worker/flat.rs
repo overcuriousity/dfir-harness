@@ -118,12 +118,12 @@ fn unexpressed(plan: &[Mount], view: &FsView, call: &CallKind) -> Vec<&'static s
     if exposed {
         missing.push(RO_INSIDE);
     }
+    // A bind on the very path of the mask counts too: Landlock keeps the bind's rule under the mask.
     let bound = |mount: &Mount| matches!(mount.source, MountSource::Bind(_));
-    let reachable =
-        plan.iter().filter(|mount| mount.source == MountSource::Empty && input(&mount.target)).any(|inner| {
-            plan.iter()
-                .any(|outer| bound(outer) && outer.target != inner.target && inner.target.starts_with(&outer.target))
-        });
+    let reachable = plan
+        .iter()
+        .filter(|mount| mount.source == MountSource::Empty && input(&mount.target))
+        .any(|inner| plan.iter().any(|outer| bound(outer) && inner.target.starts_with(&outer.target)));
     if matches!(call, CallKind::Network(_)) && reachable {
         missing.push(INPUTS_HIDDEN);
     }
@@ -238,6 +238,15 @@ mod tests {
         assert!(reachable("/w/evidence", &route));
         assert!(!reachable("/e", &route), "an input outside every rule is out of reach");
         assert!(!reachable("/usr/evidence", &CallKind::Analysis));
+    }
+
+    #[test]
+    fn an_input_equal_to_a_bound_path_is_named_as_reachable_in_a_network_call() {
+        let route = CallKind::Network(NetworkRoute { proxy_socket: "/p.sock".into(), port: 3128 });
+        for ro in ["/usr", "/t"] {
+            let view = view(&[ro]);
+            assert!(unexpressed(&plan_mounts(&view, &route), &view, &route).contains(&INPUTS_HIDDEN), "{ro}");
+        }
     }
 
     fn after(call: &CallKind, applied: Applied) -> Applied {
