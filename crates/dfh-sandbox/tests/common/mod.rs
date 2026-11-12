@@ -20,8 +20,10 @@ pub fn worker() -> Command {
     command
 }
 
+/// One write of the whole line, so that it is not interleaved with the output of tests running beside it.
 pub fn skip(test: &str, missing: &str) {
-    eprintln!("SKIPPED {test}: {missing}");
+    let line = format!("SKIPPED {test}: {missing}\n");
+    eprint!("{line}");
 }
 
 /// True when this process may create a user namespace, write its id maps and make its mounts private there;

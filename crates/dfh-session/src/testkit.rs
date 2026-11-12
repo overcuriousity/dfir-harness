@@ -8,8 +8,10 @@ use std::process::{Command, Stdio};
 
 use crate::{EntryType, Gpg, SealReason, Session, Signing};
 
+/// One write of the whole line, so that it is not interleaved with the output of tests running beside it.
 pub fn skip(test: &str, missing: &str) {
-    eprintln!("SKIPPED {test}: {missing}");
+    let line = format!("SKIPPED {test}: {missing}\n");
+    eprint!("{line}");
 }
 
 /// A gpg home folder with one fresh signing key, removed on drop.
