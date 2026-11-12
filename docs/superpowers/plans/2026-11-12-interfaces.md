@@ -371,7 +371,8 @@ Protocol of one worker process:
 - Timeout: at `limits.timeout_s` the worker kills the program's whole tree and reports `timed_out: true`.
 - Abort: the harness sends `SIGKILL` to the worker's process group; no report follows.
 - Environment of the program: `PATH` from `fixed_path`, `HOME` (a directory on the tmpfs), `LANG=C.UTF-8`,
-  `TZ=UTC`, `TERM=dumb`, then `env`; in a network call also `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their
+  `TZ=UTC`, `TERM=dumb`; at the flat and off levels also `TMPDIR`, both `HOME` and `TMPDIR` in the launcher's
+  private directory; then `env`; in a network call also `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their
   lowercase forms, `http://127.0.0.1:<port>`.
 
 ## I5. `dfh-provider`

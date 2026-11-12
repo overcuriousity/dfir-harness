@@ -1,4 +1,5 @@
 mod export;
+mod run_tool;
 mod seal;
 mod verify;
 
@@ -31,7 +32,7 @@ pub fn run(cli: Cli, context: &Context) -> Result<i32> {
         Some(Command::Export { session, out }) => export::run(context, &session, &out),
         Some(Command::Seal { session, sign_unsigned }) => seal::run(context, &session, sign_unsigned),
         Some(Command::Sessions) => later("sessions", 4),
-        Some(Command::RunTool) => later("run-tool", 2),
+        Some(Command::RunTool(flags)) => run_tool::run(context, &flags),
         None => later("The agent", 3),
     }
 }

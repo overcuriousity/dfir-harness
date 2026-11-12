@@ -1,0 +1,277 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_dfir-harness");
+
+struct Env {
+    config: PathBuf,
+    data: TempDir,
+    work: TempDir,
+    _config_root: Option<TempDir>,
+}
+
+struct Ran {
+    stdout: String,
+    stderr: String,
+    code: i32,
+}
+
+impl Ran {
+    /// The directory named by the `session: ` line on stderr.
+    fn session_dir(&self) -> PathBuf {
+        let line = self.stderr.lines().find_map(|line| line.strip_prefix("session: "));
+        PathBuf::from(line.unwrap_or_else(|| panic!("no session line in {}", self.stderr)))
+    }
+
+    fn entries(&self) -> Vec<Value> {
+        let log = std::fs::read_to_string(self.session_dir().join("log.jsonl")).unwrap();
+        log.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    fn entry(&self, ty: &str) -> Value {
+        self.entries().into_iter().find(|entry| entry["type"] == ty).unwrap()
+    }
+}
+
+fn tempdir() -> TempDir {
+    tempfile::Builder::new().prefix("run-tool-").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
+
+impl Env {
+    fn new() -> Env {
+        let root = tempdir();
+        Env { config: root.path().to_path_buf(), data: tempdir(), work: tempdir(), _config_root: Some(root) }
+    }
+
+    /// The configuration directory inside the working directory.
+    fn with_config_in_workdir() -> Env {
+        let work = tempdir();
+        let config = work.path().join("cfg");
+        std::fs::create_dir(&config).unwrap();
+        Env { config, data: tempdir(), work, _config_root: None }
+    }
+
+    fn harness_config_dir(&self) -> PathBuf {
+        self.config.join("dfir-harness")
+    }
+
+    fn allow(&self, programs: &[&str]) {
+        std::fs::create_dir_all(self.harness_config_dir()).unwrap();
+        let list: Vec<String> = programs.iter().map(|p| format!("\"{p}\"")).collect();
+        std::fs::write(
+            self.harness_config_dir().join("allow.toml"),
+            format!("[always]\nprograms = [{}]\n", list.join(", ")),
+        )
+        .unwrap();
+    }
+
+    fn command(&self, args: &[&OsStr]) -> Command {
+        // A session of its own has no controlling terminal, so the approver cannot open /dev/tty even when the
+        // tests run from one.
+        let setsid = ["/usr/bin/setsid", "/bin/setsid"].into_iter().find(|path| Path::new(path).exists());
+        let mut command = match setsid {
+            Some(setsid) => {
+                let mut command = Command::new(setsid);
+                command.arg("--wait").arg(BIN);
+                command
+            }
+            None => Command::new(BIN),
+        };
+        command
+            .args(args)
+            .current_dir(self.work.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("XDG_DATA_HOME", self.data.path())
+            .env("XDG_CONFIG_HOME", &self.config);
+        command
+    }
+
+    fn run(&self, args: &[&str], stdin: &str) -> Ran {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        let mut child =
+            self.command(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        Ran {
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            code: output.status.code().unwrap(),
+        }
+    }
+
+    fn run_tool(&self, extra: &[&str], call: &str) -> Ran {
+        let mut args = vec!["run-tool"];
+        args.extend_from_slice(extra);
+        self.run(&args, call)
+    }
+}
+
+fn host_uid() -> String {
+    let output = Command::new("id").arg("-u").output().unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn run_tool_executes_a_built_in_program_in_the_sandbox() {
+    let env = Env::new();
+    env.allow(&["id"]);
+    let ran = env.run_tool(&[], r#"{"tool":"exec","argv":["id","-u"]}"#);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert!(lines[0].starts_with("[t1 exit=0 "), "{}", ran.stdout);
+    assert_eq!(lines[1..], [host_uid().as_str()], "{}", ran.stdout);
+    assert!(ran.stdout.ends_with('\n'));
+    assert!(ran.stderr.lines().any(|line| line.starts_with("sandbox: ")), "{}", ran.stderr);
+    assert!(ran.session_dir().join("log.jsonl").is_file(), "{}", ran.stderr);
+}
+
+#[test]
+fn run_tool_reads_a_file() {
+    let env = Env::new();
+    std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
+    let ran = env.run_tool(&[], r#"{"tool":"read","path":"note.txt"}"#);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.starts_with("[t1 ok]\n"), "{}", ran.stdout);
+    assert!(ran.stdout.contains("hello"), "{}", ran.stdout);
+}
+
+#[test]
+fn run_tool_denies_what_would_ask_when_there_is_no_terminal() {
+    let env = Env::new();
+    let ran = env.run_tool(&[], r#"{"tool":"exec","argv":["python3","-c","print(1)"]}"#);
+    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.starts_with("[t1 denied]"), "{}", ran.stdout);
+    assert_eq!(ran.entry("tool_call")["data"]["policy"]["by"], "no_approver");
+}
+
+#[test]
+fn run_tool_with_ro_cannot_write_the_input() {
+    let env = Env::new();
+    let input = env.work.path().join("evidence");
+    std::fs::create_dir(&input).unwrap();
+    let target = input.join("f");
+    let call = serde_json::json!({"tool": "write", "path": target, "content": "x"}).to_string();
+    let ran = env.run_tool(&["--ro", input.to_str().unwrap()], &call);
+    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.starts_with("[t1 denied]"), "{}", ran.stdout);
+    assert!(!target.exists());
+}
+
+#[test]
+fn the_session_written_by_run_tool_verifies() {
+    let env = Env::new();
+    std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
+    let ran = env.run_tool(&[], r#"{"tool":"read","path":"note.txt"}"#);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let types: Vec<String> = ran.entries().iter().map(|entry| entry["type"].as_str().unwrap().to_string()).collect();
+    assert_eq!(types, ["session", "tool_call", "tool_result", "close"]);
+    let dir = ran.session_dir();
+    let verified = env.run(&["verify", dir.to_str().unwrap()], "");
+    assert_eq!(verified.code, 0, "{}\n{}", verified.stdout, verified.stderr);
+}
+
+#[test]
+fn the_session_entry_has_every_key_of_its_interface() {
+    let env = Env::new();
+    let input = env.work.path().join("evidence");
+    std::fs::create_dir(&input).unwrap();
+    let ran = env.run_tool(
+        &["--ro", input.to_str().unwrap(), "--profile", "triage", "--network", "off", "--sandbox", "auto"],
+        r#"{"tool":"read","path":"evidence"}"#,
+    );
+    let data = &ran.entry("session")["data"];
+    let keys: BTreeSet<&str> = data.as_object().unwrap().keys().map(String::as_str).collect();
+    let expected: BTreeSet<&str> = [
+        "harness",
+        "host",
+        "user",
+        "workdir",
+        "ro_paths",
+        "profile",
+        "sandbox",
+        "network",
+        "model",
+        "system_prompt",
+        "builder",
+    ]
+    .into();
+    assert_eq!(keys, expected);
+    assert_eq!(data["harness"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(data["harness"]["binary_sha256"].as_str().unwrap().len(), 64);
+    let workdir = env.work.path().canonicalize().unwrap();
+    assert_eq!(data["workdir"], workdir.to_str().unwrap());
+    assert_eq!(data["ro_paths"], serde_json::json!([input.canonicalize().unwrap()]));
+    assert_eq!((data["profile"].as_str(), data["network"].as_str()), (Some("triage"), Some("off")));
+    assert_eq!(data["sandbox"]["requested"], "auto");
+    assert!(data["sandbox"]["available"]["level"].is_string(), "{data}");
+    assert!(data["model"].is_null() && data["system_prompt"].is_null(), "{data}");
+}
+
+#[test]
+fn sandbox_off_is_announced() {
+    let env = Env::new();
+    std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
+    let ran = env.run_tool(&["--sandbox", "off"], r#"{"tool":"read","path":"note.txt"}"#);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(ran.stderr.lines().any(|line| line == "sandbox: off"), "{}", ran.stderr);
+    assert_eq!(ran.entry("session")["data"]["sandbox"]["requested"], "off");
+}
+
+#[test]
+fn a_harness_directory_the_sandbox_cannot_hide_is_warned_about() {
+    let env = Env::with_config_in_workdir();
+    std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
+    let ran = env.run_tool(&["--sandbox", "off"], r#"{"tool":"read","path":"note.txt"}"#);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let warnings: Vec<&str> = ran.stderr.lines().filter(|line| line.contains("cannot hide")).collect();
+    assert_eq!(warnings.len(), 1, "{}", ran.stderr);
+    let config = env.harness_config_dir().canonicalize().unwrap();
+    assert!(warnings[0].contains(config.to_str().unwrap()), "{}", ran.stderr);
+}
+
+#[test]
+fn a_harness_directory_outside_the_workdir_is_not_warned_about() {
+    let env = Env::new();
+    std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
+    let ran = env.run_tool(&["--sandbox", "off"], r#"{"tool":"read","path":"note.txt"}"#);
+    assert!(!ran.stderr.contains("cannot hide"), "{}", ran.stderr);
+}
+
+#[test]
+fn a_tool_call_that_is_not_json_is_refused_in_one_sentence() {
+    let env = Env::new();
+    let ran = env.run_tool(&[], "{\"tool\":\"bash\"}");
+    assert_eq!(ran.code, 1);
+    let last = ran.stderr.lines().last().unwrap();
+    assert!(last.starts_with("stdin does not hold a tool call") && last.ends_with('.'), "{}", ran.stderr);
+}
+
+#[test]
+fn the_binary_started_as_a_worker_never_parses_the_command_line() {
+    let env = Env::new();
+    let output = env.command(&[OsStr::new("__worker"), OsStr::new("probe")]).stdin(Stdio::null()).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let applied: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(applied["level"].is_string(), "{applied}");
+    assert!(applied["missing"].is_array(), "{applied}");
+}
+
+#[test]
+fn a_worker_argument_that_is_not_utf8_fails_without_a_panic() {
+    let env = Env::new();
+    let output =
+        env.command(&[OsStr::new("__worker"), OsStr::from_bytes(b"probe\xff")]).stdin(Stdio::null()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}

@@ -212,7 +212,8 @@ neither. No process holds both. `read`, `write` and `edit` are always analysis c
 
 - Tool processes run as the invoking user's uid with no capabilities and `no_new_privs`.
 - Clean environment: a fixed `PATH` (tools directory, then system directories), `HOME` on the tmpfs, `LANG=C.UTF-8`,
-  `TZ=UTC`, `TERM=dumb`, plus `[sandbox.env]`. Nothing from the harness's environment passes through.
+  `TZ=UTC`, `TERM=dumb`, plus `[sandbox.env]`; without a fresh `/tmp` (degraded, off), `HOME` and `TMPDIR` lie in
+  the worker's private directory instead. Nothing from the harness's environment passes through.
 - seccomp denies, with `EPERM`: `ptrace`, `process_vm_*`, `bpf`, `perf_event_open`, the mount family, `pivot_root`,
   `chroot`, `setns`, `unshare`, `clone` with namespace flags (`clone3` returns `ENOSYS`), `keyctl` and its
   siblings, module loading, `kexec`, `reboot`, `swapon`/`swapoff`, clock setting, `userfaultfd`, `io_uring_*`,

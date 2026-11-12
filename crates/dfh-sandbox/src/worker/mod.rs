@@ -44,7 +44,11 @@ const USERNS_MISSING: &str = "user namespace";
 /// The missing phrase when it creates one but gives it no capabilities: Ubuntu's AppArmor restriction.
 const USERNS_APPARMOR: &str = "user namespace (AppArmor: sysctl kernel.apparmor_restrict_unprivileged_userns)";
 
-/// Runs the worker; `args` are the arguments after [`WORKER_ARG`]. Must run before anything creates a thread.
+/// Runs the worker; `args` are the arguments after [`WORKER_ARG`].
+///
+/// The caller calls it first thing in `main`, under two invariants: the process is still single-threaded, since
+/// the kernel creates a user namespace only for one (no logger, runtime or thread before it), and it has opened no
+/// descriptor, since the launcher closes every descriptor above 2 as one it inherited.
 pub fn worker_main(args: &[String]) -> ExitCode {
     match args {
         [] => {

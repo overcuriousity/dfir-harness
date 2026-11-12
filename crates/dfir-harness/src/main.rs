@@ -7,6 +7,7 @@ mod error;
 mod paths;
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 use std::str::FromStr;
 
@@ -14,7 +15,11 @@ use clap::Parser;
 use tracing::level_filters::LevelFilter;
 
 fn main() -> ExitCode {
-    // Stage 2 inserts the `__worker` branch here: it must run before anything creates a thread.
+    // Before anything else: creating a user namespace needs a single-threaded process, and the worker closes
+    // every descriptor above 2 it did not open itself (spec section 3).
+    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(dfh_sandbox::WORKER_ARG)) {
+        return worker(std::env::args_os().skip(2));
+    }
     let cli = cli::Cli::parse();
     let env: BTreeMap<String, String> = std::env::vars().collect();
     init_tracing(&env);
@@ -23,6 +28,17 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("{error}");
             ExitCode::from(1)
+        }
+    }
+}
+
+/// The worker's arguments are the harness's own, but one that is not UTF-8 still ends in an error, not a panic.
+fn worker(args: impl Iterator<Item = OsString>) -> ExitCode {
+    match args.map(OsString::into_string).collect::<Result<Vec<String>, OsString>>() {
+        Ok(args) => dfh_sandbox::worker_main(&args),
+        Err(arg) => {
+            eprintln!("The worker argument {} is not UTF-8; it is started by the harness only.", arg.to_string_lossy());
+            ExitCode::FAILURE
         }
     }
 }
