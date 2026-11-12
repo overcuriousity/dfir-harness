@@ -281,6 +281,8 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 - `policy.by`: `builtin`, `rule_always`, `rule_dir`, `approval_once`, `approval_directory`, `approval_always`,
   `default`, `profile`, `mode_off`, `denied`, `timeout`, `withdrawn`, `no_approver`, `unknown_tool`, `invalid`, `length`,
   `not_found`, `view_changed` (an input, masked path or a directory above one changed since the start; I6).
+  The tool runner itself writes `invalid` (arguments that fail the call's own checks) and `not_found`; `unknown_tool`,
+  `length` and `invalid` (a call id answered twice in one message) come from the agent's `reject` calls (stage 3).
 - `session`: `model`, `system_prompt` and `builder` are `null` exactly when the session has no model (`run-tool`):
   there are no requests to rebuild. `verify` reads `builder` only from `model_request` entries.
 - `tool_result.image.data` is inline base64 on purpose, though the blob holds the same bytes: `build_request` and
@@ -567,7 +569,9 @@ impl ToolRunner {
     pub fn available(&self) -> &dfh_sandbox::Applied;                // from the startup probe
     pub async fn run(&self, call: ToolCall, provider_id: Option<String>, cancel: &CancellationToken,
                      on_output: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ToolOutcome>;
-    /// Logs a call that does not run (D25) and returns its error result.
+    /// Logs a call that does not run (D25) and returns its error result: a `tool_call` entry with `policy` deny,
+    /// `by` and `reason` = `message`, `sandbox` null, `network` false and the default limits, then the `tool_result`;
+    /// the text is `[t12 error]` and `message`. It does not check the view (nothing is going to run).
     pub async fn reject(&self, tool: &str, arguments: serde_json::Value, provider_id: Option<String>,
                         by: &'static str, message: String) -> Result<ToolOutcome>;
 }
@@ -642,7 +646,9 @@ pub struct AgentConfig { pub runner: RunnerConfig, pub models: BTreeMap<String, 
 
 pub struct Agent;
 impl Agent {
-    /// Creates or attaches the session, writes `session` or `resume`, starts the actor.
+    /// Creates or attaches the session, writes `session` or `resume`, starts the actor. Probes once with
+    /// `ToolRunner::probe` before the entry exists (as `run-tool` does) and passes the result on as
+    /// `RunnerConfig.probed`.
     pub async fn start(config: AgentConfig, session: SessionSource)
         -> Result<(AgentHandle, tokio::sync::mpsc::UnboundedReceiver<Event>)>;
 }
