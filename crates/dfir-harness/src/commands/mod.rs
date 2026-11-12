@@ -4,6 +4,7 @@ mod seal;
 mod verify;
 
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use dfh_session::{Gpg, SessionError, Signing};
@@ -34,6 +35,17 @@ pub fn run(cli: Cli, context: &Context) -> Result<i32> {
         Some(Command::Sessions) => later("sessions", 4),
         Some(Command::RunTool(flags)) => run_tool::run(context, &flags),
         None => later("The agent", 3),
+    }
+}
+
+/// Writes `text` to stdout. A reader that has gone away (`… | head -1`) is no error: `Ok(false)` tells the caller
+/// to stop writing and end quietly. Any other failure is one sentence.
+pub(crate) fn print(text: &str) -> Result<bool> {
+    let mut stdout = io::stdout().lock();
+    match stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(CliError::Message(format!("The output could not be written: {error}."))),
     }
 }
 

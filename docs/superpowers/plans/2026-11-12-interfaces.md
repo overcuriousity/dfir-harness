@@ -709,8 +709,17 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
 - `run-tool`: one `ToolCall` as JSON on stdin; stderr `session: <dir>`, then `sandbox: <summary>` (`sandbox: off`
   and a sentence at the level `off`); below the full level a warning names the session and config directories a call
   can reach: those inside the working directory or an input, or all of them when neither Landlock nor a mount
-  namespace confines the call (the level `off` included) (R40); the result text on stdout; exit 1 when the result is an error. Questions go
-  to `/dev/tty` when it opens, else `DenyAll`. The `session` entry has `model`, `system_prompt` and `builder` null.
+  namespace confines the call (the level `off` included) (R40); the result text on stdout; exit 1 when the result
+  is an error. The result is printed before a failure to close or seal the session is reported, as one sentence on
+  stderr with exit 1. Questions go to `/dev/tty` when it opens, else `DenyAll`. The `session` entry has `model`,
+  `system_prompt` and `builder` null (I3). run-tool probes once and passes the result as `RunnerConfig.probed`.
+- `RunFlags` given before a subcommand name still select it: `dfir-harness --sandbox off run-tool` runs run-tool
+  with them (a flag after `run-tool` wins, `--ro` paths add up). Any other argument of the agent before a
+  subcommand, or run flags before one other than `run-tool`, is a usage error (exit 2); a word that is not a
+  subcommand stays the prompt.
+- Every command writes stdout through one helper (`commands::print`): a closed pipe (`verify … | head -1`) ends
+  the command quietly, with exit 0 for `verify`, `export` and `seal` and run-tool's own code; any other write
+  error is one sentence on stderr, exit 1.
 - `verify SESSION [--verbose] [--seal-dir DIR | --no-seal-dir]`: the seal copies are checked in `DIR`, else in
   `log.seal_dir`; `--no-seal-dir` skips the copy check (a colleague's session). `export` prints
   `ExportOutcome.warnings` on stderr. `seal --sign-unsigned` with nothing to sign prints `No unsigned seals.`.

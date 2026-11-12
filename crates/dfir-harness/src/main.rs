@@ -11,7 +11,6 @@ use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use clap::Parser;
 use tracing::level_filters::LevelFilter;
 
 fn main() -> ExitCode {
@@ -20,7 +19,7 @@ fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(dfh_sandbox::WORKER_ARG)) {
         return worker(std::env::args_os().skip(2));
     }
-    let cli = cli::Cli::parse();
+    let cli = cli::Cli::parse_settled();
     let env: BTreeMap<String, String> = std::env::vars().collect();
     init_tracing(&env);
     match run(cli, env) {

@@ -1,6 +1,6 @@
 use dfh_session::{SealReason, seal, sign_unsigned};
 
-use super::{Context, SigningParts, resolve};
+use super::{Context, SigningParts, print, resolve};
 use crate::error::{CliError, Result};
 
 pub fn run(context: &Context, session: &str, sign_only: bool) -> Result<i32> {
@@ -14,12 +14,12 @@ pub fn run(context: &Context, session: &str, sign_only: bool) -> Result<i32> {
             return Err(CliError::Message("gpg was not found on PATH, so nothing can be signed.".into()));
         }
         let signed = sign_unsigned(&dir, &parts.signing())?;
-        if signed.is_empty() {
-            println!("No unsigned seals.");
-        }
-        for file in signed {
-            println!("{}", file.display());
-        }
+        let text = if signed.is_empty() {
+            "No unsigned seals.\n".to_string()
+        } else {
+            signed.iter().map(|file| format!("{}\n", file.display())).collect()
+        };
+        print(&text)?;
         return Ok(0);
     }
     parts.warn_if_unable_to_sign();
@@ -30,10 +30,11 @@ pub fn run(context: &Context, session: &str, sign_only: bool) -> Result<i32> {
         eprintln!("{warning}");
     }
     let how = if outcome.signed { format!("signed by {}", signer(&parts, &outcome.file)) } else { "unsigned".into() };
-    println!("Sealed {} entries, {how}: {}", outcome.tree_size, outcome.file.display());
+    let mut text = format!("Sealed {} entries, {how}: {}\n", outcome.tree_size, outcome.file.display());
     if let Some(copy) = &outcome.copy {
-        println!("Copy: {}", copy.display());
+        text.push_str(&format!("Copy: {}\n", copy.display()));
     }
+    print(&text)?;
     Ok(0)
 }
 

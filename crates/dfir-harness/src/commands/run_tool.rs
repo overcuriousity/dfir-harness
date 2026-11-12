@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{Context, SigningParts};
+use super::{Context, SigningParts, print};
 use crate::cli::RunFlags;
 use crate::error::{CliError, Result};
 
@@ -38,12 +38,25 @@ pub fn run(context: &Context, flags: &RunFlags) -> Result<i32> {
     let shared: SharedSession = Arc::new(Mutex::new(session));
     let outcome = execute(config, call, shared.clone());
     let closed = close(context, shared);
-    let outcome = outcome?;
-    closed?;
-    print!("{}", outcome.text);
-    if !outcome.text.ends_with('\n') {
-        println!();
+    let outcome = match (outcome, &closed) {
+        (Ok(outcome), _) => outcome,
+        (Err(error), Err(close_error)) => {
+            eprintln!("{close_error}");
+            return Err(error);
+        }
+        (Err(error), Ok(())) => return Err(error),
+    };
+    // The result first: the call has run, and a failure to close the session must not lose what it returned.
+    let mut text = outcome.text;
+    if !text.ends_with('\n') {
+        text.push('\n');
     }
+    let printed = print(&text);
+    if let (Err(error), Err(_)) = (&printed, &closed) {
+        eprintln!("{error}");
+    }
+    closed?;
+    printed?;
     Ok(i32::from(outcome.is_error))
 }
 

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use dfh_session::{Gpg, VerifyOptions, verify};
 
-use super::{Context, resolve};
+use super::{Context, print, resolve};
 use crate::error::Result;
 
 /// Where the seal copies are checked.
@@ -24,6 +24,8 @@ pub fn run(context: &Context, session: &str, verbose: bool, seal_dir: SealDir) -
     };
     let options = VerifyOptions { gpg: gpg.as_ref(), seal_dir: seal_dir.as_deref(), rebuilder: None };
     let report = verify(&dir, &options)?;
-    print!("{}", report.render(verbose));
+    if !print(&report.render(verbose))? {
+        return Ok(0);
+    }
     Ok(report.exit_code())
 }

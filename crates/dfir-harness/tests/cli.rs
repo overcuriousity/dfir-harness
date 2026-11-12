@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use dfh_session::testkit::{GpgHome, sample_session, skip};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
 struct Env {
@@ -27,12 +28,9 @@ impl Ran {
 impl Env {
     fn new(with_key: bool) -> Option<Env> {
         let gnupg = if with_key { Some(GpgHome::new("Examiner <e@dfir-harness.invalid>")?) } else { None };
-        Some(Env {
-            data: TempDir::new().unwrap(),
-            config: TempDir::new().unwrap(),
-            work: TempDir::new().unwrap(),
-            gnupg,
-        })
+        // Not under /tmp, where `run-tool` refuses a working, tools or sessions directory.
+        let tempdir = || tempfile::Builder::new().prefix("cli-").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        Some(Env { data: tempdir(), config: tempdir(), work: tempdir(), gnupg })
     }
 
     fn sessions_root(&self) -> PathBuf {
@@ -61,6 +59,34 @@ impl Env {
     }
 
     fn run(&self, args: &[&str]) -> Ran {
+        let Output { stdout, stderr, status } = self.command(args).output().unwrap();
+        Ran {
+            stdout: String::from_utf8(stdout).unwrap(),
+            stderr: String::from_utf8(stderr).unwrap(),
+            code: status.code().unwrap(),
+        }
+    }
+
+    /// `args` in the working directory with `input` on stdin.
+    fn run_with_stdin(&self, args: &[&str], input: &str) -> Ran {
+        let mut child = self
+            .command(args)
+            .current_dir(self.work.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let Output { stdout, stderr, status } = child.wait_with_output().unwrap();
+        Ran {
+            stdout: String::from_utf8(stdout).unwrap(),
+            stderr: String::from_utf8(stderr).unwrap(),
+            code: status.code().unwrap(),
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_dfir-harness"));
         command
             .args(args)
@@ -71,12 +97,7 @@ impl Env {
         if let Some(home) = &self.gnupg {
             command.env("GNUPGHOME", home.path());
         }
-        let Output { stdout, stderr, status } = command.output().unwrap();
-        Ran {
-            stdout: String::from_utf8(stdout).unwrap(),
-            stderr: String::from_utf8(stderr).unwrap(),
-            code: status.code().unwrap(),
-        }
+        command
     }
 }
 
@@ -251,6 +272,43 @@ fn later_stage_commands_say_when_they_arrive() {
     {
         let ran = env.run(args);
         assert_eq!((ran.code, ran.stderr.trim_end()), (1, text));
+    }
+}
+
+#[test]
+fn run_flags_before_a_subcommand_select_it_and_apply_to_it() {
+    let Some(env) = Env::new(false) else { return };
+    std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
+    let ran = env.run_with_stdin(&["--sandbox", "off", "run-tool"], r#"{"tool":"read","path":"note.txt"}"#);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.starts_with("[t1 ok]\nhello"), "{}", ran.stdout);
+    assert!(ran.stderr.lines().any(|line| line == "sandbox: off"), "{}", ran.stderr);
+    let ran = env.run(&["--sandbox", "off", "hello"]);
+    assert_eq!((ran.code, ran.stderr.trim_end()), (1, "The agent arrives in stage 3."));
+}
+
+#[test]
+fn an_option_of_the_agent_before_a_subcommand_it_does_not_apply_to_is_a_usage_error() {
+    let Some(env) = Env::new(false) else { return };
+    let (id, _) = env.session(2);
+    for args in [&["--model", "m", "verify", &id][..], &["--sandbox", "off", "verify", &id], &["-p", "run-tool"]] {
+        let ran = env.run(args);
+        assert_eq!(ran.code, 2, "{args:?}: {}\n{}", ran.stdout, ran.stderr);
+    }
+}
+
+#[test]
+fn verify_into_a_closed_pipe_exits_quietly() {
+    let Some(env) = Env::new(false) else { return };
+    let (id, _) = env.session(6);
+    for args in [&["verify", &id][..], &["seal", &id]] {
+        // A pipe whose reader is gone before the first write, as with `| head -c1` that has its byte.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = env.command(args).stdout(writer).stderr(Stdio::piped()).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
     }
 }
 

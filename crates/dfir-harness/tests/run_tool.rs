@@ -237,6 +237,22 @@ fn a_seal_directory_that_does_not_exist_is_not_created_by_run_tool() {
 }
 
 #[test]
+fn a_result_is_printed_before_a_failed_close_is_reported() {
+    let env = Env::new();
+    env.allow(&["sh"]);
+    // At the level `off` the call can reach its own session: it puts a file where the seals go.
+    let sessions = env.data.path().join("dfir-harness/sessions");
+    let script = format!("for d in {}/*/*/seals; do rmdir \"$d\" && : > \"$d\"; done; echo done", sessions.display());
+    let call = serde_json::json!({"tool": "exec", "argv": ["sh", "-c", script]}).to_string();
+    let ran = env.run_tool(&["--sandbox", "off"], &call);
+    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.starts_with("[t1 exit=0 ") && ran.stdout.ends_with("\ndone\n"), "{}", ran.stdout);
+    let last = ran.stderr.lines().last().unwrap();
+    assert!(last.contains("seals") && last.ends_with('.') && !ran.stderr.contains("panicked"), "{}", ran.stderr);
+    assert_eq!(ran.entries().last().unwrap()["type"], "close");
+}
+
+#[test]
 fn sandbox_off_is_announced() {
     let env = Env::new();
     std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
