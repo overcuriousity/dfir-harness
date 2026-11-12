@@ -517,14 +517,18 @@ dependencies = [
 name = "dfh-agent"
 version = "2026.11.0"
 dependencies = [
+ "base64 0.23.1",
  "dfh-agent",
  "dfh-provider",
  "dfh-sandbox",
  "dfh-session",
+ "hex",
  "httparse",
  "insta",
+ "nix 0.31.3",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

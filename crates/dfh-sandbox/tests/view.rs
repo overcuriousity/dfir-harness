@@ -161,6 +161,33 @@ fn stored_outputs_are_readable_and_not_writable() {
 }
 
 #[test]
+fn a_masked_directory_inside_the_working_directory_is_empty_and_outputs_inside_it_stay_readable() {
+    let Some(dirs) =
+        dirs("a_masked_directory_inside_the_working_directory_is_empty_and_outputs_inside_it_stay_readable")
+    else {
+        return;
+    };
+    let session = dirs.work.join("data/session");
+    let blobs = session.join("blobs");
+    fs::create_dir_all(&blobs).unwrap();
+    fs::write(session.join("log.jsonl"), "secret").unwrap();
+    fs::write(blobs.join("b1"), "stored\n").unwrap();
+    let view = FsView { outputs_dir: Some(blobs.clone()), masked: vec![dirs.work.join("data")], ..dirs.view() };
+    let script = format!(
+        "ls -A {0}; cat {1}/b1; echo x > {0}/f; ls {2}/log.jsonl",
+        path(&dirs.work.join("data")),
+        path(&blobs),
+        path(&session)
+    );
+    let (out, report) = run(&request(view, &["sh", "-c", &script]));
+    let out = String::from_utf8_lossy(&out);
+    assert_eq!(report.error, None, "{out}");
+    assert!(out.starts_with("session\nstored\n"), "{out}");
+    assert!(out.contains("Read-only file system") && out.contains("No such file or directory"), "{out}");
+    assert!(!dirs.work.join("data/f").exists());
+}
+
+#[test]
 fn tmp_is_fresh_and_forbids_execution() {
     let Some(dirs) = dirs("tmp_is_fresh_and_forbids_execution") else { return };
     let _canary = tempfile::NamedTempFile::new_in("/tmp").unwrap();

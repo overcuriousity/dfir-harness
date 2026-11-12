@@ -28,6 +28,7 @@ use crate::view::{Mount, MountSource, plan_mounts};
 const FRESH_TMP: &str = "fresh /tmp";
 const FRESH_PROC: &str = "fresh /proc";
 const CREDENTIAL_MASKING: &str = "credential masking";
+const HIDDEN_HARNESS_FILES: &str = "hiding the harness's files inside the view";
 const RO_INSIDE: &str = "read-only inputs inside the working directory";
 const NETWORK_NAMESPACE: &str = "network namespace";
 const PROCESS_ISOLATION: &str = "process isolation";
@@ -101,10 +102,16 @@ fn start_relay(route: &NetworkRoute) -> Result<()> {
 /// is masked, visible. `/tmp` and `/dev/shm` get no rule at all, so an input there is reached through its own.
 fn unexpressed(plan: &[Mount], view: &FsView) -> Vec<&'static str> {
     let input = |path: &Path| view.ro_paths.iter().chain(&view.outputs_dir).any(|p| p == path);
+    let harness = |path: &Path| view.masked.iter().any(|p| p == path);
     let writable = |mount: &Mount| !mount.read_only && matches!(mount.source, MountSource::Bind(_));
+    let masks: Vec<&Path> =
+        plan.iter().filter(|mount| mount.source == MountSource::Empty).map(|mount| mount.target.as_path()).collect();
     let mut missing = vec![FRESH_TMP, FRESH_PROC];
-    if plan.iter().any(|mount| mount.source == MountSource::Empty && !input(&mount.target)) {
+    if masks.iter().any(|&path| !input(path) && !harness(path)) {
         missing.push(CREDENTIAL_MASKING);
+    }
+    if masks.iter().any(|&path| harness(path)) {
+        missing.push(HIDDEN_HARNESS_FILES);
     }
     let exposed = plan.iter().filter(|mount| input(&mount.target)).any(|inner| {
         plan.iter()
@@ -160,6 +167,7 @@ mod tests {
             outputs_dir: Some("/o".into()),
             system_paths: vec!["/usr".into()],
             tmp_exec: false,
+            masked: vec![],
         }
     }
 
@@ -195,6 +203,15 @@ mod tests {
         assert!(!unexpressed(&plan, &view).contains(&CREDENTIAL_MASKING));
         plan.push(mask("/etc/shadow"));
         assert!(unexpressed(&plan, &view).contains(&CREDENTIAL_MASKING));
+    }
+
+    #[test]
+    fn a_masked_harness_file_inside_the_view_is_missing_and_is_not_a_credential() {
+        let view = FsView { masked: vec!["/w/.config".into(), "/home/u/.local".into()], ..view(&[]) };
+        let missing = unexpressed(&plan_mounts(&view, &CallKind::Analysis), &view);
+        assert_eq!(missing, [FRESH_TMP, FRESH_PROC, HIDDEN_HARNESS_FILES]);
+        let outside = FsView { masked: vec!["/home/u/.local".into()], ..view };
+        assert!(!unexpressed(&plan_mounts(&outside, &CallKind::Analysis), &outside).contains(&HIDDEN_HARNESS_FILES));
     }
 
     fn after(call: &CallKind, applied: Applied) -> Applied {

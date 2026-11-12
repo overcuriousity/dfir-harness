@@ -16,6 +16,12 @@ workspace = true
 # Exposes the crate-private proxy items to this crate's own integration tests.
 testkit = []
 
+[[bin]]
+# The sandbox worker for this crate's own tests; the harness binary is the worker everywhere else.
+name = "dfh-agent-test-worker"
+path = "tests/bin/worker.rs"
+test = false
+
 [dependencies]
 dfh-session = { path = "../dfh-session" }
 dfh-sandbox = { path = "../dfh-sandbox" }
@@ -28,8 +34,13 @@ tokio.workspace = true
 tokio-util.workspace = true
 httparse.workspace = true
 toml_edit.workspace = true
+nix.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 dfh-agent = { path = ".", features = ["testkit"] }
-tempfile.workspace = true
+dfh-session = { path = "../dfh-session", features = ["testkit"] }
+base64.workspace = true
 insta.workspace = true

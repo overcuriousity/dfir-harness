@@ -78,6 +78,9 @@ pub struct FsView {
     pub outputs_dir: Option<PathBuf>,
     pub system_paths: Vec<PathBuf>,
     pub tmp_exec: bool,
+    /// The harness's own files (configuration, sessions, `allow.toml`): covered by an empty mount where a path of
+    /// the view would show one, absent everywhere else.
+    pub masked: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,7 +175,7 @@ mod tests {
             "call": {"network": {"proxy_socket": "/run/p.sock", "port": 3128}},
             "level": "auto",
             "view": {"workdir": "/w", "ro_paths": ["/e"], "tools_dir": "/t", "outputs_dir": null,
-                     "system_paths": ["/usr"], "tmp_exec": false},
+                     "system_paths": ["/usr"], "tmp_exec": false, "masked": ["/w/.cfg"]},
             "limits": {"memory_mb": 64, "pids": 8, "timeout_s": 5, "cgroup": null},
             "env": {"A": "1"}
         }"#;

@@ -90,6 +90,7 @@ impl Scratch {
             outputs_dir: None,
             system_paths: SYSTEM_PATHS.iter().map(PathBuf::from).collect(),
             tmp_exec: false,
+            masked: vec![],
         }
     }
 }

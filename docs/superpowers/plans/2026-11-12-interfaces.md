@@ -313,7 +313,10 @@ pub enum CallKind { Analysis, Network(NetworkRoute) }
 pub struct NetworkRoute { pub proxy_socket: PathBuf, pub port: u16 } // host Unix socket; loopback port inside
 pub enum LevelRequest { Auto, Off }
 pub struct FsView { pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>, pub tools_dir: PathBuf,
-                    pub outputs_dir: Option<PathBuf>, pub system_paths: Vec<PathBuf>, pub tmp_exec: bool }
+                    pub outputs_dir: Option<PathBuf>, pub system_paths: Vec<PathBuf>, pub tmp_exec: bool,
+                    pub masked: Vec<PathBuf> }                   // the harness's own files: config, sessions,
+                                                                 // allow.toml; planned `Empty` where a bind shows
+                                                                 // them, absent elsewhere
 pub struct Limits { pub memory_mb: u64, pub pids: u64, pub timeout_s: u64,
                     pub cgroup: Option<PathBuf> }                 // a call group the worker joins before anything else
 
@@ -464,11 +467,13 @@ pub enum QuestionKind { Exec, Connect }
 pub enum Answer { Once, Directory, Always, Deny { note: Option<String> } }
 pub trait Approver: Send + Sync {
     fn ask(&self, question: Question) -> tokio::sync::oneshot::Receiver<Answer>;
+    fn can_answer(&self) -> bool { true }                            // false: a denial is `no_approver`
 }
 pub struct DenyAll;                                                  // an Approver that answers Deny at once
 
 pub fn is_private(address: std::net::IpAddr) -> bool;
 
+#[serde(tag = "tool", rename_all = "snake_case")]                   // `network` defaults to false
 pub enum ToolCall {
     Read { path: String, offset: Option<u64>, limit: Option<u64> },
     Write { path: String, content: String },
@@ -477,7 +482,9 @@ pub enum ToolCall {
 }
 pub struct RunnerConfig { pub exe: PathBuf, pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>,
     pub profile: Profile, pub network: NetworkMode, pub sandbox: SandboxSettings, pub allow_file: PathBuf,
-    pub max_stored_output: u64 }                                     // MAX_STORED_OUTPUT unless a test lowers it
+    pub max_stored_output: u64,                                      // MAX_STORED_OUTPUT unless a test lowers it
+    pub hidden: Vec<PathBuf> }                                       // config and data dirs; the session's own dir
+                                                                     // and allow_file are hidden without being listed
 pub struct SandboxSettings { pub level: dfh_sandbox::LevelRequest, pub memory_mb: u64, pub pids: u64,
     pub timeout_s: u64, pub max_timeout_s: u64, pub tmp_exec: bool, pub tools_dir: PathBuf,
     pub system_paths: Vec<PathBuf>, pub env: BTreeMap<String, String> }
@@ -494,16 +501,29 @@ impl ToolRunner {
                   by: &'static str, message: String) -> Result<ToolOutcome>;
 }
 pub struct ToolOutcome { pub call: String, pub text: String, pub image: Option<(String, String)>,
-    pub is_error: bool, pub exit: Option<i32>, pub duration_ms: u64, pub truncated: bool }
+    pub is_error: bool, pub exit: Option<i32>, pub duration_ms: u64, pub truncated: bool,
+    pub sandbox_change: Option<(String, String)> }                   // D11: (expected, applied) summaries when the
+                                                                     // layers differ; the caller raises the warning
 pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
 ```
 
-- `ToolOutcome.text` starts with the header line. `exec`: `[t12 exit=0 2.1s]`, with ` truncated`, ` timeout`,
-  ` signal=9`, ` capped` appended as they apply. Built-ins: `[t12 ok]` or `[t12 error]`. A denied call: `[t12 denied]`.
+- `ToolOutcome.text` starts with the header line. `exec`: `[t12 exit=0 2.1s]`; a program killed by a signal
+  `[t12 signal=9 0.3s]`, a timed-out one `[t12 timeout 600.0s]`; then ` truncated` and ` capped` as they apply. A
+  truncated result ends with `[showing the last 2000 of 5000 lines; full output: <blobs>/<sha256>]`. Built-ins:
+  `[t12 ok]` or `[t12 error]`; a `read` that stops early ends with `[lines 1-2000; continue with offset=2001]`. A
+  denied call: `[t12 denied]`; a call that cannot run (no such program, `reject`): `[t12 error]`; an aborted one:
+  `[t12 aborted]`.
+- `new` canonicalises the working directory, the `--ro` paths and the tools directory (created if absent); a missing
+  one is an error naming it. It makes the harness process non-dumpable, runs the probe once with the session's view
+  and calls `cgroup::detect()` once. A call group that cannot be made leaves that call under rlimits.
+- The `tool_call` entry's `sandbox` is the probe's `Applied` (`cgroup` set when the call got a group; at the level
+  `off`, the `off` report); `null` for a call that does not run. The comparison behind `sandbox_change` ignores
+  `net` and `missing`, which depend on the call.
 - `run` writes the `tool_call` entry before the worker starts and the `tool_result` entry before it returns.
   A denial still writes both. `Err` is reserved for failures of the harness itself (the log cannot be written).
 - The proxy is private to `dfh-agent`: one listener per network call on a Unix socket in a private runtime
-  directory, removed after the call.
+  directory, removed after the call: a `0700` directory under `$XDG_RUNTIME_DIR`, else the temporary directory,
+  whichever lies outside the working and tools directories. The loopback port is one free on the host's loopback.
 
 ## I7. `dfh-agent`: the agent (stages 3 and 4)
 

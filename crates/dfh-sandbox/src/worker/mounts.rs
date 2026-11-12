@@ -70,20 +70,26 @@ pub(super) fn build(plan: &[Mount]) -> Result<bool> {
         .collect::<Result<Vec<_>>>()?;
     enter_new_root()?;
     let mut fresh_proc = true;
+    let mut empty_dirs = Vec::new();
     for (mount, source) in plan.iter().zip(&sources) {
         match (&mount.source, source) {
             (MountSource::Bind(_), Some(source)) => bind(source, mount)?,
             (MountSource::Tmpfs, _) => tmpfs(mount)?,
             (MountSource::Proc, _) => fresh_proc &= proc(&mount.target)?,
             (MountSource::Dev, _) => dev(&mount.target)?,
-            (MountSource::Empty, _) => empty(&mount.target)?,
+            (MountSource::Empty, _) => {
+                if empty(&mount.target)? {
+                    empty_dirs.push(&mount.target);
+                }
+            }
             (MountSource::Bind(_), None) => {}
         }
     }
     drop(sources);
     leave_old_root()?;
-    for mount in plan.iter().filter(|mount| mount.source == MountSource::Dev && mount.read_only) {
-        remount(&mount.target, wanted(true, false), NEW_PROC)?;
+    let read_only_dev = plan.iter().filter(|mount| mount.source == MountSource::Dev && mount.read_only);
+    for target in read_only_dev.map(|mount| &mount.target).chain(empty_dirs) {
+        remount(target, wanted(true, false), NEW_PROC)?;
     }
     remount(Path::new("/"), wanted(true, false), NEW_PROC)?;
     Ok(fresh_proc)
@@ -190,19 +196,22 @@ fn dev(target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Covers a directory with an empty read-only tmpfs and a file with an empty read-only file.
-fn empty(target: &Path) -> Result<()> {
+/// Covers a directory with an empty tmpfs and a file with an empty read-only file. Returns true for a directory:
+/// its tmpfs stays writable until the tree is built, since a planned mount inside it (the stored outputs inside a
+/// hidden session directory) needs its mount point created there, and turns read-only with the root.
+fn empty(target: &Path) -> Result<bool> {
     // Not visible inside, so there is nothing to cover.
-    let Some(point) = open_path(target, Missing::Skip)? else { return Ok(()) };
-    let masked = wanted(true, false);
+    let Some(point) = open_path(target, Missing::Skip)? else { return Ok(false) };
     if is_dir(&point, target)? {
-        return mount(Some("tmpfs"), &via(OLD_PROC, &point), Some("tmpfs"), masked, Some("mode=0755"))
-            .map_err(sys(format!("hide {}", target.display())));
+        mount(Some("tmpfs"), &via(OLD_PROC, &point), Some("tmpfs"), wanted(false, false), Some("mode=0755"))
+            .map_err(sys(format!("hide {}", target.display())))?;
+        return Ok(true);
     }
     let file = create(Path::new(EMPTY_FILE), Missing::File)?;
     mount(Some(&via(OLD_PROC, &file)), &via(OLD_PROC, &point), None::<&str>, MsFlags::MS_BIND, None::<&str>)
         .map_err(sys(format!("hide {}", target.display())))?;
-    remount(target, masked, OLD_PROC)
+    remount(target, wanted(true, false), OLD_PROC)?;
+    Ok(false)
 }
 
 fn wanted(read_only: bool, exec: bool) -> MsFlags {

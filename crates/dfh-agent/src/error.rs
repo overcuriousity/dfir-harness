@@ -13,6 +13,16 @@ pub enum AgentError {
     AllowWorkdir { path: PathBuf },
     #[error("The network proxy could not listen on {}: {}.", path.display(), sentence_tail(source.to_string()))]
     ProxyListen { path: PathBuf, source: std::io::Error },
+    #[error("The {what} {} cannot be used: {}.", path.display(), sentence_tail(source.to_string()))]
+    Path { what: &'static str, path: PathBuf, source: std::io::Error },
+    #[error("The startup probe of the sandbox failed: {}.", sentence_tail(.0.clone()))]
+    Probe(String),
+    #[error("The session log could not be written: {}.", sentence_tail(.0.to_string()))]
+    Session(#[from] dfh_session::SessionError),
+    #[error("The output of the tool call could not be stored: {}.", sentence_tail(.0.to_string()))]
+    Output(std::io::Error),
+    #[error("A session entry could not be encoded: {}.", sentence_tail(.0.to_string()))]
+    Encode(#[from] serde_json::Error),
 }
 
 pub type Result<T> = std::result::Result<T, AgentError>;

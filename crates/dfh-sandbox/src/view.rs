@@ -53,6 +53,9 @@ pub fn plan_mounts(view: &FsView, call: &CallKind) -> Vec<Mount> {
     } else {
         mounts.extend(evidence.map(|path| bind(path, true, false)).collect::<Vec<_>>());
     }
+    // Planned after the binds that may show them, so that a mask on the same path as one stays on top.
+    let masked: Vec<PathBuf> = view.masked.iter().filter(|path| visible(&mounts, path)).cloned().collect();
+    mounts.extend(masked.iter().map(|path| empty(path)));
     let masks = credential_masks(&mounts, credential_paths());
     mounts.extend(masks);
     mounts.push(fresh(MountSource::Proc, "/proc", false, false));
@@ -158,6 +161,7 @@ mod tests {
             outputs_dir: Some("/o".into()),
             system_paths: vec!["/usr".into(), "/etc".into()],
             tmp_exec: false,
+            masked: vec![],
         }
     }
 
@@ -212,6 +216,21 @@ mod tests {
         assert_eq!(find(&m, "/t"), (false, true));
         assert_eq!(find(&m, "/w"), (false, false));
         assert_eq!(source(&m, "/run/dfh/proxy.sock"), MountSource::Bind(route().proxy_socket));
+    }
+
+    #[test]
+    fn a_masked_path_is_covered_where_a_bind_shows_it_and_absent_elsewhere() {
+        let masked =
+            FsView { masked: vec!["/w/.cfg".into(), "/e/sessions".into(), "/home/u/.config".into()], ..view() };
+        for call in [CallKind::Analysis, CallKind::Network(route())] {
+            let m = plan_mounts(&masked, &call);
+            assert_eq!(source(&m, "/w/.cfg"), MountSource::Empty);
+            assert!(absent(&m, "/home/u/.config"), "{m:#?}");
+            assert_eq!(m.iter().any(|m| m.target == Path::new("/e/sessions")), call == CallKind::Analysis);
+        }
+        let same = FsView { masked: vec!["/e".into()], ..view() };
+        let m = plan_mounts(&same, &CallKind::Analysis);
+        assert_eq!(m.iter().rfind(|m| m.target == Path::new("/e")).unwrap().source, MountSource::Empty);
     }
 
     #[test]

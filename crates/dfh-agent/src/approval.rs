@@ -32,6 +32,11 @@ pub trait Approver: Send + Sync {
     /// The asker may stop waiting (timeout, abort); a closed receiver tells the approver the question is gone.
     /// Dropping the sender without answering counts as a denial.
     fn ask(&self, question: Question) -> oneshot::Receiver<Answer>;
+
+    /// False where nobody can answer, so that a denial reads `no_approver` rather than the user's own.
+    fn can_answer(&self) -> bool {
+        true
+    }
 }
 
 /// The approver where nobody can answer (print and JSON modes): every question is denied at once.
@@ -43,6 +48,10 @@ impl Approver for DenyAll {
         let (tx, rx) = oneshot::channel();
         let _ = tx.send(Answer::Deny { note: None });
         rx
+    }
+
+    fn can_answer(&self) -> bool {
+        false
     }
 }
 
