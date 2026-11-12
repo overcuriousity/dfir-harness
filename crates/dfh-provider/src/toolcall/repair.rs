@@ -32,7 +32,8 @@ fn escape_strings(text: &str) -> String {
                 in_string = false;
                 out.push(c);
             }
-            '\\' => match chars.peek() {
+            '\\' => match chars.peek().copied() {
+                Some('u') if !four_hex_follow(&chars) => out.push_str("\\\\"),
                 Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') => {
                     out.push(c);
                     if let Some(next) = chars.next() {
@@ -49,6 +50,12 @@ fn escape_strings(text: &str) -> String {
         }
     }
     out
+}
+
+/// Whether the iterator, positioned on the `u` of a `\u` escape, has `u` and four hex digits next.
+fn four_hex_follow(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let mut ahead = chars.clone();
+    ahead.next() == Some('u') && (0..4).all(|_| ahead.next().is_some_and(|c| c.is_ascii_hexdigit()))
 }
 
 #[cfg(test)]
@@ -78,6 +85,14 @@ mod tests {
     #[test]
     fn an_invalid_backslash_escape_keeps_its_backslash() {
         assert_eq!(repair_json(r#"{"path": "C:\Users\x"}"#).unwrap(), json!({"path": "C:\\Users\\x"}));
+    }
+
+    #[test]
+    fn a_u_escape_needs_four_hex_digits_else_the_backslash_is_doubled() {
+        assert_eq!(repair_json(r#"{"path": "C:\users\dir"}"#).unwrap(), json!({"path": "C:\\users\\dir"}));
+        assert_eq!(repair_json(r#"{"a": "\u12"}"#).unwrap(), json!({"a": "\\u12"}));
+        assert_eq!(repair_json(r#"{"a": "\u12zz"}"#).unwrap(), json!({"a": "\\u12zz"}));
+        assert_eq!(repair_json(r#"{"a": "\u00e4 C:\users"}"#).unwrap(), json!({"a": "ä C:\\users"}));
     }
 
     #[test]

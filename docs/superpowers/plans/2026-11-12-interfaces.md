@@ -496,7 +496,9 @@ pub mod testkit { pub struct FakeServer; /* I5 testkit below */ }
   exact body bytes; `header(name)` is case-insensitive). `start` is `async`. `Reply` variants: `Text(String)`,
   `ToolCalls(Vec<(String, String)>)` (name, raw argument text), `Raw { status: u16, headers, body: String }`,
   `Sse(Vec<String>)` (data payloads verbatim), `Stall` (accept and send nothing), `Slow(Vec<String>, Duration)`. It
-  answers `/chat/completions`, `/messages` and `/models`, in the wire format the path implies.
+  routes strictly: a POST to a path ending `/chat/completions` or `/messages` is served from the script, in the wire
+  format the path implies (the first Chat Completions chunk carries `"role":"assistant"`); a GET to a path ending
+  `/models` gets `{"data":[{"id":"fake"}]}`; anything else is a 404 that consumes nothing from the script.
 
 ## I6. `dfh-agent`: policy, permissions, proxy, tool runner (stage 2)
 

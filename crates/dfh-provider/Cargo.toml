@@ -29,3 +29,4 @@ rustls.workspace = true
 dfh-provider = { path = ".", features = ["testkit"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true

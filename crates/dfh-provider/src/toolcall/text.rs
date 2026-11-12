@@ -5,7 +5,6 @@ use serde_json::Value;
 /// Finds `<tool_call>{"name": …, "arguments": {…}}</tool_call>` tags in `text`. Returns the text with
 /// the tags removed and the calls in order, or `None` when there is no tag or any tag cannot be read
 /// (then the text stays as it is and nothing runs).
-#[allow(dead_code)] // used by the streaming clients (tasks 5 and 6)
 pub(crate) fn text_tool_calls(text: &str) -> Option<(String, Vec<(String, Value)>)> {
     const OPEN: &str = "<tool_call>";
     const CLOSE: &str = "</tool_call>";

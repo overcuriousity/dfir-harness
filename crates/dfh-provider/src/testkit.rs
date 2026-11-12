@@ -71,6 +71,12 @@ impl RecordedRequest {
     fn is_models(&self) -> bool {
         self.method == "GET" && route(&self.path).ends_with("/models")
     }
+
+    /// A request the script answers: a POST to a path ending `/chat/completions` or `/messages`.
+    fn is_scripted(&self) -> bool {
+        let path = route(&self.path);
+        self.method == "POST" && (path.ends_with("/chat/completions") || path.ends_with("/messages"))
+    }
 }
 
 #[derive(Default)]
@@ -114,12 +120,13 @@ impl FakeServer {
         format!("http://{}", self.addr)
     }
 
-    /// The JSON bodies received, in order (`GET /models` excluded).
+    /// The JSON bodies received, in order (only the requests the script answered: `GET /models` and
+    /// requests to other paths are excluded).
     #[must_use]
     pub fn requests(&self) -> Vec<Value> {
         self.raw_requests()
             .iter()
-            .filter(|r| !r.is_models())
+            .filter(|r| r.is_scripted())
             .map(|r| serde_json::from_slice(&r.body).unwrap_or(Value::Null))
             .collect()
     }
@@ -260,9 +267,14 @@ fn text_frames(anthropic: bool, pieces: Vec<String>, pause: Option<Duration>) ->
         push(event("content_block_stop", &serde_json::json!({"type":"content_block_stop","index":0})), None);
         message_end("end_turn", &mut push);
     } else {
-        for piece in pieces {
+        for (i, piece) in pieces.into_iter().enumerate() {
+            let delta = if i == 0 {
+                serde_json::json!({"role":"assistant","content":piece})
+            } else {
+                serde_json::json!({"content":piece})
+            };
             let chunk = serde_json::json!({"id":"fake","object":"chat.completion.chunk","model":"fake",
-                "choices":[{"index":0,"delta":{"content":piece},"finish_reason":null}]});
+                "choices":[{"index":0,"delta":delta,"finish_reason":null}]});
             push(data(&chunk), pause);
         }
         chat_end("stop", &mut push);
@@ -289,8 +301,9 @@ fn tool_frames(anthropic: bool, calls: &[(String, String)]) -> Vec<Frame> {
         message_end("tool_use", &mut push);
     } else {
         for (i, (name, args)) in calls.iter().enumerate() {
+            let role = if i == 0 { Some("assistant") } else { None };
             let start = serde_json::json!({"id":"fake","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,
-                "delta":{"tool_calls":[{"index":i,"id":format!("call_{}", i + 1),"type":"function",
+                "delta":{"role":role,"tool_calls":[{"index":i,"id":format!("call_{}", i + 1),"type":"function",
                     "function":{"name":name,"arguments":""}}]},"finish_reason":null}]});
             push(data(&start), None);
             for half in split(args, 2) {
@@ -370,15 +383,20 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Resu
     stream.set_nodelay(true)?;
     let request = read_request(&mut stream).await?;
     let models = request.is_models();
+    let scripted = request.is_scripted();
     let anthropic = route(&request.path).ends_with("/messages");
     let reply = {
         let mut state = state.lock().expect("state lock");
         state.requests.push(request);
-        if models { None } else { Some(state.script.pop_front()) }
+        if scripted { Some(state.script.pop_front()) } else { None }
     };
     let json = [("content-type".to_string(), "application/json".to_string())];
     let reply = match reply {
-        None => return write_plain(&mut stream, 200, &json, r#"{"data":[{"id":"fake"}]}"#).await,
+        None if models => return write_plain(&mut stream, 200, &json, r#"{"data":[{"id":"fake"}]}"#).await,
+        None => {
+            let plain = [("content-type".to_string(), "text/plain".to_string())];
+            return write_plain(&mut stream, 404, &plain, "fake server: no such route").await;
+        }
         Some(None) => {
             let plain = [("content-type".to_string(), "text/plain".to_string())];
             return write_plain(&mut stream, 500, &plain, "fake server: script exhausted").await;
@@ -568,6 +586,34 @@ mod tests {
         assert_eq!(status, 500);
         assert_eq!(body, "fake server: script exhausted");
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_known_routes_are_served_and_others_do_not_consume_the_script() {
+        let server = FakeServer::start(vec![Reply::Text("kept".into())]).await;
+        for (method, path) in
+            [("POST", "/other"), ("GET", "/chat/completions"), ("POST", "/models"), ("GET", "/messages")]
+        {
+            let (status, _, _) = http(&server, method, path, "{}").await;
+            assert_eq!(status, 404, "{method} {path}");
+        }
+        assert!(server.requests().is_empty());
+        assert_eq!(server.raw_requests().len(), 4);
+        let (status, _, body) = http(&server, "POST", "/v1/chat/completions", "{}").await;
+        assert_eq!(status, 200);
+        assert_eq!(chat_text(&body), "kept");
+    }
+
+    #[tokio::test]
+    async fn the_first_chat_chunk_carries_the_assistant_role() {
+        let server =
+            FakeServer::start(vec![Reply::Text("abc".into()), Reply::ToolCalls(vec![("ls".into(), "{}".into())])])
+                .await;
+        for _ in 0..2 {
+            let (_, _, body) = http(&server, "POST", "/chat/completions", "{}").await;
+            let first: Value = serde_json::from_str(payload(frames_of(&body)[0])).unwrap();
+            assert_eq!(first["choices"][0]["delta"]["role"], "assistant");
+        }
     }
 
     #[tokio::test]
