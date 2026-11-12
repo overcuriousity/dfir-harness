@@ -97,12 +97,13 @@ const KILLED_32_BIT: &str = "killed by the system-call filter; 32-bit programs a
 
 type Rules = BTreeMap<i64, Vec<SeccompRule>>;
 
-/// Installs both filters on the calling thread; `no_new_privs` must be set first. Every process started from it
-/// afterwards inherits them.
-pub(crate) fn apply_seccomp(call: &CallKind) -> Result<()> {
+/// Installs both filters on the calling thread only (no TSYNC); `no_new_privs` must be set first. Every thread and
+/// process started from it afterwards inherits them. `namespaced` says that the call has a network namespace of
+/// its own.
+pub(crate) fn apply_seccomp(call: &CallKind, namespaced: bool) -> Result<()> {
     let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(seccompiler::Error::from)?;
     let enosys = with_x32(BTreeMap::from([(libc::SYS_clone3, vec![])]));
-    let eperm = with_x32(denied(call)?);
+    let eperm = with_x32(denied(call, namespaced)?);
     for (rules, errno) in [(enosys, libc::ENOSYS), (eperm, libc::EPERM)] {
         let action = SeccompAction::Errno(errno.unsigned_abs());
         let filter = SeccompFilter::new(rules, SeccompAction::Allow, action, arch).map_err(seccompiler::Error::from)?;
@@ -112,9 +113,10 @@ pub(crate) fn apply_seccomp(call: &CallKind) -> Result<()> {
     Ok(())
 }
 
-/// The `EPERM` rules: the deny list, `clone` with a namespace flag, the terminal requests of `ioctl`, and in an
-/// analysis call every socket that is not a Unix socket.
-fn denied(call: &CallKind) -> Result<Rules> {
+/// The `EPERM` rules: the deny list, `clone` with a namespace flag, the terminal requests of `ioctl`, in an
+/// analysis call every socket that is not a Unix socket, and in a network call without a network namespace every
+/// socket that is neither a Unix socket nor TCP.
+fn denied(call: &CallKind, namespaced: bool) -> Result<Rules> {
     let mut rules: Rules = DENIED.iter().map(|&nr| (nr, vec![])).collect();
     let clone = NAMESPACE_FLAGS
         .iter()
@@ -125,18 +127,74 @@ fn denied(call: &CallKind) -> Result<Rules> {
     rules.insert(libc::SYS_ioctl, vec![rule(1, SeccompCmpOp::Eq, TIOCSTI)?, rule(1, SeccompCmpOp::Eq, TIOCLINUX)?]);
     #[cfg(target_arch = "x86_64")]
     rules.extend(X32_ONLY.iter().map(|nr| (nr | X32_BIT, vec![])));
-    if *call == CallKind::Analysis {
-        let not_unix = libc::AF_UNIX.unsigned_abs().into();
-        rules.insert(libc::SYS_socket, vec![rule(0, SeccompCmpOp::Ne, not_unix)?]);
-        rules.insert(libc::SYS_socketpair, vec![rule(0, SeccompCmpOp::Ne, not_unix)?]);
+    let not_unix = || rule(0, SeccompCmpOp::Ne, word(libc::AF_UNIX));
+    match call {
+        CallKind::Analysis => {
+            rules.insert(libc::SYS_socket, vec![not_unix()?]);
+            rules.insert(libc::SYS_socketpair, vec![not_unix()?]);
+        }
+        CallKind::Network(_) if !namespaced => {
+            rules.insert(libc::SYS_socket, tcp_or_unix_only()?);
+            rules.insert(libc::SYS_socketpair, vec![not_unix()?]);
+            let fast_open = word(libc::MSG_FASTOPEN);
+            for &(nr, flags) in SENDS {
+                rules.insert(nr, vec![rule(flags, SeccompCmpOp::MaskedEq(fast_open), fast_open)?]);
+            }
+        }
+        CallKind::Network(_) => {}
     }
     Ok(rules)
 }
 
+/// The calls that send with flags, and the argument that holds them. With MSG_FASTOPEN a TCP socket connects
+/// without `connect`, where Landlock does not look. The x32 `sendmsg` and `sendmmsg` have numbers of their own.
+const SENDS: &[(c_long, u8)] = &[
+    (libc::SYS_sendto, 3),
+    (libc::SYS_sendmsg, 2),
+    (libc::SYS_sendmmsg, 3),
+    #[cfg(target_arch = "x86_64")]
+    (518 | X32_BIT, 2),
+    #[cfg(target_arch = "x86_64")]
+    (538 | X32_BIT, 3),
+];
+
+/// Without a network namespace Landlock holds a program to the proxy port only for TCP, so nothing else may be
+/// opened: no family but Unix, IPv4 and IPv6, and of the internet ones only stream sockets of TCP itself. A stream
+/// socket of another protocol (MPTCP, SCTP) is not TCP to Landlock either.
+fn tcp_or_unix_only() -> Result<Vec<SeccompRule>> {
+    let families = [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6].map(word);
+    let mut rules = vec![conditions(families.iter().map(|&f| (0, SeccompCmpOp::Ne, f)))?];
+    for internet in [libc::AF_INET, libc::AF_INET6].map(word) {
+        let is = || (0, SeccompCmpOp::Eq, internet);
+        // `type & 0xf != SOCK_STREAM` (1): bit 0 clear, or one of bits 1 to 3 set. The bits above carry
+        // SOCK_NONBLOCK and SOCK_CLOEXEC.
+        rules.push(conditions([is(), (1, SeccompCmpOp::MaskedEq(0x1), 0)])?);
+        for bit in [0x2, 0x4, 0x8] {
+            rules.push(conditions([is(), (1, SeccompCmpOp::MaskedEq(bit), bit)])?);
+        }
+        rules.push(conditions([is(), (2, SeccompCmpOp::Ne, 0), (2, SeccompCmpOp::Ne, word(libc::IPPROTO_TCP))])?);
+    }
+    Ok(rules)
+}
+
+/// An address family, protocol or flag as the filter compares it.
+fn word(value: libc::c_int) -> u64 {
+    value.unsigned_abs().into()
+}
+
 /// A rule of one condition on a 32-bit argument: flags and address families fit in one.
 fn rule(arg: u8, op: SeccompCmpOp, value: u64) -> Result<SeccompRule> {
-    let condition = SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value).map_err(seccompiler::Error::from)?;
-    Ok(SeccompRule::new(vec![condition]).map_err(seccompiler::Error::from)?)
+    conditions([(arg, op, value)])
+}
+
+/// A rule that matches when every condition holds, each on a 32-bit argument.
+fn conditions(conditions: impl IntoIterator<Item = (u8, SeccompCmpOp, u64)>) -> Result<SeccompRule> {
+    let conditions = conditions
+        .into_iter()
+        .map(|(arg, op, value)| SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(seccompiler::Error::from)?;
+    Ok(SeccompRule::new(conditions).map_err(seccompiler::Error::from)?)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -177,7 +235,7 @@ mod tests {
 
     #[test]
     fn every_denied_number_is_entered_again_with_the_x32_bit() {
-        let rules = with_x32(denied(&CallKind::Analysis).unwrap());
+        let rules = with_x32(denied(&CallKind::Analysis, true).unwrap());
         if cfg!(target_arch = "x86_64") {
             for nr in DENIED.iter().chain(&[libc::SYS_clone, libc::SYS_socket, libc::SYS_socketpair]) {
                 assert!(rules.contains_key(&(nr | 0x4000_0000)), "{nr}");
@@ -189,10 +247,12 @@ mod tests {
     }
 
     #[test]
-    fn a_network_call_keeps_its_internet_sockets() {
+    fn a_network_call_in_its_own_network_namespace_keeps_every_socket() {
         let route = crate::protocol::NetworkRoute { proxy_socket: "/p.sock".into(), port: 3128 };
-        let rules = denied(&CallKind::Network(route)).unwrap();
+        let rules = denied(&CallKind::Network(route.clone()), true).unwrap();
         assert!(!rules.contains_key(&libc::SYS_socket));
         assert!(rules.contains_key(&libc::SYS_clone));
+        let rules = denied(&CallKind::Network(route), false).unwrap();
+        assert!(rules.contains_key(&libc::SYS_socket) && rules.contains_key(&libc::SYS_socketpair));
     }
 }

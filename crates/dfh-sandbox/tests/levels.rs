@@ -12,8 +12,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{
-    Dirs, host_python3, landlock_enforced, marked_sleep, processes_running, request, run, run_command, sandbox_dirs,
-    skip, userns_available, wait_until,
+    Dirs, free_port, host_python3, landlock_enforced, marked_sleep, processes_running, request, run, run_command,
+    sandbox_dirs, skip, userns_available, wait_until,
 };
 use dfh_sandbox::{
     Applied, FsView, LevelRequest, NetEnforcement, UidMode, WorkerReport, WorkerRequest, fixed_path, probe_command,
@@ -306,7 +306,8 @@ fn a_degraded_network_call_says_it_has_no_network_namespace() {
     let socket = dirs.root.path().canonicalize().unwrap().join("proxy.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let mut request = sh_request(&dirs, "true");
-    request.call = dfh_sandbox::CallKind::Network(dfh_sandbox::NetworkRoute { proxy_socket: socket, port: 3128 });
+    request.call =
+        dfh_sandbox::CallKind::Network(dfh_sandbox::NetworkRoute { proxy_socket: socket, port: free_port() });
     let (_, report) = run_denying(command, &request);
     let a = &report.applied;
     assert!(a.missing.iter().any(|m| m == "network namespace"), "{report:?}");
@@ -574,7 +575,7 @@ fn an_input_the_user_cannot_reach_fails_the_call_instead_of_falling_back() {
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let view = FsView { ro_paths: vec![locked.join("ev")], outputs_dir: None, ..dirs.view() };
     let analysis = request(view, &["sh", "-c", "echo program ran"]);
-    let route = dfh_sandbox::NetworkRoute { proxy_socket: socket, port: 3128 };
+    let route = dfh_sandbox::NetworkRoute { proxy_socket: socket, port: free_port() };
     let network = WorkerRequest { call: dfh_sandbox::CallKind::Network(route), ..analysis.clone() };
     for request in [network, analysis] {
         let (out, report) = run_command(worker_as_nobody().unwrap(), &request);

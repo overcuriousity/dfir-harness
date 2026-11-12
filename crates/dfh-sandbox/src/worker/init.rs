@@ -21,6 +21,7 @@ use super::landlock::apply_landlock;
 use super::limits::apply_rlimits;
 use super::namespaces::write_id_maps;
 use super::netlink::loopback_up;
+use super::relay::Relay;
 use super::seccomp::{apply_seccomp, filter_kill_message};
 use super::{
     FULL, USERNS_APPARMOR, USERNS_MISSING, close_inherited_fds, failed, grade, mounts, read_request, read_stdin,
@@ -28,7 +29,7 @@ use super::{
 };
 use crate::error::{Result, SandboxError, io, refused, refused_if_denied, sys};
 use crate::protocol::{Applied, CallKind, NetEnforcement, ToolRequest, UidMode, WorkerReport, WorkerRequest};
-use crate::view::{Mount, MountSource, fixed_path, plan_mounts};
+use crate::view::{Mount, MountSource, PROXY_SOCKET, fixed_path, plan_mounts};
 
 const HOST_NAME: &str = "dfh";
 const FRESH_PROC: &str = "fresh /proc";
@@ -49,7 +50,6 @@ pub(super) fn namespaced() -> Applied {
         netns: true,
         ipcns: true,
         utsns: true,
-        net: NetEnforcement::Namespace,
         ..Applied::default()
     }
 }
@@ -81,6 +81,9 @@ fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> 
     // A session of its own leaves the program without the harness's controlling terminal behind /dev/tty.
     setsid().map_err(sys("start a session of its own"))?;
     let request = read_request(&read_stdin()?)?;
+    if let CallKind::Network(_) = request.call {
+        report.applied.net = NetEnforcement::Namespace;
+    }
     // Planned before the pivot: the plan looks at the host's files.
     let plan = plan_mounts(&request.view, &request.call);
     // The first mount: a namespace whose capabilities AppArmor withholds refuses it.
@@ -99,6 +102,11 @@ fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> 
     }
     fs::create_dir(HOME).map_err(io(format!("create {HOME}")))?;
     fs::set_permissions(HOME, fs::Permissions::from_mode(0o700)).map_err(io(format!("restrict {HOME}")))?;
+    // Bound while init still holds the capabilities of the namespace's owner, so that a port below 1024 works too.
+    let relay = match &request.call {
+        CallKind::Network(route) => Some(Relay::bind(route.port, PROXY_SOCKET.into())?),
+        CallKind::Analysis => None,
+    };
     report.applied.uid = enter_invoking_uid(uid, gid)?;
     if report.applied.uid == UidMode::RootNoCaps {
         report.applied.missing.push("invoking user id (uid 0 without capabilities instead)".into());
@@ -108,6 +116,11 @@ fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> 
     // pipe among them. Only now: a process that is not dumpable cannot write its own id maps.
     set_dumpable(false).map_err(sys("hide init from the program"))?;
     set_no_new_privs().map_err(sys("set no_new_privs"))?;
+    // Threads only from here: the nested `unshare` refuses a process that has more than one. The relay's threads
+    // start without capabilities, and the Landlock and seccomp restrictions that follow do not reach them.
+    if let Some(relay) = relay {
+        relay.start()?;
+    }
     restrict(&request, &plan, &mut report.applied, true)?;
     enter_workdir(&request)?;
     grade(&mut report.applied);
@@ -158,7 +171,7 @@ pub(super) fn restrict(request: &WorkerRequest, plan: &[Mount], applied: &mut Ap
         applied.missing.push("seccomp".into());
         return Ok(());
     }
-    match apply_seccomp(&request.call) {
+    match apply_seccomp(&request.call, namespaced) {
         Ok(()) => applied.seccomp = true,
         Err(error) => lacking(applied, "seccomp", &error),
     }

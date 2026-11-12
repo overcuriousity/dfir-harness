@@ -19,6 +19,7 @@ mod mounts;
 mod namespaces;
 mod netlink;
 mod probe;
+mod relay;
 mod seccomp;
 
 use std::fs;

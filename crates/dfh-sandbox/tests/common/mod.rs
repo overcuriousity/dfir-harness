@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::net::TcpListener;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -150,4 +152,23 @@ pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting until {what}");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// A stand-in for the harness's proxy: a Unix socket in `dir` that answers every connection with `pong\n`. Its
+/// thread ends with the test process.
+pub fn pong_proxy(dir: &Path) -> PathBuf {
+    let path = dir.canonicalize().unwrap().join("proxy.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.write_all(b"pong\n");
+        }
+    });
+    path
+}
+
+/// A port of the host's loopback that nothing listened on a moment ago: a call without a network namespace
+/// listens on the host's loopback, where calls of tests that run at the same time must not collide.
+pub fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }

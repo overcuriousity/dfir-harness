@@ -15,9 +15,10 @@ use nix::sys::signal::Signal;
 use nix::unistd::getppid;
 
 use super::init::{drop_held_capabilities, enter_workdir, restrict, run_tool};
+use super::relay::Relay;
 use super::{DEGRADED, OFF, close_inherited_fds, nothing_applied, read_request, read_stdin, write_report};
 use crate::error::{Result, SandboxError, sys};
-use crate::protocol::{Applied, CallKind, FsView, LevelRequest, NetEnforcement, UidMode, WorkerReport};
+use crate::protocol::{Applied, CallKind, FsView, LevelRequest, NetEnforcement, NetworkRoute, UidMode, WorkerReport};
 use crate::view::{Mount, MountSource, plan_mounts};
 
 const FRESH_TMP: &str = "fresh /tmp";
@@ -52,12 +53,21 @@ fn sandbox_and_run(launcher: &str, home: &Path, report: &mut WorkerReport) -> Re
     let request = read_request(&read_stdin()?)?;
     if request.level == LevelRequest::Off {
         report.applied = Applied { level: OFF.into(), ..Applied::default() };
+        if let CallKind::Network(route) = &request.call {
+            start_relay(route)?;
+            report.applied.net = NetEnforcement::ProxyEnvOnly;
+        }
     } else {
         report.applied = Applied { level: DEGRADED.into(), uid: UidMode::Invoking, ..Applied::default() };
         let plan = plan_mounts(&request.view, &request.call);
         report.applied.missing.extend(unexpressed(&plan, &request.view).into_iter().map(String::from));
         drop_held_capabilities()?;
         set_no_new_privs().map_err(sys("set no_new_privs"))?;
+        // Before Landlock, whose rule set lets the program bind no port, and whose restriction, like seccomp's,
+        // does not reach the relay's threads started before it.
+        if let CallKind::Network(route) = &request.call {
+            start_relay(route)?;
+        }
         restrict(&request, &plan, &mut report.applied, false)?;
         network(&request.call, &mut report.applied);
     }
@@ -67,6 +77,13 @@ fn sandbox_and_run(launcher: &str, home: &Path, report: &mut WorkerReport) -> Re
     enter_workdir(&request)?;
     write_report(report);
     run_tool(&request, home, report)
+}
+
+/// Listens on the host's loopback and connects to the socket at its real path. Any other process of the host can
+/// reach that port as well, as it can the socket itself; the proxy applies its policy to every connection all the
+/// same.
+fn start_relay(route: &NetworkRoute) -> Result<()> {
+    Relay::bind(route.port, route.proxy_socket.clone())?.start()
 }
 
 /// What the planned view needs and Landlock cannot give on the host's paths. `/tmp` and `/proc` are the host's.
@@ -92,7 +109,8 @@ fn unexpressed(plan: &[Mount], view: &FsView) -> Vec<&'static str> {
 }
 
 /// Without a network namespace a network call is held to the proxy port by Landlock where the kernel can
-/// (spec 5.5), and otherwise only by the proxy variables. An analysis call keeps `AF_UNIX` (spec 5.4), so it stays
+/// (spec 5.5), and otherwise only by the proxy variables. Landlock holds TCP only, so it takes seccomp's ban on
+/// every other internet socket as well. An analysis call keeps `AF_UNIX` (spec 5.4), so it stays
 /// apart from the user's other programs only while Landlock scopes abstract sockets and restricts connecting to
 /// socket files outside the view, and has the host's whole network without seccomp. Without a PID namespace only
 /// Landlock's signal scope keeps the call from signalling the user's other processes, the harness among them.
@@ -101,8 +119,11 @@ fn network(call: &CallKind, applied: &mut Applied) {
     match call {
         CallKind::Network(_) => {
             applied.missing.push(NETWORK_NAMESPACE.into());
-            applied.net =
-                if abi >= LANDLOCK_TCP_ABI { NetEnforcement::LandlockPort } else { NetEnforcement::ProxyEnvOnly };
+            applied.net = if abi >= LANDLOCK_TCP_ABI && applied.seccomp {
+                NetEnforcement::LandlockPort
+            } else {
+                NetEnforcement::ProxyEnvOnly
+            };
         }
         CallKind::Analysis if !applied.seccomp || abi < LANDLOCK_UNIX_ABI => {
             applied.missing.push(NETWORK_NAMESPACE.into());
@@ -120,7 +141,6 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::protocol::NetworkRoute;
 
     fn view(ro_paths: &[&str]) -> FsView {
         FsView {
@@ -191,16 +211,18 @@ mod tests {
     }
 
     #[test]
-    fn a_network_call_is_held_to_its_port_by_landlock_4_and_otherwise_by_the_variables_only() {
+    fn a_network_call_is_held_to_its_port_by_landlock_4_with_seccomp_and_otherwise_by_the_variables_only() {
         let route = CallKind::Network(NetworkRoute { proxy_socket: "/p.sock".into(), port: 3128 });
-        let applied = after(&route, Applied { landlock_abi: Some(6), ..Applied::default() });
+        let applied = after(&route, Applied { landlock_abi: Some(6), seccomp: true, ..Applied::default() });
         assert_eq!(
             (applied.net, applied.missing.as_slice()),
             (NetEnforcement::LandlockPort, &[NETWORK_NAMESPACE.into()][..])
         );
-        assert_eq!(
-            after(&route, Applied { landlock_abi: Some(3), ..Applied::default() }).net,
-            NetEnforcement::ProxyEnvOnly
-        );
+        for lacking in [
+            Applied { landlock_abi: Some(3), seccomp: true, ..Applied::default() },
+            Applied { landlock_abi: Some(6), seccomp: false, ..Applied::default() },
+        ] {
+            assert_eq!(after(&route, lacking).net, NetEnforcement::ProxyEnvOnly);
+        }
     }
 }
