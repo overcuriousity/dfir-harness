@@ -616,6 +616,13 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
 - `load` reads `<config_dir>/config.toml` (absent: defaults, with no models), applies `DFIR_HARNESS__SECTION__KEY`
   overrides (`__` separates path parts, case-insensitive), then resolves every `*_file` key that holds a secret
   (`api_key_file`). Later stages convert sections into `RunnerConfig`, `ModelConfig` and `AgentConfig`.
+- `Config::runner_config(&self, flags: &RunFlags, exe: PathBuf, workdir: PathBuf) -> RunnerConfig` (stage 2):
+  `RunFlags` is `--ro`, `--profile`, `--network`, `--sandbox`, shared by the agent and `run-tool`, and overrides the
+  file; `hidden` is the config directory and the sessions root (not the data directory, which holds the default tools
+  directory); `allow_file` is `<config dir>/allow.toml`. `load` records both directories on the `Config`.
+- `run-tool`: one `ToolCall` as JSON on stdin; stderr `session: <dir>`, then `sandbox: <summary>` (`sandbox: off`
+  and a sentence at the level `off`); the result text on stdout; exit 1 when the result is an error. Questions go
+  to `/dev/tty` when it opens, else `DenyAll`. The `session` entry has `model`, `system_prompt` and `builder` null.
 - `verify SESSION [--verbose] [--seal-dir DIR | --no-seal-dir]`: the seal copies are checked in `DIR`, else in
   `log.seal_dir`; `--no-seal-dir` skips the copy check (a colleague's session). `export` prints
   `ExportOutcome.warnings` on stderr. `seal --sign-unsigned` with nothing to sign prints `No unsigned seals.`.
