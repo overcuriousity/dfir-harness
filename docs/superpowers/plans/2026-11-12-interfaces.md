@@ -267,7 +267,8 @@ pub struct NetworkRoute { pub proxy_socket: PathBuf, pub port: u16 } // host Uni
 pub enum LevelRequest { Auto, Off }
 pub struct FsView { pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>, pub tools_dir: PathBuf,
                     pub outputs_dir: Option<PathBuf>, pub system_paths: Vec<PathBuf>, pub tmp_exec: bool }
-pub struct Limits { pub memory_mb: u64, pub pids: u64, pub timeout_s: u64 }
+pub struct Limits { pub memory_mb: u64, pub pids: u64, pub timeout_s: u64,
+                    pub cgroup: Option<PathBuf> }                 // a call group the worker joins before anything else
 
 pub struct Applied {
     pub level: String,                 // "full" | "degraded" | "off"
@@ -286,7 +287,7 @@ pub struct WorkerReport {              // the last line of the worker's stderr
 
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BuiltinResult {               // stdout of read / write / edit / hash_tree
-    Text { content: String, first_line: u64, lines: u64, total_lines: u64, next_offset: Option<u64> },
+    Text { content: String, first_line: u64, lines: u64, next_offset: Option<u64> },   // None at end of file
     Image { mime: String, data: String, bytes: u64 },                // data: base64
     Binary { size: u64, detected: String, offset: u64, hexdump: String },
     Written { bytes: u64, created: bool },
@@ -299,6 +300,13 @@ pub fn fixed_path(view: &FsView) -> Vec<PathBuf>;                    // tools di
 pub fn resolve_program(argv0: &str, view: &FsView) -> Option<PathBuf>;
 pub struct Mount { pub source: MountSource, pub target: PathBuf, pub read_only: bool, pub exec: bool }
 pub fn plan_mounts(view: &FsView, call: &CallKind) -> Vec<Mount>;    // the table of spec 5.2, pure
+
+pub mod cgroup {                                                     // cgroup v2 only
+    pub struct Delegation;                                           // a writable subtree with memory and pids
+    pub fn detect() -> Option<Delegation>;                           // moves the calling process into a leaf group
+    impl Delegation { pub fn call_group(&self, name: &str, limits: &Limits) -> Result<CallGroup>; }
+    pub struct CallGroup;                                            // path() -> &Path; kill(); removed on drop
+}
 ```
 
 Protocol of one worker process:
@@ -306,6 +314,9 @@ Protocol of one worker process:
 - stdin: one `WorkerRequest` as JSON, then end of file.
 - stdout: `exec`: the program's stdout and stderr, combined, raw. Others: one `BuiltinResult` as JSON.
 - stderr: its last line is one `WorkerReport` as JSON. Earlier lines are diagnostics and may be ignored.
+- Processes: a launcher that stays in the host's namespaces (timeout, report, fallback to the degraded level), a
+  namespace stage, and an init stage that is PID 1 of the sandbox. Only the launcher is visible to the harness.
+- `LevelRequest::Auto` tries the full level on every call and falls back by itself; the harness passes no hint.
 - Exit status of the worker: 0 when a report was written; anything else means the worker itself failed.
 - Timeout: at `limits.timeout_s` the worker kills the program's whole tree and reports `timed_out: true`.
 - Abort: the harness sends `SIGKILL` to the worker's process group; no report follows.
@@ -415,7 +426,8 @@ pub enum ToolCall {
     Exec { argv: Vec<String>, network: bool, timeout: Option<u64> },
 }
 pub struct RunnerConfig { pub exe: PathBuf, pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>,
-    pub profile: Profile, pub network: NetworkMode, pub sandbox: SandboxSettings, pub allow_file: PathBuf }
+    pub profile: Profile, pub network: NetworkMode, pub sandbox: SandboxSettings, pub allow_file: PathBuf,
+    pub max_stored_output: u64 }                                     // MAX_STORED_OUTPUT unless a test lowers it
 pub struct SandboxSettings { pub level: dfh_sandbox::LevelRequest, pub memory_mb: u64, pub pids: u64,
     pub timeout_s: u64, pub max_timeout_s: u64, pub tmp_exec: bool, pub tools_dir: PathBuf,
     pub system_paths: Vec<PathBuf>, pub env: BTreeMap<String, String> }
