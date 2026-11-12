@@ -289,6 +289,8 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
   `verify`'s rebuilder rebuild request bodies from the entries alone (D17, I7), and a `BlobRef` would make them read
   blobs. Cost: a log line of up to ~6.7 MB per image.
 - `ModelIdentity`: `{"name","api","base_url","model","context_window","max_tokens","images":bool,"sampling":{…},"file_sha256","verified":bool,"server":{…}|null}`.
+- `model_request.model` is the configured name of the model (`ModelConfig.name`); its identity is in the newest
+  `session`, `resume` or `model_change` entry on the branch.
 
 ## I4. `dfh-sandbox`
 
@@ -649,10 +651,17 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
 ```rust
 pub const CONTEXT_BUILDER_VERSION: u32 = 1;
 pub fn tool_defs(profile: Profile) -> Vec<dfh_provider::ToolDef>;
-pub fn system_prompt(env: &PromptEnv, context_file: Option<&str>) -> String;
+pub fn system_prompt(env: &PromptEnv, context_file: Option<&str>) -> String;   // context file after a blank line
+pub struct PromptEnv { pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>, pub tools_dir: PathBuf,
+                       pub sandbox: String,                                // Applied::summary() of the probe
+                       pub network: NetworkMode, pub profile: Profile }
+pub fn parse_tool_call(name: &str, arguments: serde_json::Value, profile: Profile)
+    -> std::result::Result<ToolCall, (&'static str, String)>;       // validated and coerced, or (policy.by, message):
+                                                                     // "unknown_tool" or "invalid"
 pub struct BuildOptions<'a> { pub system_prompt: &'a str, pub profile: Profile, pub model: &'a ModelConfig,
                               pub replay_thinking: bool }
 pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> dfh_provider::Request;   // branch: root first
+pub fn context_tokens(branch: &[&Entry]) -> u64;                     // last usage + estimate of what follows it
 pub struct Rebuilder;                                                // impl dfh_session::RequestRebuilder
 
 pub struct AgentConfig { pub runner: RunnerConfig, pub models: BTreeMap<String, ModelConfig>, pub model: String,

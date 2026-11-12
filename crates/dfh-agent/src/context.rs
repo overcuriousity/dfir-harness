@@ -1,0 +1,575 @@
+//! The context builder (spec 10): the request for the next model call, from the entries on the branch alone.
+//!
+//! `build_request` reads nothing but its arguments (no clock, no environment, no files), so that `verify` can
+//! rebuild every logged request body from the log (D17). The texts it adds are part of builder version
+//! [`CONTEXT_BUILDER_VERSION`]; changing any of them, or what is kept and dropped, means raising it.
+
+use dfh_provider::{Api, Block, Message, ModelConfig, Request, StopReason, estimate_tokens};
+use dfh_session::{Entry, EntryType};
+use serde::Deserialize;
+
+use crate::entries::ImageEntry;
+use crate::policy::Profile;
+use crate::tools::tool_defs;
+
+pub const CONTEXT_BUILDER_VERSION: u32 = 1;
+
+const SUMMARY_HEADING: &str = "Summary of the earlier conversation:\n";
+const ABORTED: &str = "Aborted before this call ran.";
+
+pub struct BuildOptions<'a> {
+    pub system_prompt: &'a str,
+    pub profile: Profile,
+    pub model: &'a ModelConfig,
+    /// False for the one retry after the server refused a replayed thinking block (D24).
+    pub replay_thinking: bool,
+}
+
+/// The request for the model after `branch` (root first).
+pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> Request {
+    // D24: thinking goes back only to an Anthropic endpoint, to the model that wrote it, and only from replies
+    // after the newest entry that changed what came before them.
+    let fence = branch
+        .iter()
+        .rposition(|entry| matches!(entry.ty, EntryType::Compaction | EntryType::Resume | EntryType::ModelChange));
+    let replay = options.replay_thinking && options.model.api == Api::Anthropic;
+    let messages = context(branch)
+        .into_iter()
+        .map(|(index, message)| match message {
+            Message::Assistant { content, model, usage, stop, error } => {
+                let keep = replay && model == options.model.model && fence.is_none_or(|fence| index > fence);
+                let content = if keep {
+                    content
+                } else {
+                    content.into_iter().filter(|block| !matches!(block, Block::Thinking { .. })).collect()
+                };
+                Message::Assistant { content, model, usage, stop, error }
+            }
+            Message::ToolResult { call_id, tool, content, is_error } if !options.model.images => {
+                Message::ToolResult { call_id, tool, content: image_placeholders(content), is_error }
+            }
+            other => other,
+        })
+        .collect();
+    Request { system: options.system_prompt.to_owned(), messages, tools: tool_defs(options.profile) }
+}
+
+/// The tokens the context after `branch` takes: the last reported usage, plus an estimate of what follows it.
+pub fn context_tokens(branch: &[&Entry]) -> u64 {
+    let compaction = branch.iter().rposition(|entry| entry.ty == EntryType::Compaction);
+    let messages = context(branch);
+    // A reply's usage counts only when it describes this context: not from before the newest compaction, and
+    // not from a reply that failed or was aborted.
+    let last = messages.iter().enumerate().rev().find_map(|(position, (index, message))| match message {
+        Message::Assistant { usage, stop, .. }
+            if total(usage) > 0
+                && !matches!(stop, StopReason::Error | StopReason::Aborted)
+                && compaction.is_none_or(|compaction| *index > compaction) =>
+        {
+            Some((position, total(usage)))
+        }
+        _ => None,
+    });
+    let (used, rest) = match last {
+        Some((position, used)) => (used, &messages[position + 1..]),
+        None => (0, &messages[..]),
+    };
+    used + rest.iter().map(|(_, message)| estimate(message)).sum::<u64>()
+}
+
+fn total(usage: &dfh_provider::Usage) -> u64 {
+    usage.input + usage.output + usage.cache_read + usage.cache_write
+}
+
+fn estimate(message: &Message) -> u64 {
+    let content = match message {
+        Message::User { content } | Message::Assistant { content, .. } | Message::ToolResult { content, .. } => content,
+    };
+    let (mut chars, mut images) = (0, 0);
+    for block in content {
+        match block {
+            Block::Text { text } | Block::Thinking { text, .. } => chars += text.chars().count(),
+            Block::Image { .. } => images += 1,
+            Block::ToolCall { name, arguments, .. } => {
+                chars += name.chars().count() + arguments.to_string().chars().count();
+            }
+        }
+    }
+    estimate_tokens(chars, images)
+}
+
+#[derive(Deserialize)]
+struct CallData {
+    call: String,
+    tool: String,
+    provider_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResultData {
+    call: String,
+    is_error: bool,
+    text: String,
+    image: Option<ImageEntry>,
+}
+
+#[derive(Deserialize)]
+struct CompactionData {
+    summary: String,
+    first_kept: String,
+}
+
+/// A tool call of the newest assistant message that has no result yet.
+struct Open {
+    id: String,
+    name: String,
+}
+
+/// The messages of the context, each with the index on `branch` of the entry it comes from, before any
+/// change that depends on the model.
+fn context(branch: &[&Entry]) -> Vec<(usize, Message)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    if let Some(index) = branch.iter().rposition(|entry| entry.ty == EntryType::Compaction)
+        && let Ok(compaction) = CompactionData::deserialize(&branch[index].data)
+    {
+        let summary = format!("{SUMMARY_HEADING}{}", compaction.summary);
+        out.push((index, Message::User { content: vec![Block::Text { text: summary }] }));
+        start = branch[..index].iter().position(|entry| entry.id == compaction.first_kept).unwrap_or(index + 1);
+    }
+    let calls: Vec<CallData> = branch
+        .iter()
+        .filter(|entry| entry.ty == EntryType::ToolCall)
+        .filter_map(|entry| CallData::deserialize(&entry.data).ok())
+        .collect();
+    // The index of the newest assistant message, and its calls without a result.
+    let mut open: (usize, Vec<Open>) = (0, Vec::new());
+    for (index, entry) in branch.iter().enumerate().skip(start) {
+        match entry.ty {
+            EntryType::Message => {
+                let Ok(message) = Message::deserialize(&entry.data) else { continue };
+                close(&mut open, &mut out);
+                if let Message::Assistant { content, .. } = &message {
+                    let calls = content.iter().filter_map(|block| match block {
+                        Block::ToolCall { id, name, .. } => Some(Open { id: id.clone(), name: name.clone() }),
+                        _ => None,
+                    });
+                    open = (index, calls.collect());
+                }
+                out.push((index, message));
+            }
+            EntryType::ToolResult => {
+                let Ok(result) = ResultData::deserialize(&entry.data) else { continue };
+                // The model's id of the call, through the `tool_call` entry; a call no model made (run-tool)
+                // or one the newest assistant message does not hold has nothing to answer.
+                let Some(call) = calls.iter().find(|call| call.call == result.call) else { continue };
+                let Some(provider_id) = &call.provider_id else { continue };
+                let Some(position) = open.1.iter().position(|open| &open.id == provider_id) else { continue };
+                open.1.remove(position);
+                let mut content = vec![Block::Text { text: result.text }];
+                if let Some(image) = result.image {
+                    content.push(Block::Image { mime: image.mime, data: image.data });
+                }
+                let message = Message::ToolResult {
+                    call_id: provider_id.clone(),
+                    tool: call.tool.clone(),
+                    content,
+                    is_error: result.is_error,
+                };
+                out.push((index, message));
+            }
+            _ => {}
+        }
+    }
+    close(&mut open, &mut out);
+    out
+}
+
+/// A synthetic result for each call of the newest assistant message that has none (an abort, a crash, a reply
+/// that ended in an error), so that every call is answered.
+fn close(open: &mut (usize, Vec<Open>), out: &mut Vec<(usize, Message)>) {
+    let index = open.0;
+    for call in open.1.drain(..) {
+        let message = Message::ToolResult {
+            call_id: call.id,
+            tool: call.name,
+            content: vec![Block::Text { text: ABORTED.to_owned() }],
+            is_error: true,
+        };
+        out.push((index, message));
+    }
+}
+
+/// For a model without image input, each image becomes a line of the text before it.
+fn image_placeholders(content: Vec<Block>) -> Vec<Block> {
+    let mut out: Vec<Block> = Vec::with_capacity(content.len());
+    for block in content {
+        let Block::Image { mime, data } = block else {
+            out.push(block);
+            continue;
+        };
+        let line = format!("[{mime}, {} bytes: this model does not accept images]", decoded_len(&data));
+        match out.last_mut() {
+            Some(Block::Text { text }) => {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&line);
+            }
+            _ => out.push(Block::Text { text: line }),
+        }
+    }
+    out
+}
+
+/// The number of bytes base64 `data` decodes to.
+fn decoded_len(data: &str) -> usize {
+    let symbols = data.bytes().filter(|byte| !byte.is_ascii_whitespace() && *byte != b'=').count();
+    symbols * 3 / 4
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use dfh_provider::Usage;
+    use serde_json::{Value, json};
+
+    const MODEL: &str = "claude-x";
+
+    fn model(api: Api, images: bool) -> ModelConfig {
+        ModelConfig {
+            name: "m".into(),
+            api,
+            base_url: "http://127.0.0.1:1".into(),
+            model: MODEL.into(),
+            context_window: 200_000,
+            max_tokens: 8192,
+            images,
+            api_key: None,
+            idle_timeout_s: 30,
+            proxy: None,
+            sampling: serde_json::Map::new(),
+        }
+    }
+
+    fn build(log: &Log, model: &ModelConfig, replay_thinking: bool) -> Request {
+        let options = BuildOptions { system_prompt: "S", profile: Profile::Analysis, model, replay_thinking };
+        build_request(&log.branch(), &options)
+    }
+
+    /// Entries in one line, each the child of the one before.
+    #[derive(Default)]
+    struct Log(Vec<Entry>);
+
+    impl Log {
+        fn new() -> Log {
+            let mut log = Log::default();
+            log.push(EntryType::Session, json!({"system_prompt": "S", "builder": 1}));
+            log
+        }
+
+        fn push(&mut self, ty: EntryType, data: Value) -> String {
+            let seq = self.0.len() as u64;
+            let id = format!("e{seq}");
+            self.0.push(Entry {
+                v: 1,
+                seq,
+                id: id.clone(),
+                parent: self.0.last().map(|entry| entry.id.clone()),
+                t: "2026-11-12T10:00:00.000Z".into(),
+                mono_ms: seq,
+                ty,
+                data,
+            });
+            id
+        }
+
+        fn message(&mut self, message: Message) -> String {
+            self.push(EntryType::Message, serde_json::to_value(message).unwrap())
+        }
+
+        fn call(&mut self, call: &str, provider_id: &str, tool: &str) {
+            self.push(
+                EntryType::ToolCall,
+                json!({"call": call, "tool": tool, "arguments": {"path": "a"}, "provider_id": provider_id,
+                       "program": null, "network": false, "sandbox": null,
+                       "limits": {"memory_mb": 4096, "pids": 256, "timeout_s": 600},
+                       "policy": {"outcome": "allow", "by": "default", "reason": null}}),
+            );
+        }
+
+        fn result(&mut self, call: &str, text: &str, image: Option<(&str, &str)>) {
+            self.push(
+                EntryType::ToolResult,
+                json!({"call": call, "exit": null, "signal": null, "timed_out": false, "duration_ms": 3,
+                       "output": null, "output_capped": false, "truncated": false, "applied": null,
+                       "is_error": false, "text": text,
+                       "image": image.map(|(mime, data)| json!({"mime": mime, "data": data}))}),
+            );
+        }
+
+        fn branch(&self) -> Vec<&Entry> {
+            self.0.iter().collect()
+        }
+    }
+
+    fn user(text: &str) -> Message {
+        Message::User { content: vec![text_block(text)] }
+    }
+
+    fn text_block(text: &str) -> Block {
+        Block::Text { text: text.into() }
+    }
+
+    fn tool_call(id: &str) -> Block {
+        Block::ToolCall { id: id.into(), name: "read".into(), arguments: json!({"path": "a"}), recovered: false }
+    }
+
+    fn thinking(text: &str) -> Block {
+        Block::Thinking { text: text.into(), signature: Some(format!("sig-{text}")), redacted: None }
+    }
+
+    fn assistant(content: Vec<Block>) -> Message {
+        assistant_with(content, StopReason::Stop, Usage::default())
+    }
+
+    fn assistant_with(content: Vec<Block>, stop: StopReason, usage: Usage) -> Message {
+        Message::Assistant { content, model: MODEL.into(), usage, stop, error: None }
+    }
+
+    fn result_message(call_id: &str, content: Vec<Block>, is_error: bool) -> Message {
+        Message::ToolResult { call_id: call_id.into(), tool: "read".into(), content, is_error }
+    }
+
+    #[test]
+    fn messages_follow_the_branch_from_root_to_leaf() {
+        let mut log = Log::new();
+        log.message(user("q"));
+        log.message(assistant_with(vec![tool_call("c1")], StopReason::ToolUse, Usage::default()));
+        log.call("t1", "c1", "read");
+        log.result("t1", "[t1 ok]\nthe key is 42\n", None);
+        log.message(assistant(vec![text_block("done")]));
+        let request = build(&log, &model(Api::Openai, true), true);
+        assert_eq!(request.system, "S");
+        assert_eq!(request.tools, tool_defs(Profile::Analysis));
+        assert_eq!(
+            request.messages,
+            [
+                user("q"),
+                assistant_with(vec![tool_call("c1")], StopReason::ToolUse, Usage::default()),
+                result_message("c1", vec![text_block("[t1 ok]\nthe key is 42\n")], false),
+                assistant(vec![text_block("done")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn entries_off_the_branch_are_not_in_the_context() {
+        // A real session: the first answer is abandoned and the question asked again from the session entry.
+        let root = tempfile::tempdir().unwrap();
+        let workdir = tempfile::tempdir().unwrap();
+        let mut session =
+            dfh_session::Session::create(root.path(), workdir.path(), json!({"system_prompt": "S"})).unwrap();
+        let start = session.leaf().unwrap().to_owned();
+        let message = |m: Message| serde_json::to_value(m).unwrap();
+        session.append(EntryType::Message, message(user("first question"))).unwrap();
+        session.append(EntryType::Message, message(assistant(vec![text_block("first answer")]))).unwrap();
+        session.set_leaf(&start).unwrap();
+        session.append(EntryType::Message, message(user("second question"))).unwrap();
+        session.append(EntryType::Message, message(assistant(vec![text_block("second answer")]))).unwrap();
+        let options = BuildOptions {
+            system_prompt: "S",
+            profile: Profile::Analysis,
+            model: &model(Api::Openai, true),
+            replay_thinking: true,
+        };
+        let request = build_request(&session.branch(), &options);
+        assert_eq!(request.messages, [user("second question"), assistant(vec![text_block("second answer")])]);
+    }
+
+    fn png(bytes: usize) -> String {
+        base64::engine::general_purpose::STANDARD.encode(vec![7u8; bytes])
+    }
+
+    /// The text the runner writes for an image `read` (runner.rs, `builtin_text`).
+    const IMAGE_TEXT: &str = "[t1 ok]\nAn image, image/png, 48213 bytes.";
+
+    fn image_log() -> (Log, String) {
+        let data = png(48213);
+        let mut log = Log::new();
+        log.message(user("look at a.png"));
+        log.message(assistant_with(vec![tool_call("c1")], StopReason::ToolUse, Usage::default()));
+        log.call("t1", "c1", "read");
+        log.result("t1", IMAGE_TEXT, Some(("image/png", &data)));
+        (log, data)
+    }
+
+    #[test]
+    fn an_image_result_is_passed_to_a_model_with_image_input() {
+        let (log, data) = image_log();
+        let request = build(&log, &model(Api::Anthropic, true), true);
+        assert_eq!(
+            request.messages[2],
+            result_message("c1", vec![text_block(IMAGE_TEXT), Block::Image { mime: "image/png".into(), data }], false)
+        );
+    }
+
+    #[test]
+    fn for_a_model_without_image_input_an_image_becomes_a_one_line_placeholder() {
+        let (log, _) = image_log();
+        let request = build(&log, &model(Api::Openai, false), true);
+        let text = format!("{IMAGE_TEXT}\n[image/png, 48213 bytes: this model does not accept images]");
+        assert_eq!(request.messages[2], result_message("c1", vec![text_block(&text)], false));
+        for bytes in [0, 1, 2, 3, 4, 5] {
+            assert_eq!(decoded_len(&png(bytes)), bytes);
+        }
+    }
+
+    #[test]
+    fn a_tool_call_without_a_result_gets_a_synthetic_aborted_result() {
+        let mut log = Log::new();
+        log.message(user("q"));
+        let calls = assistant_with(vec![tool_call("c1"), tool_call("c2")], StopReason::ToolUse, Usage::default());
+        log.message(calls.clone());
+        log.call("t1", "c1", "read");
+        log.result("t1", "[t1 ok]\nx", None);
+        log.message(user("next"));
+        let request = build(&log, &model(Api::Openai, true), true);
+        assert_eq!(
+            request.messages,
+            [
+                user("q"),
+                calls,
+                result_message("c1", vec![text_block("[t1 ok]\nx")], false),
+                result_message("c2", vec![text_block("Aborted before this call ran.")], true),
+                user("next"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_complete_call_in_a_reply_that_ended_in_an_error_is_answered_as_aborted() {
+        let mut log = Log::new();
+        log.message(user("q"));
+        let failed = assistant_with(vec![tool_call("c1")], StopReason::Error, Usage::default());
+        log.message(failed.clone());
+        let request = build(&log, &model(Api::Anthropic, true), true);
+        assert_eq!(
+            request.messages,
+            [user("q"), failed, result_message("c1", vec![text_block("Aborted before this call ran.")], true)]
+        );
+    }
+
+    #[test]
+    fn the_context_starts_after_the_newest_compaction() {
+        let mut log = Log::new();
+        log.message(user("old question"));
+        log.message(assistant(vec![text_block("old answer")]));
+        let kept = log.message(user("kept question"));
+        log.message(assistant(vec![text_block("kept answer")]));
+        log.push(EntryType::Compaction, json!({"summary": "S0", "first_kept": "e1", "tokens_before": 10}));
+        log.message(user("between"));
+        log.push(EntryType::Compaction, json!({"summary": "S", "first_kept": kept, "tokens_before": 100}));
+        log.message(user("after"));
+        let request = build(&log, &model(Api::Openai, true), true);
+        assert_eq!(
+            request.messages,
+            [
+                user("Summary of the earlier conversation:\nS"),
+                user("kept question"),
+                assistant(vec![text_block("kept answer")]),
+                user("between"),
+                user("after"),
+            ]
+        );
+    }
+
+    #[test]
+    fn thinking_is_kept_only_after_the_newest_compaction_resume_or_model_change() {
+        for fence in [EntryType::Resume, EntryType::ModelChange, EntryType::Compaction] {
+            let mut log = Log::new();
+            let first = log.message(user("q1"));
+            log.message(assistant(vec![thinking("a1"), text_block("A1")]));
+            let data = match fence {
+                EntryType::Compaction => json!({"summary": "S", "first_kept": first, "tokens_before": 1}),
+                _ => json!({}),
+            };
+            log.push(fence, data);
+            log.message(user("q2"));
+            log.message(assistant(vec![thinking("a2"), text_block("A2")]));
+            let request = build(&log, &model(Api::Anthropic, true), true);
+            let assistants: Vec<&Message> =
+                request.messages.iter().filter(|m| matches!(m, Message::Assistant { .. })).collect();
+            assert_eq!(
+                assistants,
+                [&assistant(vec![text_block("A1")]), &assistant(vec![thinking("a2"), text_block("A2")])],
+                "{fence:?}"
+            );
+        }
+        // Thinking of another model is never replayed.
+        let mut log = Log::new();
+        log.message(user("q"));
+        let other = Message::Assistant {
+            content: vec![thinking("o"), text_block("O")],
+            model: "other".into(),
+            usage: Usage::default(),
+            stop: StopReason::Stop,
+            error: None,
+        };
+        log.message(other);
+        let request = build(&log, &model(Api::Anthropic, true), true);
+        assert!(matches!(&request.messages[1], Message::Assistant { content, .. } if content == &[text_block("O")]));
+    }
+
+    fn thinking_log() -> Log {
+        let mut log = Log::new();
+        log.message(user("q"));
+        log.message(assistant(vec![thinking("a"), text_block("A")]));
+        log
+    }
+
+    #[test]
+    fn thinking_is_removed_everywhere_when_replay_is_off() {
+        let request = build(&thinking_log(), &model(Api::Anthropic, true), false);
+        assert_eq!(request.messages, [user("q"), assistant(vec![text_block("A")])]);
+        let replayed = build(&thinking_log(), &model(Api::Anthropic, true), true);
+        assert_eq!(replayed.messages, [user("q"), assistant(vec![thinking("a"), text_block("A")])]);
+    }
+
+    #[test]
+    fn thinking_is_removed_for_a_chat_completions_model() {
+        let request = build(&thinking_log(), &model(Api::Openai, true), true);
+        assert_eq!(request.messages, [user("q"), assistant(vec![text_block("A")])]);
+    }
+
+    #[test]
+    fn the_builder_is_deterministic() {
+        let (mut log, _) = image_log();
+        log.message(assistant(vec![thinking("t"), tool_call("c2")]));
+        log.push(EntryType::Resume, json!({}));
+        log.message(user("again"));
+        for (api, images) in [(Api::Anthropic, true), (Api::Openai, false)] {
+            let model = model(api, images);
+            assert_eq!(build(&log, &model, true), build(&log, &model, true));
+        }
+    }
+
+    #[test]
+    fn context_tokens_are_the_last_usage_plus_an_estimate_of_what_follows() {
+        let mut log = Log::new();
+        log.message(user("q"));
+        let usage = Usage { input: 1000, output: 200, cache_read: 0, cache_write: 0, reported: true };
+        log.message(assistant_with(vec![tool_call("c1")], StopReason::ToolUse, usage));
+        log.call("t1", "c1", "read");
+        let text = format!("[t1 ok]\n{}", "x".repeat(700 - 8));
+        assert_eq!(text.chars().count(), 700);
+        log.result("t1", &text, Some(("image/png", &png(10))));
+        assert_eq!(context_tokens(&log.branch()), 1200 + 200 + 1200);
+        // Without any usage, everything is estimated.
+        let mut fresh = Log::new();
+        fresh.message(user(&"y".repeat(35)));
+        assert_eq!(context_tokens(&fresh.branch()), 10);
+    }
+}
