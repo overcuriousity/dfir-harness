@@ -3,6 +3,8 @@
 
     python3 -I verify.py [TARGET] [--seal-dir DIR] [--bundled-keys] [--verbose] [--version]
 
+Run it with -I as shown: it then loads nothing from the folder it is in or the current folder. Without -I it removes
+those folders from its module path itself, before its first import of a module that is not already loaded.
 TARGET is an export folder or a session directory; it defaults to the folder this script is in. Needs Python 3.8 or
 newer and, for signed seals, gpg on the PATH; uses only the Python standard library. A gpg in the current folder, the
 script's folder or the target is not run. Your own keyring is used unless --bundled-keys is given, which imports keys/
@@ -21,13 +23,32 @@ Exit code 0: no failure (warnings are possible). 1: at least one FAIL line. 2: t
 # seal-dir   <DIR>/<session id>/ holds byte-identical copies; the id is the UUID after the first "_" of the folder name
 # export     session/, keys/<fingerprint>.asc, verify.py, MANIFEST.sha256 (sha256sum format, sorted), its .asc
 # output     "<FAIL|WARN|NOTE> <code>: <message>" lines, then "RESULT <OK|WARN|FAIL> entries=<n> seals=<n>"
+
+# Before any other import. Without -I, Python puts this script's folder first on the module path, so a json.py or
+# argparse.py beside it, which comes with the export being checked, would run in place of the standard library. os
+# and sys are loaded before the script starts, so importing them reads nothing from those folders.
+import os
+import sys
+
+
+def _untrusted_folders():
+    script = os.path.abspath(__file__)
+    folders = {os.path.dirname(script), os.path.dirname(os.path.realpath(script))}
+    try:
+        folders.add(os.getcwd())
+    except OSError:
+        pass
+    return set(os.path.realpath(folder) for folder in folders)
+
+
+_UNTRUSTED = _untrusted_folders()
+sys.path[:] = [entry for entry in sys.path if entry and os.path.realpath(entry) not in _UNTRUSTED]
+
 import argparse
 import hashlib
 import json
-import os
 import shutil
 import subprocess
-import sys
 import tempfile
 
 FORMAT = 1

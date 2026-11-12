@@ -101,8 +101,10 @@ pub fn export(session_dir: &Path, out_dir: &Path, signing: &Signing) -> Result<E
 /// Whether `path`, which need not exist yet, is `dir` or lies below it.
 fn inside(path: &Path, dir: &Path) -> Result<bool> {
     let dir = std::fs::canonicalize(dir).map_err(io(dir))?;
+    // a relative `out` has no existing parent to resolve until it is made absolute against the working directory
+    let path = std::path::absolute(path).map_err(io(path))?;
     // the nearest part of `path` that exists decides; what follows it cannot be a link elsewhere
-    let mut existing = path;
+    let mut existing = path.as_path();
     loop {
         match std::fs::canonicalize(existing) {
             Ok(real) => return Ok(real.starts_with(&dir)),

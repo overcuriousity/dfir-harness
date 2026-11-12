@@ -134,7 +134,7 @@ impl Session {
     pub fn append(&mut self, ty: EntryType, data: Value) -> Result<Entry> {
         if self.poisoned {
             return Err(SessionError::Refused(
-                "an earlier write to this session failed, so it accepts no more entries; reopen the session".into(),
+                "An earlier write to this session failed, so it accepts no more entries; reopen the session.".into(),
             ));
         }
         let mut id = new_id();

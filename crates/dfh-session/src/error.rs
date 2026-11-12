@@ -14,6 +14,7 @@ pub enum SessionError {
     Ambiguous(String),
     #[error("gpg failed: {0}.")]
     Gpg(String),
-    #[error("Refused: {0}.")]
+    /// one complete sentence, shown as it is
+    #[error("{0}")]
     Refused(String),
 }

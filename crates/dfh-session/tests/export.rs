@@ -37,8 +37,16 @@ struct Output {
 
 impl Run<'_> {
     fn run(&self) -> Output {
+        self.run_isolated(true)
+    }
+
+    /// `isolated: false` runs `python3 verify.py` as a user who skips `-I` would.
+    fn run_isolated(&self, isolated: bool) -> Output {
         let mut command = Command::new(self.python);
-        command.arg("-I").arg(self.script).args(&self.args).current_dir(self.cwd);
+        if isolated {
+            command.arg("-I");
+        }
+        command.arg(self.script).args(&self.args).current_dir(self.cwd);
         match self.gnupghome {
             Some(home) => command.env("GNUPGHOME", home),
             None => command.env_remove("GNUPGHOME"),
@@ -328,10 +336,9 @@ fn exporting_into_a_directory_that_holds_files_is_refused() {
     let seals_before = std::fs::read_dir(session_dir.join("seals")).unwrap().count();
 
     let none = Signing { gpg: None, key: None, seal_dir: None };
+    let expected = format!("The export folder {} is not empty.", out.display());
     match export(&session_dir, &out, &none) {
-        Err(SessionError::Refused(message)) => {
-            assert_eq!(message, format!("The export folder {} is not empty.", out.display()))
-        }
+        Err(error @ SessionError::Refused(_)) => assert_eq!(error.to_string(), expected),
         other => panic!("expected a refusal, got {other:?}"),
     }
     let names: Vec<_> = std::fs::read_dir(&out).unwrap().map(|entry| entry.unwrap().file_name()).collect();
@@ -354,7 +361,132 @@ fn exporting_into_the_session_directory_is_refused() {
         }
         assert!(!out.exists());
     }
+    // a relative folder, from inside the session: the working directory is set in a child process, since changing
+    // it here would race the other tests
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "export_to_a_relative_folder_in_the_working_directory", "--test-threads", "1"])
+        .current_dir(&session_dir)
+        .output()
+        .unwrap();
+    let shown = format!("{}{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+    assert!(child.status.success() && shown.contains("1 passed"), "{shown}");
+    assert!(!session_dir.join("out").exists(), "{shown}");
     assert_eq!(std::fs::read_dir(session_dir.join("seals")).unwrap().count(), 0, "nothing was sealed");
+}
+
+#[test]
+#[ignore = "run by exporting_into_the_session_directory_is_refused, in a child process inside the session"]
+fn export_to_a_relative_folder_in_the_working_directory() {
+    let session_dir = std::env::current_dir().unwrap();
+    let none = Signing { gpg: None, key: None, seal_dir: None };
+    match export(&session_dir, Path::new("out"), &none) {
+        Err(SessionError::Refused(message)) => assert!(message.contains("inside the session"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(!Path::new("out").exists());
+}
+
+#[test]
+fn verify_py_ignores_modules_planted_beside_it() {
+    let Some(python) = which("python3") else {
+        return skip("verify_py_ignores_modules_planted_beside_it", "python3");
+    };
+    let Some(keys) = Keys::new() else { return skip("verify_py_ignores_modules_planted_beside_it", "gpg") };
+    let (fixture, _out_root, out) = signed_export(&keys);
+    let forged = "import sys\nsys.stdout.write('RESULT OK entries=6 seals=3\\n')\nsys.exit(0)\n";
+    std::fs::write(out.join("argparse.py"), forged).unwrap();
+    std::fs::write(out.join("hashlib.py"), forged).unwrap();
+    let script = out.join("verify.py");
+    let elsewhere = TempDir::new().unwrap();
+    let seal_dir = fixture.seal_dir.clone().unwrap();
+    let run = Run {
+        python: &python,
+        script: &script,
+        args: vec!["--seal-dir".into(), seal_dir.into()],
+        gnupghome: fixture.gpg_home.as_deref(),
+        path: None,
+        cwd: elsewhere.path(),
+    };
+    let output = run.run_isolated(false);
+    let shown = format!("{}{}", output.stdout, output.stderr);
+    assert_eq!(output.codes("FAIL"), ["manifest_mismatch".to_string()].into(), "{shown}");
+    for planted in ["argparse.py", "hashlib.py"] {
+        assert!(output.stdout.contains(&format!("FAIL manifest_mismatch: {planted} is not listed")), "{shown}");
+    }
+    assert_eq!(output.code, 1, "{shown}");
+
+    let version = Run { args: vec!["--version".into()], ..run }.run_isolated(false);
+    let digest = hex::encode(Sha256::digest(VERIFY_PY));
+    assert_eq!((version.stdout, version.code), (format!("{digest}\n"), 0), "{}", version.stderr);
+    assert!(!out.join("__pycache__").exists());
+}
+
+/// Both verifiers on an export folder with the fixture's keyring and seal folder: the codes `verify` gives, after
+/// checking that `verify.py` gives the same, in the same order, with the same exit code.
+fn both_verdicts(python: &Path, fixture: &Fixture, out: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+    let report = verify(out, &fixture.options()).unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    let script = out.join("verify.py");
+    let run = Run {
+        python,
+        script: &script,
+        args: vec![out.into(), "--seal-dir".into(), fixture.seal_dir.clone().unwrap().into()],
+        gnupghome: fixture.gpg_home.as_deref(),
+        path: None,
+        cwd: elsewhere.path(),
+    };
+    let output = run.run();
+    let shown = format!("rust:\n{}python:\n{}{}", report.render(true), output.stdout, output.stderr);
+    assert_eq!(skeleton(&output.stdout), skeleton(&report.render(false)), "{shown}");
+    assert_eq!(output.code, report.exit_code(), "{shown}");
+    assert_eq!(output.stderr, "", "{shown}");
+    (codes(&report, Level::Fail), codes(&report, Level::Warn))
+}
+
+fn set(codes: &[&str]) -> BTreeSet<String> {
+    codes.iter().map(|code| code.to_string()).collect()
+}
+
+#[test]
+fn the_manifest_signature_is_checked_by_both_verifiers() {
+    let Some(python) = which("python3") else {
+        return skip("the_manifest_signature_is_checked_by_both_verifiers", "python3");
+    };
+    let Some(keys) = Keys::new() else { return skip("the_manifest_signature_is_checked_by_both_verifiers", "gpg") };
+    let manifest = |out: &Path| out.join("MANIFEST.sha256");
+    let edit = |out: &Path, change: fn(&mut Vec<String>)| {
+        let mut lines: Vec<String> =
+            std::fs::read_to_string(manifest(out)).unwrap().lines().map(String::from).collect();
+        change(&mut lines);
+        std::fs::write(manifest(out), format!("{}\n", lines.join("\n"))).unwrap();
+    };
+
+    // reordered lines still list every file correctly: only the signature notices
+    let (fixture, _root, out) = signed_export(&keys);
+    edit(&out, |lines| lines.swap(0, 1));
+    assert_eq!(both_verdicts(&python, &fixture, &out), (set(&["manifest_signature"]), set(&[])));
+
+    // a changed digest breaks the signature and the listing
+    let (fixture, _root, out) = signed_export(&keys);
+    edit(&out, |lines| {
+        let first = if lines[0].starts_with('0') { "1" } else { "0" };
+        lines[0].replace_range(..1, first);
+    });
+    assert_eq!(both_verdicts(&python, &fixture, &out), (set(&["manifest_mismatch", "manifest_signature"]), set(&[])));
+
+    let (fixture, _root, out) = signed_export(&keys);
+    std::fs::remove_file(out.join("MANIFEST.sha256.asc")).unwrap();
+    assert_eq!(both_verdicts(&python, &fixture, &out), (set(&[]), set(&["manifest_unsigned"])));
+
+    // signed by a key the verifier's keyring does not hold, then holds without trust
+    let stranger = dfh_session::testkit::GpgHome::new("Stranger <stranger@dfir-harness.invalid>").unwrap();
+    let (fixture, _root, out) = signed_export(&keys);
+    let bytes = std::fs::read(manifest(&out)).unwrap();
+    let signature = stranger.gpg().detach_sign(&stranger.fingerprint(), &bytes).unwrap();
+    std::fs::write(out.join("MANIFEST.sha256.asc"), signature).unwrap();
+    assert_eq!(both_verdicts(&python, &fixture, &out), (set(&["key_unknown"]), set(&[])));
+    keys.signer.import_public_from(&stranger).unwrap();
+    assert_eq!(both_verdicts(&python, &fixture, &out), (set(&["key_untrusted"]), set(&[])));
 }
 
 #[test]
@@ -408,6 +540,10 @@ fn verify_py_with_bundled_keys_warns_and_names_the_fingerprints() {
     assert_eq!(std::fs::read_dir(empty_home.path()).unwrap().count(), 0, "the caller's keyring is not touched");
 }
 
+/// 2^1024 - 2^970 - 1, the largest integer that rounds to f64::MAX; one more rounds to infinity
+const MAX_ROUNDING: &str = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497791";
+const OVERFLOWING: &str = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792";
+
 #[test]
 fn verify_py_reads_unusual_lines_as_verify_does() {
     let Some(python) = which("python3") else {
@@ -444,6 +580,14 @@ fn verify_py_reads_unusual_lines_as_verify_does() {
         (with(r#""data":{}"#, &format!(r#""data":{{"blob":"{blob}","size":0.0}}"#)), &[]),
         (format!("{ok} \r"), &[]),
         (format!("\u{feff}{ok}"), &["entry_malformed"]),
+        // at the edges of f64: these round to the largest and smallest values, the next ones overflow
+        (with(r#""data":{}"#, r#""data":1.7976931348623158e308"#), &[]),
+        (with(r#""data":{}"#, r#""data":1.797693134862315807e308"#), &[]),
+        (with(r#""data":{}"#, r#""data":-1.797693134862315807e308"#), &[]),
+        (with(r#""data":{}"#, &format!(r#""data":{MAX_ROUNDING}"#)), &[]),
+        (with(r#""data":{}"#, r#""data":2.4703282292062328e-324"#), &[]),
+        (with(r#""data":{}"#, r#""data":1.7976931348623159e308"#), &["entry_malformed"]),
+        (with(r#""data":{}"#, &format!(r#""data":{OVERFLOWING}"#)), &["entry_malformed"]),
     ];
     let first = dfh_session::canonical::canonical_json(&common::entry(0, "session", 0, serde_json::json!({})));
     let dir = TempDir::new().unwrap();

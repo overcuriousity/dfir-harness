@@ -52,7 +52,7 @@ pub struct BlobWriter {
 
 impl BlobWriter {
     pub fn finish(mut self) -> Result<BlobRef> {
-        let file = self.file.take().ok_or_else(|| SessionError::Refused("the blob is already finished".into()))?;
+        let file = self.file.take().ok_or_else(|| SessionError::Refused("The blob is already finished.".into()))?;
         file.sync_all().map_err(io(&self.tmp))?;
         drop(file);
         let blob = hex::encode(self.hasher.clone().finalize());
