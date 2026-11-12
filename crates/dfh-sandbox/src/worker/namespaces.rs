@@ -1,23 +1,27 @@
 use std::fs;
 use std::process::ExitCode;
 
+use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
-use nix::unistd::{getgid, getuid};
+use nix::unistd::{getegid, geteuid};
 
 use super::{Proof, exit_code, next_stage};
 use crate::error::{Result, io, sys};
 
-/// Exits 0 when this process may create a user namespace.
+/// Exits 0 when this process may create a user namespace, map its ids and mount in it. A kernel can allow the
+/// `unshare` and still give the namespace no capabilities (Ubuntu's AppArmor userns restriction), so all three run.
 pub(super) fn probe() -> ExitCode {
-    match unshare(CloneFlags::CLONE_NEWUSER) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
-    }
+    let (uid, gid) = (geteuid(), getegid());
+    let usable = unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS).is_ok()
+        && write_id_maps(&format!("0 {uid} 1"), &format!("0 {gid} 1")).is_ok()
+        && mount(None::<&str>, "/", None::<&str>, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None::<&str>).is_ok();
+    if usable { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// Creates the namespaces, becomes uid 0 in them and starts init, which the new PID namespace makes PID 1.
 pub(super) fn run(proof: Proof) -> Result<ExitCode> {
-    let (uid, gid) = (getuid(), getgid());
+    // The kernel lets an unprivileged process map exactly its effective ids.
+    let (uid, gid) = (geteuid(), getegid());
     unshare(
         CloneFlags::CLONE_NEWUSER
             | CloneFlags::CLONE_NEWNS

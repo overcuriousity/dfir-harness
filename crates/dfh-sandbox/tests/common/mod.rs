@@ -12,7 +12,8 @@ pub fn skip(test: &str, missing: &str) {
     eprintln!("SKIPPED {test}: {missing}");
 }
 
-/// True when this process may create a user namespace; the probe only tries the first `unshare`.
+/// True when this process may create a user namespace, write its id maps and make its mounts private there;
+/// the probe tries exactly these first steps of the namespace stage in a throwaway process.
 pub fn userns_available() -> bool {
     worker()
         .arg("probe-userns")
