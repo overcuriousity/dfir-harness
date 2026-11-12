@@ -322,7 +322,8 @@ fn a_session_that_is_open_cannot_be_attached_a_second_time() {
 fn a_trailing_fragment_is_set_aside_and_recorded_on_attach() {
     // create, close; append the bytes b"{\"seq\":9,\"da" to log.jsonl without a newline; attach
     // => fragments/<sha256 of those 12 bytes> holds them; log.jsonl has no partial line;
-    //    entries end with: recovered {"size":12,"sha256":"<same>"}, resume
+    //    entries end with: resume, then recovered {"size":12,"sha256":"<same>"} (resume starts the clock that
+    //    recovered is timed by, so recovered must come after it)
 }
 
 #[test]
@@ -364,14 +365,15 @@ Expected: FAIL to compile.
   the first 8 hex characters of a fresh uuid v4; draw again while it collides.
 - `create`: `create_dir_all` the session directory with mode `0o700`, create `blobs/` and `seals/`, fsync the
   directory, append `session`.
-- `attach`: lock; read the file; split at the last `\n`; if bytes remain, write them to `fragments/<sha256>`,
+- `attach`: refuse a directory not named `<compact utc>_<uuid>` (or an export folder) before changing anything;
+  lock; read the file; split at the last `\n`; if bytes remain, write them to `fragments/<sha256>`,
   `set_len` to the last newline and remember them (D7); parse every line (`Malformed` names the 1-based line
-  number); restore `seq`, the accumulator and the leaf (the last entry); append `recovered` if a fragment was set
-  aside; append `resume`.
+  number; a line is the bytes between two `\n`, an empty one included); restore `seq`, the accumulator and the leaf
+  (the last entry); append `resume`; append `recovered` if a fragment was set aside.
 - `read_entries`: same parsing, no lock, no write; a trailing fragment is ignored.
 - `workdir_key`: D9, over `std::fs::canonicalize` when the path exists, else the path as given.
-- `resolve_session`: an existing directory containing `log.jsonl` (or `session/log.jsonl`, an export folder)
-  wins; otherwise match `arg` as a prefix of the uuid across `<sessions_root>/*/*`.
+- `resolve_session`: an existing directory containing `log.jsonl` (or `session/log.jsonl`, an export folder,
+  returned as given) wins; otherwise match `arg` as a prefix of the uuid across `<sessions_root>/*/*`.
 
 - [ ] **Step 5: Run the tests**
 
@@ -618,6 +620,8 @@ GPG home each case verifies with, for task 8.
 | `a_line_that_is_not_utf8` | replace line 3 by `\xff\xfe` plus 2 MiB of `a` | `entry_malformed`, `entry_parent`, `seal_mismatch` | |
 | `signed_seals_without_gpg` | `VerifyOptions { gpg: None, .. }` | `gpg_missing` | |
 | `a_renamed_session_directory` | rename the session directory to `evidence_copy` (no session id in the name) | | |
+| `a_directory_renamed_to_another_uuid_without_its_time` | rename to `case_<another uuid>`: no compact UTC time before the `_`, so no id in the name | | |
+| `an_absent_seal_folder` | delete the seal folder (an unmounted drive) | | `seal_copy_missing` (once) |
 | `seals_removed_from_a_renamed_directory` | delete every file in `seals/`, then rename as above | `session_unknown` | `no_seals` |
 | `unsigned_seals_naming_another_session` | change line 3's `data`, replace both seals by unsigned `.json` seals over the changed log with `session_id` `x`, then rename as above | `session_unknown` | `seal_unsigned` |
 
@@ -649,8 +653,9 @@ fn verify_reports_exactly_the_expected_findings_for_every_case() {
 
 Order of checks, on the raw bytes of `log.jsonl` (the fragment after the last newline is `trailing_fragment`):
 
-1. Per line: UTF-8 and `Entry::from_line`, else `entry_malformed` (message: the line number). The leaf hash is
-   always over the raw bytes, so one bad line does not stop the tree.
+1. Per line (the bytes between two `\n`, an empty line included): UTF-8 and `Entry::from_line`, else
+   `entry_malformed` (message: the line number). The leaf hash is always over the raw bytes, so one bad line does not
+   stop the tree. Every message, and every `OK seal` name, has its control characters escaped (I2, Findings).
 2. `seq` equals the line index, else `entry_seq`. `parent` is `null` only at `seq` 0 and otherwise the `id` of an
    earlier line, else `entry_parent`. Within one attachment (from a `session` or `resume` entry to the next
    `resume`) `mono_ms` never decreases, else `entry_time`.
@@ -666,7 +671,8 @@ Order of checks, on the raw bytes of `log.jsonl` (the fragment after the last ne
    `signer` note with fingerprint and user id.
 6. `options.seal_dir`: a local seal without its copy is `seal_copy_missing`; a copy that differs is
    `seal_copy_mismatch`; a copy with no local seal is `seal_removed`. The copies are in `<seal_dir>/<session id>/`.
-   The session id is the UUID after the first `_` of the directory name. When the name holds none (an export's
+   A seal folder that does not exist is one `seal_copy_missing`, naming the folder, and nothing else of this step.
+   The session id is the UUID after the first `_` of a directory named `<compact utc>_<uuid>`. When the name holds none (an export's
    `session/`, a renamed copy), it is the `session_id` of the first seal, by tree size, whose signature is valid,
    covers its payload and was made by a `TRUST_FULLY`/`TRUST_ULTIMATE` key. That id also drives the `session_id`
    check of step 4; with no id, step 4 skips that check. With `seal_dir` given and no id, the result is

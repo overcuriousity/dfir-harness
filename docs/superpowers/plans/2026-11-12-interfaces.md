@@ -78,6 +78,8 @@ pub mod merkle {    // copied from factum-rs src/merkle.rs
     pub fn node_hash(left: &Hash, right: &Hash) -> Hash;
     pub struct MerkleAccumulator { pub size: usize, /* private */ }   // new(), add(Hash), root() -> Hash
     pub fn root<'a>(leaf_hashes: impl IntoIterator<Item = &'a Hash>) -> Hash;
+    pub fn to_hex(hash: &Hash) -> String;
+    pub fn parse_hex(text: &str) -> Option<Hash>;    // None unless exactly 32 bytes of hex
 }
 pub mod canonical {
     pub fn canonical_json(value: &serde_json::Value) -> String;
@@ -88,6 +90,17 @@ pub mod canonical {
 #[serde(rename_all = "snake_case")]
 pub enum EntryType { Session, Resume, Message, ModelRequest, ToolCall, ToolResult, Approval, Net, Inputs,
                      Compaction, ModelChange, Label, Recovered, Close }
+pub const ALL_TYPES: [EntryType; 14];                // every variant, in the order above
+
+pub enum SessionError {                              // Display is one sentence
+    Io { path: PathBuf, source: std::io::Error },    // "Could not read or write <path>: <source>."
+    Malformed(String),                               // "A session record is malformed: <what>."
+    Locked(PathBuf),                                 // "The session is open in another process."
+    NotFound(String),                                // "No session or record matches <arg>."
+    Ambiguous(String),                               // "<arg> matches more than one session; use a longer prefix."
+    Gpg(String),                                     // "gpg failed: <why>."
+    Refused(String),                                 // a complete sentence, shown as it is
+}
 
 pub struct Entry {
     pub v: u32, pub seq: u64, pub id: String, pub parent: Option<String>,
@@ -107,6 +120,8 @@ pub enum SealReason { Idle, Close, Manual, Export }        // as_str(): "idle" |
 pub struct Signing<'a> { pub gpg: Option<&'a Gpg>, pub key: Option<&'a str>, pub seal_dir: Option<&'a Path> }
 pub struct SealOutcome { pub file: PathBuf, pub tree_size: u64, pub root_hash: String, pub signed: bool,
                          pub copy: Option<PathBuf>, pub warning: Option<String> }
+pub fn seal_payload(session_id: &str, tree_size: u64, root_hex: &str, created_utc: &str, reason: SealReason)
+    -> String;                                       // the canonical JSON that is signed
 
 pub struct Session { /* private */ }
 impl Session {
@@ -132,7 +147,7 @@ pub fn workdir_key(workdir: &Path) -> String;
 pub struct SessionInfo { pub id: String, pub dir: PathBuf, pub created_utc: String, pub workdir: String,
                          pub entries: u64, pub first_prompt: Option<String> }
 pub fn list_sessions(sessions_root: &Path, workdir: Option<&Path>) -> Result<Vec<SessionInfo>>;  // newest first
-pub fn resolve_session(sessions_root: &Path, arg: &str) -> Result<PathBuf>;
+pub fn resolve_session(sessions_root: &Path, arg: &str) -> Result<PathBuf>;  // a session dir or export folder as given
 pub fn read_entries(session_dir: &Path) -> Result<Vec<Entry>>;       // no lock, no append
 
 pub fn seal(session_dir: &Path, reason: SealReason, signing: &Signing) -> Result<Option<SealOutcome>>;
@@ -150,30 +165,39 @@ impl Gpg {
 }
 pub struct SignatureCheck { pub valid: bool, pub status: String, pub signed_text: Option<String>,
     pub fingerprint: Option<String>, pub username: Option<String>, pub signature_timestamp: Option<i64>,
-    pub trust: Option<String>, pub key_expired: bool, pub signing_subkey: Option<String> }
+    pub trust: Option<String>, pub key_expired: bool, pub signing_subkey: Option<String>,
+    pub key_id: Option<String> }                     // the key id gpg names, also when its public key is missing
 
-pub enum Level { Note, Warn, Fail }
-pub struct Finding { pub level: Level, pub code: &'static str, pub message: String,
+pub enum Level { Note, Warn, Fail }                  // Ord: Note < Warn < Fail; as_str(): "NOTE" | "WARN" | "FAIL"
+pub struct Finding { pub level: Level, pub code: &'static str,
+                     pub message: String,            // control characters escaped, see "Findings" below
                      pub seq: Option<u64>, pub seal: Option<String> }
-pub struct Report { pub findings: Vec<Finding>, pub entries: u64, pub seals: u64, pub signers: Vec<String> }
-impl Report { pub fn worst(&self) -> Level; pub fn exit_code(&self) -> i32; pub fn render(&self, verbose: bool) -> String; }
+#[derive(Default)]
+pub struct Report { pub findings: Vec<Finding>, pub entries: u64, pub seals: u64, pub signers: Vec<String>,
+                    /* private: the seals listed as OK */ }
+impl Report { pub fn worst(&self) -> Level; pub fn exit_code(&self) -> i32;
+              pub fn render(&self, verbose: bool) -> String; }   // verbose: notes, then `OK seal <name>` lines,
+                                                                  // before the RESULT line
 pub trait RequestRebuilder {
     fn builder_version(&self) -> u32;
     /// SHA-256 of the body the request entry at `index` must have had; None when it cannot be rebuilt.
     fn rebuild(&self, entries: &[Entry], index: usize) -> Option<Hash>;
 }
+#[derive(Default)]
 pub struct VerifyOptions<'a> { pub gpg: Option<&'a Gpg>, pub seal_dir: Option<&'a Path>,
                                pub rebuilder: Option<&'a dyn RequestRebuilder> }
 pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report>;   // session dir or export folder
 
-pub struct ExportOutcome { pub out_dir: PathBuf, pub files: u64, pub manifest_signed: bool, pub signers: Vec<String> }
+pub struct ExportOutcome { pub out_dir: PathBuf, pub files: u64, pub manifest_signed: bool, pub signers: Vec<String>,
+                           pub warnings: Vec<String> }   // export seal unsigned or not copied, manifest unsigned
 pub fn export(session_dir: &Path, out_dir: &Path, signing: &Signing) -> Result<ExportOutcome>;
 pub const VERIFY_PY: &str = include_str!("verify.py");
 
 #[cfg(feature = "testkit")]
 pub mod testkit {
-    pub struct GpgHome;      // new(uid: &str) -> Option<GpgHome> (None when gpg is absent); path(); fingerprint();
-                             // gpg() -> Gpg; import_public_from(&GpgHome); stops its agent on drop
+    pub struct GpgHome;      // new(uid: &str) -> Option<GpgHome> (None when gpg is absent); path();
+                             // fingerprint() -> String; gpg() -> Gpg;
+                             // import_public_from(&GpgHome) -> std::io::Result<()>; stops its agent on drop
     pub fn sample_session(sessions_root: &Path, workdir: &Path, entries: usize) -> Session;
     pub fn write_unsigned_seal(session_dir: &Path, created_utc: &str) -> PathBuf;
     pub fn skip(test: &str, missing: &str);                // prints "SKIPPED <test>: <missing>" to stderr
@@ -194,10 +218,19 @@ pub mod testkit {
 
 - Seal payload: `canonical_json({"created_utc","format":1,"reason","root_hash","session_id","tree_size"})`.
 - Leaf hash of an entry: `merkle::leaf_hash(line bytes without the newline)`, over the stored bytes.
-- `id`: 8 lowercase hex characters, unique within the session. The session id is the uuid in the directory name.
+- `id`: 8 lowercase hex characters, unique within the session.
+- Session id. The writer (`attach`, `seal`, `sign_unsigned`, `export`) takes it from a directory named
+  `<compact utc>_<uuid>`, the part after the first `_`, and requires the part before it to be a compact UTC time
+  (`20261112T104000417Z`) and the part after it a UUID; any other name, and an export folder, is refused before
+  anything changes ("`<dir>` is not named `<utc>_<uuid>`; restore its name." / "`<dir>` is an export folder; seal or
+  export the original session."). The verifiers take it from the name by the same rule, else from the first seal
+  that a trusted key signed over exactly its payload; with neither, a seal folder to check gives `session_unknown`.
+- A line of `log.jsonl` is the bytes between two `\n`, `\r` included and an empty line counted; the bytes after the
+  last `\n` are the fragment. Attach, seal and both verifiers count and hash the same lines.
 - `parent` of the first entry is `null`; of every other entry, the leaf at the time of the append.
 - An idle seal for a tree size that already has a seal is not written (`Ok(None)`).
-- `seal_dir` set but absent: the local seal is written, no folder is created, `warning` says so.
+- `seal_dir` set but absent: the local seal is written, no folder is created, `warning` says so. In `verify`, an
+  absent seal folder is one `seal_copy_missing` warning naming the folder, not one per seal.
 
 ### Export folder
 
@@ -211,7 +244,11 @@ pub mod testkit {
 
 ### Findings (codes are shared with `verify.py`)
 
-Output line: `<LEVEL> <code>: <message>`. Last line: `RESULT <OK|WARN|FAIL> entries=<n> seals=<n>`.
+Output line: `<LEVEL> <code>: <message>`. Last line: `RESULT <OK|WARN|FAIL> entries=<n> seals=<n>`. In messages and
+in `OK seal` names, both verifiers write a backslash as `\\`, newline, carriage return and tab as `\n`, `\r`, `\t`, and
+every other control character (C0, DEL, C1) as `\x<2 lowercase hex>`, so that a file name or gpg user id cannot forge
+a line. `key_unknown`, `key_untrusted`, `key_expired` and `signer` apply to the manifest signature as to a seal's.
+`verify.py` exits 0 without a FAIL line, 1 with one, 2 when the check could not run.
 
 | Level | Codes |
 |---|---|
@@ -236,7 +273,7 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 | `compaction` | agent, 4 | `{"summary","first_kept":"<entry id>","tokens_before"}` |
 | `model_change` | agent, 4 | `{"model":ModelIdentity}` |
 | `label` | agent, 4 | `{"target":"<entry id>","label":string\|null}` |
-| `recovered` | session, 1 | `{"size","sha256"}` |
+| `recovered` | session, 1 | `{"size","sha256"}`; written by `attach` right after its `resume`, whose clock it uses |
 | `close` | session, 1 | `{}` |
 
 - `policy.by`: `builtin`, `rule_always`, `rule_dir`, `approval_once`, `approval_directory`, `approval_always`,
@@ -549,6 +586,11 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
 - `load` reads `<config_dir>/config.toml` (absent: defaults, with no models), applies `DFIR_HARNESS__SECTION__KEY`
   overrides (`__` separates path parts, case-insensitive), then resolves every `*_file` key that holds a secret
   (`api_key_file`). Later stages convert sections into `RunnerConfig`, `ModelConfig` and `AgentConfig`.
+- `verify SESSION [--verbose] [--seal-dir DIR | --no-seal-dir]`: the seal copies are checked in `DIR`, else in
+  `log.seal_dir`; `--no-seal-dir` skips the copy check (a colleague's session). `export` prints
+  `ExportOutcome.warnings` on stderr. `seal --sign-unsigned` with nothing to sign prints `No unsigned seals.`.
+- `load` refuses a relative `log.seal_dir`, `sandbox.tools_dir`, `models.*.file` or `models.*.api_key_file` after
+  `~` expansion, naming the key; empty means unset.
 - `main` order (hard constraint, spec section 3): if `argv[1] == dfh_sandbox::WORKER_ARG`, call
   `dfh_sandbox::worker_main` and exit, before anything creates a thread. Otherwise parse the CLI, load the config,
   build a `tokio` runtime, run the mode.
