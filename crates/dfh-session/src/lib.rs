@@ -4,13 +4,18 @@ mod blob;
 pub mod canonical;
 mod entry;
 mod error;
+mod gpg;
 mod log;
 pub mod merkle;
 mod paths;
 
+#[cfg(feature = "testkit")]
+pub mod testkit;
+
 pub use blob::{BlobRef, BlobWriter};
 pub use entry::{ALL_TYPES, Entry, EntryType, TreeHead};
 pub use error::SessionError;
+pub use gpg::{Gpg, SignatureCheck};
 pub use log::{Session, SessionInfo, list_sessions, read_entries, resolve_session};
 pub use paths::workdir_key;
 
