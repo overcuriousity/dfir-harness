@@ -10,6 +10,8 @@ pub enum SandboxError {
     Caps(#[from] caps::errors::CapsError),
     #[error("The call group name {0:?} is not a single file name; use letters, digits, '-' or '_'.")]
     CallGroupName(String),
+    #[error("The call group {} has no cgroup.kill, so its processes are limited by rlimits instead; Linux 5.14 or later provides it.", .0.display())]
+    NoCgroupKill(std::path::PathBuf),
     #[error("The worker does not understand the arguments {0:?}; it is started only by dfir-harness itself.")]
     Usage(Vec<String>),
 }

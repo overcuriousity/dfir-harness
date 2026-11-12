@@ -1,8 +1,8 @@
 //! cgroup v2 call groups in a subtree delegated to the harness.
 
 use std::ffi::OsStr;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::thread;
@@ -73,6 +73,7 @@ impl Delegation {
         let path = self.dir.join(format!("call-{name}"));
         fs::create_dir(&path).map_err(io(format!("create the call group {}", path.display())))?;
         let group = CallGroup { path };
+        require_kill(&group.path)?;
         let memory = limits.memory_mb.saturating_mul(1 << 20);
         group.write("memory.max", &memory.to_string(), "set the memory limit")?;
         group.write("memory.swap.max", "0", "turn off swap")?;
@@ -91,9 +92,19 @@ impl CallGroup {
         self.write("cgroup.kill", "1", "kill the processes")
     }
 
+    /// Writes an existing interface file; never creates one.
     fn write(&self, file: &str, value: &str, step: &str) -> Result<()> {
-        fs::write(self.path.join(file), value).map_err(io(format!("{step} of the call group {}", self.path.display())))
+        OpenOptions::new()
+            .write(true)
+            .open(self.path.join(file))
+            .and_then(|mut handle| handle.write_all(value.as_bytes()))
+            .map_err(io(format!("{step} of the call group {}", self.path.display())))
     }
+}
+
+/// Without `cgroup.kill` (before Linux 5.14) a call group could not end every process in it, so it is refused.
+fn require_kill(group: &Path) -> Result<()> {
+    if group.join("cgroup.kill").is_file() { Ok(()) } else { Err(SandboxError::NoCgroupKill(group.to_path_buf())) }
 }
 
 impl Drop for CallGroup {
@@ -123,6 +134,26 @@ mod tests {
             let error = delegation.call_group(name, &limits).unwrap_err();
             assert!(matches!(error, SandboxError::CallGroupName(_)), "{name:?}: {error}");
         }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_group_without_cgroup_kill_is_refused_and_one_with_it_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = require_kill(dir.path()).unwrap_err();
+        assert!(matches!(error, SandboxError::NoCgroupKill(_)), "{error}");
+        fs::write(dir.path().join("cgroup.kill"), "").unwrap();
+        require_kill(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn a_call_group_on_a_kernel_without_cgroup_kill_is_refused_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let delegation = Delegation { dir: dir.path().to_path_buf() };
+        let limits = Limits { memory_mb: 64, pids: 8, timeout_s: 5, cgroup: None };
+        let error = delegation.call_group("old-kernel", &limits).unwrap_err();
+        assert!(matches!(error, SandboxError::NoCgroupKill(_)), "{error}");
+        assert!(error.to_string().contains("5.14"), "{error}");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
