@@ -15,15 +15,22 @@ implements it.
 
 ## Next step
 
-Write the implementation plan for **stage 1 only** (scaffold and session log; spec section 14), using the
-`writing-plans` skill. Do not re-run brainstorming.
+Write the implementation plans for **all six stages** (spec section 14), using the `writing-plans` skill. The user
+decided this after the design session first proposed planning stage 1 alone. Do not re-run brainstorming.
 
-The agreed approach is one plan per stage. Later stages depend on interfaces that earlier stages will actually
-produce, so their plans are written after the previous stage lands. If the user asks for all stages in one plan,
-that is their call; say that the later parts will be less reliable.
-
-Stage 1 ends with: the workspace building under the manifest's lints, `dfh-session` complete, and `verify`,
-`export` and `seal` working from the command line against a session written by a test.
+- One plan file per stage, `docs/superpowers/plans/2026-11-12-stage-N-<topic>.md`, so each can be executed and
+  checked on its own.
+- Later stages depend on interfaces that earlier stages produce. To keep six plans written in advance consistent,
+  fix the cross-crate interfaces first (the public types and function signatures of `dfh-session`, `dfh-sandbox`,
+  `dfh-provider` and `dfh-agent`) and have every plan name the ones it relies on.
+- Each plan from stage 2 on starts with a task that checks those interfaces against what the previous stage really
+  built and corrects the plan before continuing. The implementation session will be a different model with no
+  memory of the planning.
+- Stage 2 starts with the proof tasks for the risks in spec section 15, each with its fallback written out as an
+  alternative branch of the plan.
+- Each stage ends with its tests green and something runnable. Stage 1 ends with: the workspace building under the
+  manifest's lints, `dfh-session` complete, and `verify`, `export` and `seal` working from the command line against a
+  session written by a test.
 
 ## Caveat: decisions the user did not explicitly confirm
 
@@ -133,8 +140,9 @@ Where to look in factum-rs (`src/`), for stage 1:
 
 ## Open risks
 
-Spec section 15. None belongs to stage 1 except confirming that the chosen crates pass `cargo-deny` under the
-manifest's licence list, which the stage 1 plan should check early.
+Spec section 15. Stage 1 carries one: confirming early that the chosen crates pass `cargo-deny` under the manifest's
+licence list. The rest belong to stage 2, and two of them (the unprivileged path, cgroup v2) cannot be tested in
+this container, so those plans need a check that runs in CI or on the user's machine.
 
 ## Working with this user
 
