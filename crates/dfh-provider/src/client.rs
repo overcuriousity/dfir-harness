@@ -2,17 +2,19 @@
 
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProviderError, Result};
-use crate::openai;
 use crate::sse::{SseEvent, SseParser};
 use crate::types::{Api, Message, ModelConfig, Request, StreamEvent};
+use crate::{anthropic, openai};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const INFO_TIMEOUT: Duration = Duration::from_secs(5);
+/// The API version of every Anthropic request (D23).
+const ANTHROPIC_VERSION: &str = "2026-10-21";
 
 /// How a stream read ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,35 @@ pub(crate) enum Ended {
     Eof,
     /// The caller cancelled.
     Aborted,
+}
+
+/// The reply of one attempt, built by the wire format of the model's api.
+enum Wire {
+    Openai(openai::Stream),
+    Anthropic(anthropic::Stream),
+}
+
+impl Wire {
+    fn new(model: &ModelConfig) -> Wire {
+        match model.api {
+            Api::Openai => Wire::Openai(openai::Stream::new(model)),
+            Api::Anthropic => Wire::Anthropic(anthropic::Stream::new(model)),
+        }
+    }
+
+    fn push(&mut self, event: &SseEvent, on_event: &mut (dyn FnMut(StreamEvent) + Send)) -> Result<bool> {
+        match self {
+            Wire::Openai(stream) => stream.push(event, on_event),
+            Wire::Anthropic(stream) => stream.push(event, on_event),
+        }
+    }
+
+    fn finish(self, ended: Ended) -> Result<Message> {
+        match self {
+            Wire::Openai(stream) => stream.finish(ended),
+            Wire::Anthropic(stream) => stream.finish(ended),
+        }
+    }
 }
 
 /// A client for one configured model.
@@ -36,9 +67,6 @@ impl Client {
     /// Builds the client. It ignores the proxy variables of the environment and uses a proxy only when the
     /// model names one; TLS goes through `rustls` with the `ring` provider (D22).
     pub fn new(model: &ModelConfig) -> Result<Client> {
-        if model.api != Api::Openai {
-            return Err(ProviderError::Config("only the openai api is implemented".into()));
-        }
         // An error means a provider is already installed, which is what is wanted.
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = reqwest::Client::builder().no_proxy().connect_timeout(CONNECT_TIMEOUT);
@@ -52,7 +80,11 @@ impl Client {
         let auth = match &model.api_key {
             None => None,
             Some(key) => {
-                let mut value = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
+                let text = match model.api {
+                    Api::Openai => format!("Bearer {key}"),
+                    Api::Anthropic => key.clone(),
+                };
+                let mut value = HeaderValue::from_str(&text).map_err(|_| {
                     ProviderError::Config(format!("the API key of model `{}` is not valid in a header", model.name))
                 })?;
                 value.set_sensitive(true);
@@ -82,15 +114,35 @@ impl Client {
 
     /// `GET {base_url}/models` with the same authorisation: the parsed answer, or `None` on any failure.
     pub async fn server_info(&self) -> Option<Value> {
-        let mut request = self.http.get(self.url("models")).timeout(INFO_TIMEOUT);
-        if let Some(auth) = &self.auth {
-            request = request.header(AUTHORIZATION, auth.clone());
-        }
-        let response = request.send().await.ok()?;
+        let request = self.http.get(self.url("models")).timeout(INFO_TIMEOUT);
+        let response = self.authorize(request).send().await.ok()?;
         if !response.status().is_success() {
             return None;
         }
         serde_json::from_slice(&response.bytes().await.ok()?).ok()
+    }
+
+    /// The key and, for Anthropic, the API version.
+    fn authorize(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(auth) = &self.auth {
+            let name = match self.model.api {
+                Api::Openai => AUTHORIZATION,
+                Api::Anthropic => HeaderName::from_static("x-api-key"),
+            };
+            request = request.header(name, auth.clone());
+        }
+        if self.model.api == Api::Anthropic {
+            request = request.header("anthropic-version", ANTHROPIC_VERSION);
+        }
+        request
+    }
+
+    /// The path of the streaming endpoint.
+    fn endpoint(&self) -> &'static str {
+        match self.model.api {
+            Api::Openai => "chat/completions",
+            Api::Anthropic => "messages",
+        }
     }
 
     fn url(&self, path: &str) -> String {
@@ -104,7 +156,7 @@ impl Client {
         cancel: &CancellationToken,
         on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<Message> {
-        let mut stream = openai::Stream::new(&self.model);
+        let mut stream = Wire::new(&self.model);
         let response = tokio::select! {
             biased;
             () = cancel.cancelled() => return stream.finish(Ended::Aborted),
@@ -116,17 +168,14 @@ impl Client {
 
     /// Makes the request; a non-2xx answer is a `Status` error carrying the start of its body.
     async fn request(&self, bytes: Vec<u8>) -> Result<reqwest::Response> {
-        let url = self.url("chat/completions");
-        let mut request = self
+        let url = self.url(self.endpoint());
+        let request = self
             .http
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "text/event-stream")
             .body(bytes);
-        if let Some(auth) = &self.auth {
-            request = request.header(AUTHORIZATION, auth.clone());
-        }
-        let response = request.send().await.map_err(|e| connect_error(&url, e))?;
+        let response = self.authorize(request).send().await.map_err(|e| connect_error(&url, e))?;
         let status = response.status();
         tracing::debug!(%url, status = status.as_u16(), "model request answered");
         if status.is_success() {
@@ -166,11 +215,11 @@ impl Client {
                 Err(_) => {
                     return Err(ProviderError::Connect(format!(
                         "{}: no data for {} s",
-                        self.url("chat/completions"),
+                        self.url(self.endpoint()),
                         idle.as_secs()
                     )));
                 }
-                Ok(Err(e)) => return Err(connect_error(&self.url("chat/completions"), e)),
+                Ok(Err(e)) => return Err(connect_error(&self.url(self.endpoint()), e)),
                 Ok(Ok(None)) => return Ok(Ended::Eof),
                 Ok(Ok(Some(chunk))) => chunk,
             };
@@ -191,8 +240,7 @@ fn connect_error(url: &str, error: reqwest::Error) -> ProviderError {
 pub fn request_body(model: &ModelConfig, request: &Request) -> Value {
     match model.api {
         Api::Openai => openai::request_body(model, request),
-        // `Client::new` refuses this api until the Anthropic format exists.
-        Api::Anthropic => Value::Null,
+        Api::Anthropic => anthropic::request_body(model, request),
     }
 }
 

@@ -1,5 +1,6 @@
 //! Model provider clients.
 
+mod anthropic;
 mod client;
 mod error;
 mod openai;
