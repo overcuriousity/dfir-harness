@@ -30,6 +30,7 @@ const FRESH_PROC: &str = "fresh /proc";
 const CREDENTIAL_MASKING: &str = "credential masking";
 const HIDDEN_HARNESS_FILES: &str = "hiding the harness's files inside the view";
 const RO_INSIDE: &str = "read-only inputs inside the working directory";
+const INPUTS_HIDDEN: &str = "inputs hidden from network calls";
 const NETWORK_NAMESPACE: &str = "network namespace";
 const PROCESS_ISOLATION: &str = "process isolation";
 const DESTINATION_ADDRESS: &str = "destination address (Landlock limits the port only)";
@@ -66,7 +67,7 @@ fn sandbox_and_run(launcher: &str, private: &Path, report: &mut WorkerReport) ->
     } else {
         report.applied = Applied { level: DEGRADED.into(), uid: UidMode::Invoking, ..Applied::default() };
         let mut plan = plan_mounts(&request.view, &request.call);
-        report.applied.missing.extend(unexpressed(&plan, &request.view).into_iter().map(String::from));
+        report.applied.missing.extend(unexpressed(&plan, &request.view, &request.call).into_iter().map(String::from));
         // In place of the host's /tmp, for Landlock only.
         let exec = request.view.tmp_exec;
         plan.push(Mount { source: MountSource::Bind(private.into()), target: private.into(), read_only: false, exec });
@@ -98,9 +99,11 @@ fn start_relay(route: &NetworkRoute) -> Result<()> {
 
 /// What the planned view needs and Landlock cannot give on the host's paths. `/tmp` and `/proc` are the host's.
 /// A mask is a rule that takes access away, which Landlock has none of. For the same reason a read-only input
-/// inside a writable bind (the working directory) stays writable there, and in a network call, where such an input
-/// is masked, visible. `/tmp` and `/dev/shm` get no rule at all, so an input there is reached through its own.
-fn unexpressed(plan: &[Mount], view: &FsView) -> Vec<&'static str> {
+/// inside a writable bind (the working directory) stays writable there, and in a network call any input that a
+/// network call's plan masks lies under the rule of the bind that would show it (read-only `/opt` as much as the
+/// working directory), so it stays visible. `/tmp` and `/dev/shm` get no rule at all, so an input there is
+/// reached through its own.
+fn unexpressed(plan: &[Mount], view: &FsView, call: &CallKind) -> Vec<&'static str> {
     let input = |path: &Path| view.ro_paths.iter().chain(&view.outputs_dir).any(|p| p == path);
     let harness = |path: &Path| view.masked.iter().any(|p| p == path);
     let writable = |mount: &Mount| !mount.read_only && matches!(mount.source, MountSource::Bind(_));
@@ -119,6 +122,15 @@ fn unexpressed(plan: &[Mount], view: &FsView) -> Vec<&'static str> {
     });
     if exposed {
         missing.push(RO_INSIDE);
+    }
+    let bound = |mount: &Mount| matches!(mount.source, MountSource::Bind(_));
+    let reachable =
+        plan.iter().filter(|mount| mount.source == MountSource::Empty && input(&mount.target)).any(|inner| {
+            plan.iter()
+                .any(|outer| bound(outer) && outer.target != inner.target && inner.target.starts_with(&outer.target))
+        });
+    if matches!(call, CallKind::Network(_)) && reachable {
+        missing.push(INPUTS_HIDDEN);
     }
     missing
 }
@@ -178,40 +190,59 @@ mod tests {
     #[test]
     fn a_fresh_tmp_and_proc_are_always_missing_and_nothing_else_for_a_plain_view() {
         let view = view(&["/e"]);
-        assert_eq!(unexpressed(&plan_mounts(&view, &CallKind::Analysis), &view), [FRESH_TMP, FRESH_PROC]);
+        assert_eq!(
+            unexpressed(&plan_mounts(&view, &CallKind::Analysis), &view, &CallKind::Analysis),
+            [FRESH_TMP, FRESH_PROC]
+        );
     }
 
     #[test]
     fn a_read_only_input_inside_the_working_directory_is_missing_but_one_in_tmp_is_not() {
         let missing = |inside: &str| {
             let view = view(&["/e", inside]);
-            unexpressed(&plan_mounts(&view, &CallKind::Analysis), &view).contains(&RO_INSIDE)
+            unexpressed(&plan_mounts(&view, &CallKind::Analysis), &view, &CallKind::Analysis).contains(&RO_INSIDE)
         };
         assert!(missing("/w/in"));
         assert!(!missing("/tmp/in") && !missing("/dev/shm/in"));
-        let route = NetworkRoute { proxy_socket: "/p.sock".into(), port: 3128 };
+        let route = CallKind::Network(NetworkRoute { proxy_socket: "/p.sock".into(), port: 3128 });
         let view = view(&["/w/in"]);
-        assert!(unexpressed(&plan_mounts(&view, &CallKind::Network(route)), &view).contains(&RO_INSIDE));
+        assert!(unexpressed(&plan_mounts(&view, &route), &view, &route).contains(&RO_INSIDE));
     }
 
     #[test]
     fn a_credential_mask_is_missing_but_a_masked_input_is_not_a_credential() {
         let view = view(&["/w/in"]);
         let mut plan = plan_mounts(&view, &CallKind::Analysis);
-        assert!(!unexpressed(&plan, &view).contains(&CREDENTIAL_MASKING));
+        assert!(!unexpressed(&plan, &view, &CallKind::Analysis).contains(&CREDENTIAL_MASKING));
         plan.push(mask("/w/in"));
-        assert!(!unexpressed(&plan, &view).contains(&CREDENTIAL_MASKING));
+        assert!(!unexpressed(&plan, &view, &CallKind::Analysis).contains(&CREDENTIAL_MASKING));
         plan.push(mask("/etc/shadow"));
-        assert!(unexpressed(&plan, &view).contains(&CREDENTIAL_MASKING));
+        assert!(unexpressed(&plan, &view, &CallKind::Analysis).contains(&CREDENTIAL_MASKING));
     }
 
     #[test]
     fn a_masked_harness_file_inside_the_view_is_missing_and_is_not_a_credential() {
         let view = FsView { masked: vec!["/w/.config".into(), "/home/u/.local".into()], ..view(&[]) };
-        let missing = unexpressed(&plan_mounts(&view, &CallKind::Analysis), &view);
+        let missing = unexpressed(&plan_mounts(&view, &CallKind::Analysis), &view, &CallKind::Analysis);
         assert_eq!(missing, [FRESH_TMP, FRESH_PROC, HIDDEN_HARNESS_FILES]);
         let outside = FsView { masked: vec!["/home/u/.local".into()], ..view };
-        assert!(!unexpressed(&plan_mounts(&outside, &CallKind::Analysis), &outside).contains(&HIDDEN_HARNESS_FILES));
+        assert!(
+            !unexpressed(&plan_mounts(&outside, &CallKind::Analysis), &outside, &CallKind::Analysis)
+                .contains(&HIDDEN_HARNESS_FILES)
+        );
+    }
+
+    #[test]
+    fn an_input_under_any_rule_of_a_network_call_is_named_as_reachable() {
+        let route = CallKind::Network(NetworkRoute { proxy_socket: "/p.sock".into(), port: 3128 });
+        let reachable = |ro: &str, call: &CallKind| {
+            let view = view(&[ro]);
+            unexpressed(&plan_mounts(&view, call), &view, call).contains(&INPUTS_HIDDEN)
+        };
+        assert!(reachable("/usr/evidence", &route));
+        assert!(reachable("/w/evidence", &route));
+        assert!(!reachable("/e", &route), "an input outside every rule is out of reach");
+        assert!(!reachable("/usr/evidence", &CallKind::Analysis));
     }
 
     fn after(call: &CallKind, applied: Applied) -> Applied {

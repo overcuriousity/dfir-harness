@@ -86,7 +86,8 @@ impl Dirs {
 }
 
 pub fn request(view: FsView, argv: &[&str]) -> WorkerRequest {
-    let program = resolve_program(argv[0], &view).unwrap_or_else(|| panic!("{} resolves nowhere", argv[0]));
+    let program =
+        resolve_program(argv[0], &view).unwrap_or_else(|e| panic!("{} resolves to no program: {e:?}", argv[0])).path;
     WorkerRequest {
         tool: ToolRequest::Exec { program, argv: argv.iter().map(|arg| arg.to_string()).collect() },
         call: CallKind::Analysis,

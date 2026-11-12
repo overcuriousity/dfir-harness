@@ -114,6 +114,17 @@ pub struct Applied {
 }
 
 impl Applied {
+    /// "full" only with every layer applied and nothing missing; anything else that is not "off" is "degraded".
+    /// The worker grades its report, and whoever adds a phrase to `missing` afterwards grades it again.
+    pub fn grade(&mut self) {
+        if self.level == "off" {
+            return;
+        }
+        let namespaces = self.userns && self.mountns && self.pidns && self.netns && self.ipcns && self.utsns;
+        let layers = namespaces && self.landlock_abi.is_some() && self.seccomp && self.rlimits;
+        self.level = if layers && self.missing.is_empty() { "full" } else { "degraded" }.into();
+    }
+
     /// The level in a few words for the user: "full", "off", or "degraded: no " and what is missing. A degraded
     /// report that names nothing missing comes from a call that ended before its sandbox said what it applied.
     pub fn summary(&self) -> String {

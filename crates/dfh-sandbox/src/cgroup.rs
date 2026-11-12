@@ -74,10 +74,7 @@ impl Delegation {
         fs::create_dir(&path).map_err(io(format!("create the call group {}", path.display())))?;
         let group = CallGroup { path };
         require_kill(&group.path)?;
-        let memory = limits.memory_mb.saturating_mul(1 << 20);
-        group.write("memory.max", &memory.to_string(), "set the memory limit")?;
-        group.write("memory.swap.max", "0", "turn off swap")?;
-        group.write("pids.max", &limits.pids.to_string(), "set the process limit")?;
+        group.limit(limits)?;
         Ok(group)
     }
 }
@@ -90,6 +87,17 @@ impl CallGroup {
     /// Sends `SIGKILL` to every process in the group, including those that left the program's process group.
     pub fn kill(&self) -> Result<()> {
         self.write("cgroup.kill", "1", "kill the processes")
+    }
+
+    fn limit(&self, limits: &Limits) -> Result<()> {
+        let memory = limits.memory_mb.saturating_mul(1 << 20);
+        self.write("memory.max", &memory.to_string(), "set the memory limit")?;
+        // Absent when the kernel accounts no swap (cgroup.memory=noswap): then there is none to turn off.
+        match self.write("memory.swap.max", "0", "turn off swap") {
+            Err(SandboxError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+        self.write("pids.max", &limits.pids.to_string(), "set the process limit")
     }
 
     /// Writes an existing interface file; never creates one.
@@ -155,5 +163,18 @@ mod tests {
         assert!(matches!(error, SandboxError::NoCgroupKill(_)), "{error}");
         assert!(error.to_string().contains("5.14"), "{error}");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_group_without_swap_accounting_gets_its_memory_and_process_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["memory.max", "pids.max"] {
+            fs::write(dir.path().join(file), "").unwrap();
+        }
+        let group = CallGroup { path: dir.path().to_path_buf() };
+        group.limit(&Limits { memory_mb: 64, pids: 8, timeout_s: 5, cgroup: None }).unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("memory.max")).unwrap(), (64u64 << 20).to_string());
+        assert_eq!(fs::read_to_string(dir.path().join("pids.max")).unwrap(), "8");
+        assert!(!dir.path().join("memory.swap.max").exists());
     }
 }

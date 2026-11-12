@@ -767,3 +767,136 @@ async fn a_built_in_program_cannot_move_the_configuration_aside_at_the_full_leve
     let next = case.run(exec(&["cat", "note.txt"])).await;
     assert!(next.text.ends_with("hello\n"), "{}", next.text);
 }
+
+/// Where a test puts a path of the view that `ToolRunner::new` must refuse.
+enum Placed {
+    Workdir,
+    ReadOnly,
+    Tools,
+    Sessions,
+}
+
+/// The error of `ToolRunner::new` with `path` placed as `placed`.
+async fn refused(path: &Path, placed: Placed) -> String {
+    let layout = layout();
+    let mut config = config(&layout);
+    let mut sessions = layout.base.join("sessions");
+    match placed {
+        Placed::Workdir => config.workdir = path.to_path_buf(),
+        Placed::ReadOnly => config.ro_paths = vec![path.to_path_buf()],
+        Placed::Tools => config.sandbox.tools_dir = path.to_path_buf(),
+        Placed::Sessions => sessions = path.to_path_buf(),
+    }
+    let session = session_in(&sessions, &layout.work);
+    let error = ToolRunner::new(config, session, Arc::new(DenyAll)).await.err().expect("an error");
+    error.to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_path_where_the_sandbox_mounts_its_own_tmp_dev_or_proc_is_refused() {
+    let in_tmp = tempfile::Builder::new().prefix("dfh-runner-").tempdir_in("/tmp").unwrap();
+    let tmp = in_tmp.path().canonicalize().unwrap();
+    fs::create_dir(tmp.join("work")).unwrap();
+    let cases = [
+        (tmp.join("work"), Placed::Workdir),
+        ("/dev/shm".into(), Placed::ReadOnly),
+        ("/proc".into(), Placed::ReadOnly),
+        ("/dev".into(), Placed::ReadOnly),
+        ("/".into(), Placed::ReadOnly),
+        (tmp.join("tools"), Placed::Tools),
+    ];
+    for (path, placed) in cases {
+        let text = refused(&path, placed).await;
+        assert!(text.contains(&format!(" {} ", path.display())) && text.ends_with('.'), "{}: {text}", path.display());
+    }
+    let sessions = tmp.join("sessions");
+    let text = refused(&sessions, Placed::Sessions).await;
+    assert!(text.contains(sessions.to_str().unwrap()) && text.ends_with('.'), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_working_directory_inside_a_read_only_input_is_refused() {
+    let layout = layout();
+    let mut config = config(&layout);
+    config.ro_paths = vec![layout.base.clone()];
+    let session = session_in(&layout.base.join("sessions"), &layout.work);
+    let error = ToolRunner::new(config, session, Arc::new(DenyAll)).await.err().expect("an error");
+    let text = error.to_string();
+    assert!(text.contains(layout.work.to_str().unwrap()) && text.contains("read-only input"), "{text}");
+    assert!(text.ends_with('.') && text.matches(". ").count() == 0, "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_named_through_a_link_is_asked_about_ruled_and_logged_at_its_real_path() {
+    let approver = Answering::new(Answer::Once);
+    let case = case(approver.clone()).await;
+    let id = Path::new("/usr/bin/id").canonicalize().unwrap();
+    let rule = case.work.join("x");
+    fs::write(case.base.join("config/allow.toml"), format!("[always]\nprograms = [\"{}\"]\n", rule.display())).unwrap();
+    std::os::unix::fs::symlink(&id, &rule).unwrap();
+    let outcome = case.run(exec(&["./x", "-u"])).await;
+    assert!(outcome.text.starts_with("[t1 exit=0 "), "{}", outcome.text);
+    assert_eq!(approver.asked(), 1, "a rule for the link is not a rule for what it points to");
+    let question = approver.questions.lock().unwrap()[0].detail.clone();
+    assert_eq!(question["program"], id.to_str().unwrap());
+    let call = case.only(EntryType::ToolCall);
+    assert_eq!(call["program"]["path"], id.to_str().unwrap());
+    assert_eq!(call["program"]["sha256"], sha256_of(&id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_outside_every_executable_mount_is_an_error_result_and_is_never_read() {
+    let approver = Answering::new(Answer::Once);
+    let layout = layout();
+    let evidence = layout.base.join("evidence");
+    fs::create_dir(&evidence).unwrap();
+    fs::write(evidence.join("disk.dd"), "#!/bin/sh\necho ran\n").unwrap();
+    fs::set_permissions(evidence.join("disk.dd"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(layout.work.join("s.sh"), "#!/bin/sh\necho ran\n").unwrap();
+    fs::set_permissions(layout.work.join("s.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = config(&layout);
+    config.ro_paths = vec![evidence.clone()];
+    let session = session_in(&layout.base.join("sessions"), &layout.work);
+    let runner = ToolRunner::new(config, session.clone(), approver.clone()).await.unwrap();
+    let disk = evidence.join("disk.dd");
+    for (i, argv0) in [disk.to_str().unwrap(), "/proc/self/environ", "./s.sh"].into_iter().enumerate() {
+        let mut sink = |_: &[u8]| {};
+        let outcome = runner.run(exec(&[argv0]), None, &CancellationToken::new(), &mut sink).await.unwrap();
+        let expected = format!("[t{} error]\n`{argv0}` is not a program the sandbox can run; ", i + 1);
+        assert!(outcome.text.starts_with(&expected) && outcome.text.ends_with('.'), "{}", outcome.text);
+    }
+    assert_eq!(approver.asked(), 0);
+    let session = session.lock().unwrap();
+    let calls = session.entries().iter().filter(|e| e.ty == EntryType::ToolCall).map(|e| e.data.clone());
+    for call in calls {
+        assert_eq!(
+            (call["program"].clone(), call["policy"]["by"].clone()),
+            (Value::Null, json!("not_found")),
+            "{call}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_while_the_program_is_hashed_aborts_the_call() {
+    let approver = Arc::new(Pending::default());
+    let case = case(approver.clone()).await;
+    let big = case.base.join("tools/big");
+    fs::File::create(&big).unwrap().set_len(1 << 30).unwrap();
+    fs::set_permissions(&big, fs::Permissions::from_mode(0o755)).unwrap();
+    let cancel = CancellationToken::new();
+    let later = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        later.cancel();
+    });
+    let started = Instant::now();
+    let mut sink = |_: &[u8]| {};
+    let outcome = case.runner.run(exec(&["big"]), None, &cancel, &mut sink).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert_eq!(outcome.text, "[t1 aborted]");
+    assert!(approver.senders.lock().unwrap().is_empty(), "no question for a call that was aborted");
+    let call = case.only(EntryType::ToolCall);
+    assert_eq!((call["policy"]["outcome"].as_str(), call["program"].clone()), (Some("deny"), Value::Null));
+    assert_eq!(case.only(EntryType::ToolResult)["text"], "[t1 aborted]");
+}

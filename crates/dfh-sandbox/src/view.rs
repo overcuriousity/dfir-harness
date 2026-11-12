@@ -127,16 +127,66 @@ pub fn fixed_path(view: &FsView) -> Vec<PathBuf> {
     std::iter::once(view.tools_dir.clone()).chain(system).collect()
 }
 
+/// A program the sandbox can run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    /// Its path in the view, with no link on the way: what runs, what is asked about, ruled on and logged (D13).
+    pub path: PathBuf,
+    /// The same file on the host, which the harness hashes.
+    pub host: PathBuf,
+    /// Found in the tools directory, or lying there.
+    pub in_tools_dir: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unresolved {
+    /// No such program: a bare name not on [`fixed_path`], or a path with no file.
+    Missing,
+    /// A file that no mount of the view lets a call execute: the working directory, an input, `/proc`, or
+    /// anything the view does not show.
+    NotRunnable,
+}
+
 /// A bare name is looked up in [`fixed_path`]; a name with a slash is taken relative to the working directory.
-pub fn resolve_program(argv0: &str, view: &FsView) -> Option<PathBuf> {
+/// Either way the file is followed to its real path, which must lie in a mount of the view that allows execution
+/// (the tools directory or a system path); the program is that file, at the path the view shows it under.
+pub fn resolve_program(argv0: &str, view: &FsView) -> Result<Program, Unresolved> {
     if argv0.is_empty() {
-        return None;
+        return Err(Unresolved::Missing);
     }
-    if argv0.contains('/') {
-        let path: PathBuf = view.workdir.join(argv0).components().collect();
-        return path.is_file().then_some(path);
+    let (found, in_tools_dir) = if argv0.contains('/') {
+        (view.workdir.join(argv0).components().collect::<PathBuf>(), false)
+    } else {
+        let found = fixed_path(view)
+            .into_iter()
+            .map(|dir| dir.join(argv0))
+            .find(|path| is_executable(path))
+            .ok_or(Unresolved::Missing)?;
+        let in_tools_dir = found.starts_with(&view.tools_dir);
+        (found, in_tools_dir)
+    };
+    let host = fs::canonicalize(&found).map_err(|_| Unresolved::Missing)?;
+    if !host.is_file() {
+        return Err(Unresolved::Missing);
     }
-    fixed_path(view).into_iter().map(|dir| dir.join(argv0)).find(|path| is_executable(path))
+    let path = shown_executable(view, &host).ok_or(Unresolved::NotRunnable)?;
+    Ok(Program { in_tools_dir: in_tools_dir || path.starts_with(&view.tools_dir), path, host })
+}
+
+/// Where the view shows the host file `host` in a bind that allows execution and that no later mount covers, its
+/// own path first.
+fn shown_executable(view: &FsView, host: &Path) -> Option<PathBuf> {
+    let plan = plan_mounts(view, &CallKind::Analysis);
+    let topmost = |path: &Path| plan.iter().rposition(|mount| path.starts_with(&mount.target));
+    let shown = plan.iter().enumerate().filter_map(|(i, mount)| match &mount.source {
+        MountSource::Bind(source) if mount.exec => {
+            let rest = host.strip_prefix(source).ok()?;
+            let path = if rest.as_os_str().is_empty() { mount.target.clone() } else { mount.target.join(rest) };
+            (topmost(&path) == Some(i)).then_some(path)
+        }
+        _ => None,
+    });
+    shown.min_by_key(|path| path != host)
 }
 
 fn bind(path: &Path, read_only: bool, exec: bool) -> Mount {
@@ -390,32 +440,48 @@ mod tests {
     #[test]
     fn a_bare_name_resolves_through_the_fixed_path_tools_first() {
         let tools = tempfile::tempdir().unwrap();
-        executable(&tools.path().join("sh"));
-        let view =
-            FsView { tools_dir: tools.path().into(), system_paths: vec!["/usr".into(), "/bin".into()], ..view() };
-        assert_eq!(resolve_program("sh", &view), Some(tools.path().join("sh")));
+        let tools_dir = tools.path().canonicalize().unwrap();
+        executable(&tools_dir.join("sh"));
+        let view = FsView { tools_dir: tools_dir.clone(), system_paths: vec!["/usr".into(), "/bin".into()], ..view() };
+        let sh = resolve_program("sh", &view).unwrap();
+        assert_eq!((sh.path, sh.in_tools_dir), (tools_dir.join("sh"), true));
         let ls = resolve_program("ls", &view).unwrap();
-        assert!(fixed_path(&view).iter().any(|dir| ls == dir.join("ls")), "{}", ls.display());
+        assert_eq!(ls.path, ls.host);
+        assert!(!ls.in_tools_dir && ls.path.starts_with("/usr"), "{ls:?}");
     }
 
     #[test]
-    fn a_name_with_a_slash_resolves_relative_to_the_working_directory() {
+    fn a_name_with_a_slash_resolves_relative_to_the_working_directory_to_a_program_the_view_can_run() {
         let work = tempfile::tempdir().unwrap();
-        fs::create_dir(work.path().join("sub")).unwrap();
-        executable(&work.path().join("s.sh"));
-        executable(&work.path().join("sub/x"));
-        let view = FsView { workdir: work.path().into(), ..view() };
-        assert_eq!(resolve_program("./s.sh", &view), Some(work.path().join("s.sh")));
-        assert_eq!(resolve_program("sub/x", &view), Some(work.path().join("sub/x")));
-        assert_eq!(resolve_program("/usr/bin/env", &view), Some("/usr/bin/env".into()));
+        let work = work.path().canonicalize().unwrap();
+        executable(&work.join("s.sh"));
+        symlink("/usr/bin/env", work.join("env")).unwrap();
+        let view = FsView { workdir: work.clone(), ..view() };
+        let env = Path::new("/usr/bin/env").canonicalize().unwrap();
+        assert_eq!(resolve_program("./env", &view).map(|p| p.path), Ok(env.clone()));
+        assert_eq!(resolve_program("/usr/bin/env", &view).map(|p| p.path), Ok(env));
+        assert_eq!(resolve_program("./s.sh", &view), Err(Unresolved::NotRunnable));
+        assert_eq!(resolve_program("/proc/self/environ", &view), Err(Unresolved::NotRunnable));
     }
 
     #[test]
-    fn a_name_that_resolves_nowhere_is_none() {
+    fn a_program_in_a_linked_system_path_is_run_at_the_path_the_view_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        fs::create_dir(base.join("real")).unwrap();
+        executable(&base.join("real/prog"));
+        symlink("real", base.join("link")).unwrap();
+        let view = FsView { system_paths: vec![base.join("link")], ..view() };
+        let program = resolve_program(base.join("link/prog").to_str().unwrap(), &view).unwrap();
+        assert_eq!((program.path, program.host), (base.join("link/prog"), base.join("real/prog")));
+    }
+
+    #[test]
+    fn a_name_that_resolves_nowhere_is_missing() {
         let work = tempfile::tempdir().unwrap();
         let view = FsView { workdir: work.path().into(), ..view() };
-        assert_eq!(resolve_program("no-such-program-dfh", &view), None);
-        assert_eq!(resolve_program("./missing", &view), None);
-        assert_eq!(resolve_program("", &view), None);
+        for name in ["no-such-program-dfh", "./missing", "", "/usr"] {
+            assert_eq!(resolve_program(name, &view), Err(Unresolved::Missing), "{name}");
+        }
     }
 }

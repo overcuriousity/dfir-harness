@@ -13,5 +13,5 @@ pub use protocol::{
     Applied, CallKind, FsView, LevelRequest, Limits, NetEnforcement, NetworkRoute, TextEdit, ToolRequest, UidMode,
     WorkerReport, WorkerRequest,
 };
-pub use view::{Mount, MountSource, fixed_path, plan_mounts, resolve_program};
+pub use view::{Mount, MountSource, Program, Unresolved, fixed_path, plan_mounts, resolve_program};
 pub use worker::{WORKER_ARG, probe_command, worker_command, worker_main};

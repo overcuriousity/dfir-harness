@@ -8,7 +8,8 @@ use std::path::Path;
 use std::process::Command;
 
 use common::{
-    Dirs, free_port, host_python3, landlock_enforced, pong_proxy, run, run_command, sandbox_dirs, sandbox_dirs_in, skip,
+    Dirs, free_port, host_python3, landlock_enforced, pong_proxy, request, run, run_command, sandbox_dirs,
+    sandbox_dirs_in, skip,
 };
 use dfh_sandbox::{CallKind, NetEnforcement, NetworkRoute, WorkerReport, WorkerRequest, worker_command};
 
@@ -188,6 +189,31 @@ const TMP_ATTEMPTS: &str = r#"cat "$1/evidence"
 (echo x > "/tmp/dfh-test-$$") 2>/dev/null && echo host tmp written || echo host tmp not written
 rm -f "/tmp/dfh-test-$$"
 (echo x > "$TMPDIR/x") 2>/dev/null && echo tmpdir written || echo tmpdir not written"#;
+
+#[test]
+fn a_degraded_network_call_that_can_read_an_input_under_a_system_path_says_so() {
+    const NAME: &str = "a_degraded_network_call_that_can_read_an_input_under_a_system_path_says_so";
+    let Some(command) = denying(NAME, "userns") else { return };
+    if !landlock_enforced() {
+        return skip(NAME, "landlock");
+    }
+    let dirs = sandbox_dirs();
+    let system = dirs.root.path().canonicalize().unwrap().join("sys");
+    fs::create_dir_all(system.join("evidence")).unwrap();
+    fs::write(system.join("evidence/secret"), "secret\n").unwrap();
+    let mut view = dirs.view();
+    view.system_paths.push(system.clone());
+    view.ro_paths = vec![system.join("evidence")];
+    let route = NetworkRoute { proxy_socket: pong_proxy(dirs.root.path()), port: free_port() };
+    let call = WorkerRequest {
+        call: CallKind::Network(route),
+        ..request(view, &["cat", path(&system.join("evidence/secret"))])
+    };
+    let (out, report) = run_command(command, &call);
+    assert!(ran(&report), "{report:?}");
+    assert_eq!(text(out), "secret\n", "Landlock's rule on a system path covers what lies under it");
+    assert!(report.applied.missing.iter().any(|m| m == "inputs hidden from network calls"), "{report:?}");
+}
 
 #[test]
 fn a_degraded_analysis_call_reads_an_input_in_tmp_but_cannot_write_it() {

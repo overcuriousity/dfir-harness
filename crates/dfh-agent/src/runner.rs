@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use dfh_sandbox::cgroup::{self, CallGroup, Delegation};
 use dfh_sandbox::{
-    Applied, BuiltinResult, CallKind, FsView, LevelRequest, Limits, NetworkRoute, TextEdit, ToolRequest, WorkerReport,
-    WorkerRequest, probe_command, resolve_program, worker_command,
+    Applied, BuiltinResult, CallKind, FsView, LevelRequest, Limits, NetworkRoute, TextEdit, ToolRequest, Unresolved,
+    WorkerReport, WorkerRequest, probe_command, resolve_program, worker_command,
 };
 use dfh_session::{BlobWriter, EntryType, Session};
 use serde::{Deserialize, Serialize};
@@ -184,11 +184,22 @@ impl ToolRunner {
         if let Some(path) = masked.iter().find(|path| config.workdir.starts_with(path)) {
             return Err(AgentError::MaskedWorkdir { workdir: config.workdir.clone(), path: path.clone() });
         }
+        let outputs = real(&blobs, "stored outputs directory")?;
+        let shown = [(&config.workdir, "working directory"), (&config.sandbox.tools_dir, "tools directory")]
+            .into_iter()
+            .chain(config.ro_paths.iter().map(|path| (path, "read-only path")))
+            .chain([(&outputs, "stored outputs directory")]);
+        for (path, what) in shown {
+            outside_fresh_mounts(path, what)?;
+        }
+        if let Some(input) = config.ro_paths.iter().find(|input| config.workdir.starts_with(input)) {
+            return Err(AgentError::WorkdirInInput { workdir: config.workdir.clone(), input: input.clone() });
+        }
         let view = FsView {
             workdir: config.workdir.clone(),
             ro_paths: config.ro_paths.clone(),
             tools_dir: config.sandbox.tools_dir.clone(),
-            outputs_dir: Some(real(&blobs, "stored outputs directory")?),
+            outputs_dir: Some(outputs),
             system_paths: config.sandbox.system_paths.clone(),
             tmp_exec: config.sandbox.tmp_exec,
             masked,
@@ -244,9 +255,19 @@ impl ToolRunner {
             limits: self.limits(&call),
             policy: PolicyEntry { outcome: "allow", by: "default", reason: None },
         };
-        let prepared = match self.prepare(call, &mut entry).await {
+        let prepared = match self.prepare(call, &mut entry, cancel).await {
             Ok(prepared) => prepared,
-            Err((by, message)) => return self.not_run(entry, by, message, "error"),
+            Err(NotRun::Refused(by, message)) => return self.not_run(entry, by, message, "error"),
+            Err(NotRun::Aborted) => {
+                entry.policy = PolicyEntry {
+                    outcome: "deny",
+                    by: "withdrawn",
+                    reason: Some("The call was aborted before it ran.".into()),
+                };
+                self.append(EntryType::ToolCall, &entry)?;
+                let text = format!("[{} aborted]", entry.call);
+                return self.finish(entry.call, Finished { text, is_error: true, ..Finished::default() });
+            }
         };
         let decided = match &prepared.policy {
             Some(Decided::Deny { by, reason }) => Err((*by, reason.clone())),
@@ -311,12 +332,13 @@ impl ToolRunner {
         self.default_limits(asked.clamp(1, settings.max_timeout_s.max(1)))
     }
 
-    /// The worker request and the policy decision, or the `policy.by` and message of a call that cannot run.
+    /// The worker request and the policy decision, or why the call cannot run.
     async fn prepare(
         &self,
         call: ToolCall,
         entry: &mut ToolCallEntry,
-    ) -> std::result::Result<Prepared, (&'static str, String)> {
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Prepared, NotRun> {
         let rules = self.rules();
         let decide_for = |request: &PolicyRequest| {
             Some(Decided::from(decide(self.config.profile, self.config.network, &rules, request)))
@@ -347,21 +369,30 @@ impl ToolRunner {
             }
             ToolCall::Exec { argv, network, .. } => {
                 let Some(name) = argv.first().cloned() else {
-                    return Err(("invalid", "The argv list is empty; give the program as its first element.".into()));
+                    let message = "The argv list is empty; give the program as its first element.".into();
+                    return Err(NotRun::Refused("invalid", message));
                 };
-                let Some(program) = resolve_program(&name, &self.view) else {
-                    let message = if name.contains('/') {
-                        format!("No program `{name}` in the working directory.")
-                    } else {
-                        format!("No program named `{name}` on the sandbox PATH.")
+                let resolved = resolve_program(&name, &self.view).map_err(|unresolved| {
+                    let message = match unresolved {
+                        Unresolved::Missing if name.contains('/') => format!("No program `{name}` in the working directory."),
+                        Unresolved::Missing => format!("No program named `{name}` on the sandbox PATH."),
+                        Unresolved::NotRunnable => format!(
+                            "`{name}` is not a program the sandbox can run; run one from the tools directory or a system \
+                             path, or a script through its interpreter."
+                        ),
                     };
-                    return Err(("not_found", message));
-                };
-                let sha256 = hash_file(&program).await.map_err(|error| {
-                    ("not_found", format!("The program {} could not be read: {error}.", program.display()))
+                    NotRun::Refused("not_found", message)
                 })?;
+                let hashed = tokio::select! {
+                    hashed = hash_file(&resolved.host, cancel) => hashed,
+                    () = cancel.cancelled() => return Err(NotRun::Aborted),
+                };
+                let sha256 = hashed.map_err(|error| {
+                    let message = format!("The program {} could not be read: {error}.", resolved.path.display());
+                    NotRun::Refused("not_found", message)
+                })?;
+                let (program, in_tools_dir) = (resolved.path, resolved.in_tools_dir);
                 entry.program = Some(ProgramEntry { path: program.to_string_lossy().into_owned(), sha256 });
-                let in_tools_dir = program.starts_with(&self.view.tools_dir);
                 let request = PolicyRequest::Exec { name: &name, resolved: &program, in_tools_dir, network };
                 let policy = match decide(self.config.profile, self.config.network, &rules, &request) {
                     Decision::Ask => None,
@@ -817,11 +848,13 @@ impl ToolRunner {
     }
 }
 
-/// A delegation without a group for this call: the call ran under rlimits, and the record says so (R4).
+/// A delegation without a group for this call: the call ran under rlimits, and the record says so (R4), at the
+/// level that now applies.
 fn note_missing_group(applied: &mut Applied, delegated: bool, grouped: bool) {
     const CGROUP_MISSING: &str = "cgroup limits";
     if delegated && !grouped && applied.level != "off" && !applied.missing.iter().any(|m| m == CGROUP_MISSING) {
         applied.missing.push(CGROUP_MISSING.into());
+        applied.grade();
     }
 }
 
@@ -858,16 +891,14 @@ fn private_dir(path: &Path, what: &'static str) -> Result<()> {
     })
 }
 
-/// Creates an empty file where none is; an existing one is left as it is.
+/// Creates an empty file where none is; an existing one is left as it is and not opened, so that one the user may
+/// only read (a hardened allow file, a directory the administrator manages) is no reason to refuse to start.
 fn private_file(path: &Path, what: &'static str) -> Result<()> {
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-        .map(drop)
-        .map_err(|source| AgentError::Path { what, path: path.to_path_buf(), source })
+    match OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(source) => Err(AgentError::Path { what, path: path.to_path_buf(), source }),
+    }
 }
 
 /// The inputs and the masked paths that lie inside a path the view binds (the others are absent from every call),
@@ -1070,6 +1101,20 @@ fn same_layers(a: &Applied, b: &Applied) -> bool {
     layers(a) == layers(b)
 }
 
+/// Where every call gets a mount of the sandbox's own, which would cover a path of the view at or under it.
+const FRESH_MOUNTS: [&str; 4] = ["/tmp", "/dev/shm", "/dev", "/proc"];
+
+/// A path of the view must be one a call can see: not under a fresh mount of the sandbox, and not `/`.
+fn outside_fresh_mounts(path: &Path, what: &'static str) -> Result<()> {
+    if path == Path::new("/") {
+        return Err(AgentError::WholeFileSystem { what });
+    }
+    match FRESH_MOUNTS.into_iter().find(|fresh| path.starts_with(fresh)) {
+        Some(fresh) => Err(AgentError::FreshMount { what, path: path.to_path_buf(), fresh }),
+        None => Ok(()),
+    }
+}
+
 /// A path at its real place, with no link on the way: the worker refuses a view path through one.
 fn real(path: &Path, what: &'static str) -> Result<PathBuf> {
     fs::canonicalize(path).map_err(|source| AgentError::Path { what, path: path.to_path_buf(), source })
@@ -1109,13 +1154,17 @@ async fn probe(exe: &Path, view: &FsView) -> Result<Applied> {
     }
 }
 
-async fn hash_file(path: &Path) -> io::Result<String> {
-    let path = path.to_path_buf();
+/// Stops reading once `cancel` fires, so that an aborted call leaves no hashing behind.
+async fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<String> {
+    let (path, cancel) = (path.to_path_buf(), cancel.clone());
     tokio::task::spawn_blocking(move || {
         let mut file = fs::File::open(path)?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; CHUNK];
         loop {
+            if cancel.is_cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
             let n = io::Read::read(&mut file, &mut buf)?;
             if n == 0 {
                 return Ok(hex::encode(hasher.finalize()));
@@ -1222,6 +1271,12 @@ impl Sink<'_> {
     }
 }
 
+/// Why a call does not run: refused with its `policy.by` and message, or aborted before it started.
+enum NotRun {
+    Refused(&'static str, String),
+    Aborted,
+}
+
 /// What the policy decided without a question.
 enum Decided {
     Allow { by: &'static str },
@@ -1248,7 +1303,7 @@ struct Prepared {
 
 struct ExecQuestion {
     subject: String,
-    /// What `allow.toml` remembers: the name, or the resolved path of a program named by path or in the tools
+    /// What `allow.toml` remembers: the name, or the real path of a program named by path or in the tools
     /// directory.
     rule: String,
     detail: Value,
@@ -1314,6 +1369,29 @@ mod tests {
         let mut off = Applied { level: "off".into(), ..Applied::default() };
         note_missing_group(&mut off, true, false);
         assert!(off.missing.is_empty());
+    }
+
+    #[test]
+    fn a_full_call_without_its_expected_group_is_graded_degraded_and_says_why() {
+        let full = Applied {
+            level: "full".into(),
+            userns: true,
+            mountns: true,
+            pidns: true,
+            netns: true,
+            ipcns: true,
+            utsns: true,
+            landlock_abi: Some(6),
+            seccomp: true,
+            rlimits: true,
+            ..Applied::default()
+        };
+        let mut applied = full.clone();
+        note_missing_group(&mut applied, true, false);
+        assert_eq!((applied.level.as_str(), applied.summary()), ("degraded", "degraded: no cgroup limits".into()));
+        let mut grouped = Applied { cgroup: true, ..full };
+        note_missing_group(&mut grouped, true, true);
+        assert_eq!(grouped.level, "full");
     }
 
     #[test]

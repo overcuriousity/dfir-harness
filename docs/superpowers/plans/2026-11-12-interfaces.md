@@ -328,7 +328,11 @@ pub struct Applied {
     pub net: NetEnforcement,           // None_ | Namespace | LandlockPort | ProxyEnvOnly
     pub missing: Vec<String>,          // one phrase per layer not applied, for the user
 }
-impl Applied { pub fn summary(&self) -> String; }                    // e.g. "full", "degraded: no user namespace"
+impl Applied {
+    pub fn summary(&self) -> String;                                 // e.g. "full", "degraded: no user namespace"
+    pub fn grade(&mut self);                                         // "full" only with every layer and nothing
+}                                                                    // missing; "off" stays; called again by whoever
+                                                                     // adds a phrase after the worker graded
 
 pub struct WorkerReport {              // the last line of the worker's stderr
     pub applied: Applied, pub exit: Option<i32>, pub signal: Option<i32>, pub timed_out: bool,
@@ -347,7 +351,13 @@ pub enum BuiltinResult {               // stdout of read / write / edit / hash_t
 }
 
 pub fn fixed_path(view: &FsView) -> Vec<PathBuf>;                    // tools dir, then system bin dirs
-pub fn resolve_program(argv0: &str, view: &FsView) -> Option<PathBuf>;
+pub fn resolve_program(argv0: &str, view: &FsView) -> Result<Program, Unresolved>;
+pub struct Program { pub path: PathBuf,                              // canonical, as the view shows it: what runs,
+                     pub host: PathBuf,                              // is asked about, ruled on and logged (D13);
+                     pub in_tools_dir: bool }                        // host: the same file, hashed by the harness
+pub enum Unresolved { Missing,                                       // no such name on fixed_path / no file there
+                      NotRunnable }                                  // its real path lies in no executable bind of
+                                                                     // the view (tools dir, system paths)
 pub struct Mount { pub source: MountSource, pub target: PathBuf, pub read_only: bool, pub exec: bool }
 pub fn plan_mounts(view: &FsView, call: &CallKind) -> Vec<Mount>;    // the table of spec 5.2, pure; every directory
                                                                      // between a writable bind and a mount inside
@@ -521,11 +531,16 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
   denied call: `[t12 denied]`; a call that cannot run (no such program, `reject`): `[t12 error]`; an aborted one:
   `[t12 aborted]`.
 - `new` canonicalises the working directory, the `--ro` paths and the tools directory (created if absent); a missing
-  one is an error naming it. It makes the harness process non-dumpable, runs the probe once with the session's view
+  one is an error naming it. It refuses, in one sentence naming the path, a working directory, `--ro` path, tools
+  directory or stored outputs directory that is `/` or lies at or under `/tmp`, `/dev/shm`, `/dev` or `/proc` (the
+  sandbox's own mounts would cover it), and a working directory at or inside a `--ro` path. It makes the harness process non-dumpable, runs the probe once with the session's view
   and calls `cgroup::detect()` once. A call group that cannot be made leaves that call under rlimits, and its
-  `applied.missing` names `cgroup limits`; with a delegation the expected `cgroup` is true, so the difference shows.
+  `applied.missing` names `cgroup limits` and the report is graded again (`Applied::grade`); with a delegation the
+  expected `cgroup` is true, so the difference shows. A kernel without `memory.swap.max` (no swap accounting) gets
+  no swap limit and nothing more is recorded.
 - `new` creates every hidden directory (0700), the allow file's directory, the allow file and its `.lock` (0600)
-  where they are missing, so that each mask has a real target, and refuses a hidden path that is or holds the
+  where they are missing (`create_new`; an existing one is never opened for writing), so that each mask has a real
+  target, and refuses a hidden path that is or holds the
   working directory. It records device and inode of every `--ro` path, every masked path a path of the view shows,
   and every directory above one of them up to the innermost path of the view that holds it. A call does not run
   (`[t12 error]` naming the path) when one of them has become a link, gone, changed kind or become another file
@@ -533,6 +548,11 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
   flat level cannot. `AllowFile::open` keeps the allow file's directory open, so a directory swapped in later is
   never read or written as the user's rules.
 - An approver whose `can_answer()` is false makes a denial `no_approver`, for programs and connections alike.
+- `exec` resolves its program with `resolve_program`; `Unresolved::NotRunnable` is an `[t12 error]` result
+  (`policy.by` `not_found`): "`<argv0>` is not a program the sandbox can run; …", with nothing read. The question,
+  the rule remembered for a path or tools-directory program, `program.path` and the worker's `program` are the
+  canonical `Program::path`. The hash races the call's cancellation: an abort while hashing is `[t12 aborted]`
+  (`policy` deny, `by` `withdrawn`) and stops the hashing.
 - The `tool_call` entry's `sandbox` is the probe's `Applied` (`cgroup` set when a subtree is delegated; at the level
   `off`, the `off` report); `null` for a call that does not run. The comparison behind `sandbox_change` ignores
   `net` and `missing`, which depend on the call.

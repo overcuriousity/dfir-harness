@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Dirs, request, run, run_command, sandbox_dirs, sandbox_dirs_in, sh, skip, userns_available};
-use dfh_sandbox::{CallKind, FsView, NetworkRoute, UidMode, WORKER_ARG, fixed_path};
+use dfh_sandbox::{CallKind, FsView, NetworkRoute, ToolRequest, UidMode, WORKER_ARG, fixed_path};
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 
 const USERNS: &str = "user namespaces";
@@ -103,7 +103,10 @@ fn a_read_only_input_cannot_be_written_through_a_nested_mount() {
 fn a_program_in_the_working_directory_cannot_be_executed() {
     let Some(dirs) = dirs("a_program_in_the_working_directory_cannot_be_executed") else { return };
     fs::copy("/usr/bin/true", dirs.work.join("true")).unwrap();
-    let (out, report) = run(&dirs.exec(&["./true"]));
+    // The harness resolves no program there; the sandbox refuses it all the same.
+    let mut request = dirs.exec(&["true"]);
+    request.tool = ToolRequest::Exec { program: dirs.work.join("true"), argv: vec!["./true".into()] };
+    let (out, report) = run(&request);
     let out = String::from_utf8_lossy(&out);
     assert!(out.contains("Permission denied"), "{out}");
     assert_eq!(report.exit, Some(126), "{report:?}");

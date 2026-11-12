@@ -275,3 +275,47 @@ fn a_worker_argument_that_is_not_utf8_fails_without_a_panic() {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
+
+#[test]
+fn an_allow_file_and_lock_the_user_cannot_write_do_not_stop_the_harness() {
+    const NAME: &str = "an_allow_file_and_lock_the_user_cannot_write_do_not_stop_the_harness";
+    let setpriv = Path::new("/usr/bin/setpriv");
+    if host_uid() != "0" || !setpriv.exists() {
+        let line = format!("SKIPPED {NAME}: root and setpriv, to run the harness as another user\n");
+        return eprint!("{line}");
+    }
+    use std::os::unix::fs::{PermissionsExt, chown};
+    let env = Env::new();
+    let nobody = Some(65534);
+    std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
+    for dir in [env.config.as_path(), env.work.path()] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    chown(env.data.path(), nobody, nobody).unwrap();
+    // A configuration directory the administrator manages, with an allow file the user hardened to 0400.
+    env.allow(&["id"]);
+    let allow = env.harness_config_dir().join("allow.toml");
+    let lock = env.harness_config_dir().join("allow.toml.lock");
+    std::fs::write(&lock, "").unwrap();
+    chown(&allow, nobody, nobody).unwrap();
+    std::fs::set_permissions(&allow, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::set_permissions(env.harness_config_dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = Command::new(setpriv);
+    command
+        .args(["--reuid", "65534", "--regid", "65534", "--clear-groups", BIN, "run-tool"])
+        .current_dir(env.work.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("XDG_DATA_HOME", env.data.path())
+        .env("XDG_CONFIG_HOME", &env.config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(br#"{"tool":"read","path":"note.txt"}"#).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.starts_with("[t1 ok]\nhello"), "{stdout}\n{stderr}");
+    assert_eq!(std::fs::metadata(&allow).unwrap().permissions().mode() & 0o777, 0o400);
+}

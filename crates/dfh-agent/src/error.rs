@@ -17,6 +17,12 @@ pub enum AgentError {
     Path { what: &'static str, path: PathBuf, source: std::io::Error },
     #[error("The working directory {} lies inside {}, which holds files of the harness that no call may see; work in another directory.", workdir.display(), path.display())]
     MaskedWorkdir { workdir: PathBuf, path: PathBuf },
+    #[error("The {what} {} lies in {fresh}, which every call gets fresh from the sandbox, so no call would see it; use a directory elsewhere.", path.display())]
+    FreshMount { what: &'static str, path: PathBuf, fresh: &'static str },
+    #[error("The {what} / is the whole file system, which no call may see as one path; name a directory instead.")]
+    WholeFileSystem { what: &'static str },
+    #[error("The working directory {} lies inside the read-only input {}, where it would make the evidence writable; work in another directory.", workdir.display(), input.display())]
+    WorkdirInInput { workdir: PathBuf, input: PathBuf },
     #[error("The startup probe of the sandbox failed: {}.", sentence_tail(.0.clone()))]
     Probe(String),
     #[error("The session log could not be written: {}.", sentence_tail(.0.to_string()))]

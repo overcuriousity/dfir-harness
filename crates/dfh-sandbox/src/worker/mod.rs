@@ -203,12 +203,10 @@ fn settle(report: Option<WorkerReport>, status: ExitStatus, stage: &'static str,
     }
 }
 
-/// "full" only with every layer applied and nothing missing: a stage's fallback report, for a call that ended
-/// before init said what it applied, names nothing missing and must not read as full.
+/// [`Applied::grade`]: a stage's fallback report, for a call that ended before init said what it applied, names
+/// nothing missing and must not read as full.
 fn grade(applied: &mut Applied) {
-    let namespaces = applied.userns && applied.mountns && applied.pidns && applied.netns && applied.ipcns;
-    let layers = namespaces && applied.utsns && applied.landlock_abi.is_some() && applied.seccomp && applied.rlimits;
-    applied.level = if layers && applied.missing.is_empty() { FULL } else { DEGRADED }.into();
+    applied.grade();
 }
 
 /// The report of a call whose sandbox could not be set up. A refused namespace step reports nothing applied and
