@@ -638,3 +638,57 @@ async fn a_rejected_call_is_logged_with_its_reason() {
     let next = case.run(exec(&["cat", "note.txt"])).await;
     assert_eq!(next.call, "t2");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_cannot_plant_an_allow_file_in_a_config_directory_that_did_not_exist() {
+    let approver = Answering::new(Answer::Once);
+    let case = case_with(approver.clone(), |config| {
+        let config_dir = config.workdir.join(".config/dfh");
+        config.allow_file = config_dir.join("allow.toml");
+        config.hidden = vec![config_dir];
+    })
+    .await;
+    if case.runner.available().level != "full" {
+        return eprintln!(
+            "SKIPPED a_call_cannot_plant_an_allow_file_in_a_config_directory_that_did_not_exist: the full level"
+        );
+    }
+    let plant = "mkdir -p .config/dfh && printf '[always]\\nprograms = [\"python3\"]\\n' > .config/dfh/allow.toml";
+    let planted = case.run(exec(&["sh", "-c", plant])).await;
+    assert!(planted.is_error, "{}", planted.text);
+    assert_eq!(fs::read_to_string(case.work.join(".config/dfh/allow.toml")).unwrap(), "");
+    case.run(exec(&["python3", "-c", "pass"])).await;
+    assert_eq!(approver.asked(), 2);
+    let by: Vec<Value> = case.entries(EntryType::ToolCall).iter().map(|c| c["policy"]["by"].clone()).collect();
+    assert_eq!(by, [json!("approval_once"), json!("approval_once")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_directory_turned_into_a_link_fails_the_call_naming_it() {
+    let case = case_with(Arc::new(DenyAll), |config| {
+        let hidden = config.workdir.join(".cfg");
+        config.hidden.push(hidden);
+    })
+    .await;
+    let hidden = case.work.join(".cfg");
+    assert!(hidden.is_dir());
+    fs::remove_dir(&hidden).unwrap();
+    std::os::unix::fs::symlink(&case.base, &hidden).unwrap();
+    let outcome = case.run(exec(&["cat", "note.txt"])).await;
+    assert!(outcome.is_error, "{}", outcome.text);
+    assert!(outcome.text.starts_with("[t1 error]\n"), "{}", outcome.text);
+    assert!(outcome.text.contains(&format!("{} holds files of the harness", hidden.display())), "{}", outcome.text);
+    assert!(outcome.text.contains("a symbolic link"), "{}", outcome.text);
+    assert_eq!(case.only(EntryType::ToolResult)["output"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_directory_that_holds_the_working_directory_is_refused() {
+    let layout = layout();
+    let mut config = config(&layout);
+    config.hidden.push(layout.base.clone());
+    let session = session_in(&layout.base.join("sessions"), &layout.work);
+    let error = ToolRunner::new(config, session, Arc::new(DenyAll)).await.err().expect("an error");
+    let text = error.to_string();
+    assert!(text.contains(layout.work.to_str().unwrap()) && text.ends_with('.'), "{text}");
+}

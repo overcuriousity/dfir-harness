@@ -1,10 +1,10 @@
 //! One tool call, start to end: policy, approvals, a sandboxed worker and the session entries (spec 5 to 7).
 
 use std::collections::BTreeMap;
-use std::fs::{self, Permissions};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -147,6 +147,8 @@ pub struct ToolRunner {
     /// What a call is expected to run under: the probe's layers, or nothing at the level `off`.
     expected: Applied,
     delegation: Option<Delegation>,
+    /// The masked paths a path of the view shows, and whether each is a directory, checked before every call.
+    shown_masks: Vec<(PathBuf, bool)>,
     ids: Ids,
     /// Where each network call gets the private directory of its proxy socket; `None` when no candidate lies
     /// outside what a call may write.
@@ -174,10 +176,12 @@ impl ToolRunner {
             let session = lock(&session);
             (session.dir().to_path_buf(), session.blobs_dir())
         };
-        let mut masked: Vec<PathBuf> =
-            [session_dir, config.allow_file.clone()].iter().chain(&config.hidden).map(|path| planned(path)).collect();
+        let mut masked = harness_files(&config, session_dir)?;
         masked.sort();
         masked.dedup();
+        if let Some(path) = masked.iter().find(|path| config.workdir.starts_with(path)) {
+            return Err(AgentError::MaskedWorkdir { workdir: config.workdir.clone(), path: path.clone() });
+        }
         let view = FsView {
             workdir: config.workdir.clone(),
             ro_paths: config.ro_paths.clone(),
@@ -197,9 +201,22 @@ impl ToolRunner {
             LevelRequest::Auto => cgroup::detect(),
         };
         let runtime_dir = runtime_dir(&view);
+        let shown_masks = shown_masks(&view);
         let allow = AllowFile::open(&config.allow_file, &config.workdir);
         let ids = Ids { session: session.clone(), issued: Arc::new(Mutex::new(Issued::default())) };
-        Ok(ToolRunner { config, view, session, approver, allow, available, expected, delegation, ids, runtime_dir })
+        Ok(ToolRunner {
+            config,
+            view,
+            session,
+            approver,
+            allow,
+            available,
+            expected,
+            delegation,
+            shown_masks,
+            ids,
+            runtime_dir,
+        })
     }
 
     /// The layers the startup probe found.
@@ -241,7 +258,8 @@ impl ToolRunner {
         };
         let group = self.call_group(&id, &entry.limits);
         let mut expected = self.expected.clone();
-        expected.cgroup = group.is_some();
+        // A delegated subtree promises a call group; a call that got none differs from what was expected (R4).
+        expected.cgroup = self.delegation.is_some();
         entry.policy = PolicyEntry { outcome: "allow", by, reason: None };
         entry.sandbox = Some(expected.clone());
         let limits = Limits {
@@ -491,6 +509,11 @@ impl ToolRunner {
         on_output: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<ToolOutcome> {
         let exec = matches!(run.request, ToolRequest::Exec { .. });
+        if let Some(message) = self.masks_changed() {
+            let text = format!("[{} error]\n{message}", run.id);
+            return self.finish(run.id, Finished { text, is_error: true, ..Finished::default() });
+        }
+        let writer = lock(&self.session).blob_writer()?;
         let call_cancel = cancel.child_token();
         let failure = Failure::default();
         let mut network = None;
@@ -517,7 +540,6 @@ impl ToolRunner {
             env: self.config.sandbox.env.clone(),
         };
         let started = Instant::now();
-        let writer = lock(&self.session).blob_writer()?;
         let mut sink = Sink {
             writer,
             stored: 0,
@@ -536,6 +558,7 @@ impl ToolRunner {
             proxy.stop().await;
             drop(dir);
         }
+        let grouped = run.group.is_some();
         drop(run.group);
         failure.check()?;
         let Sink { writer, stored, tail, answer, .. } = sink;
@@ -573,9 +596,11 @@ impl ToolRunner {
                 } else {
                     builtin_text(&mut finished, id, answer.as_deref().unwrap_or_default(), &request.tool);
                 }
-                let differs = !same_layers(&run.expected, &report.applied);
-                finished.change = differs.then(|| (run.expected.summary(), report.applied.summary()));
-                finished.applied = Some(report.applied);
+                let mut applied = report.applied;
+                note_missing_group(&mut applied, self.delegation.is_some(), grouped);
+                let differs = !same_layers(&run.expected, &applied);
+                finished.change = differs.then(|| (run.expected.summary(), applied.summary()));
+                finished.applied = Some(applied);
             }
         }
         self.finish(run.id, finished)
@@ -789,6 +814,98 @@ impl ToolRunner {
     fn append(&self, ty: EntryType, data: &impl Serialize) -> Result<()> {
         append_to(&self.session, ty, data)
     }
+
+    /// A masked path that a call turned into a link, removed or replaced with another kind of file: its mask
+    /// would be skipped or refused, so the call does not run.
+    fn masks_changed(&self) -> Option<String> {
+        self.shown_masks.iter().find_map(|(path, dir)| {
+            let now = match fs::symlink_metadata(path) {
+                Err(_) => "missing",
+                Ok(meta) if meta.file_type().is_symlink() => "a symbolic link",
+                Ok(_) if fs::canonicalize(path).ok().as_deref() != Some(path.as_path()) => "behind a symbolic link",
+                Ok(meta) if meta.is_dir() != *dir => {
+                    if meta.is_dir() {
+                        "a directory"
+                    } else {
+                        "not a directory"
+                    }
+                }
+                Ok(_) => return None,
+            };
+            Some(format!(
+                "{} holds files of the harness that no call may see, but it is now {now}; restore it before the next \
+                 call.",
+                path.display()
+            ))
+        })
+    }
+}
+
+/// A delegation without a group for this call: the call ran under rlimits, and the record says so (R4).
+fn note_missing_group(applied: &mut Applied, delegated: bool, grouped: bool) {
+    const CGROUP_MISSING: &str = "cgroup limits";
+    if delegated && !grouped && applied.level != "off" && !applied.missing.iter().any(|m| m == CGROUP_MISSING) {
+        applied.missing.push(CGROUP_MISSING.into());
+    }
+}
+
+/// The paths every call must not see: the session's directory, the allow file and its lock, and the hidden
+/// directories. Each is created first where it is missing, so that its mask has a real target: the worker skips
+/// a mask whose target does not exist, and a call could then create it (an allow file of its own) or plant a link
+/// there that fails every later call.
+fn harness_files(config: &RunnerConfig, session_dir: PathBuf) -> Result<Vec<PathBuf>> {
+    let mut masked = vec![real(&session_dir, "session directory")?];
+    for dir in &config.hidden {
+        private_dir(dir, "hidden directory")?;
+        masked.push(real(dir, "hidden directory")?);
+    }
+    let allow = &config.allow_file;
+    if let Some(parent) = allow.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        private_dir(parent, "directory of the allow file")?;
+    }
+    private_file(allow, "allow file")?;
+    let allow = real(allow, "allow file")?;
+    // `AllowFile::add` locks beside the file a link points to.
+    let mut lock = allow.clone().into_os_string();
+    lock.push(".lock");
+    let lock = PathBuf::from(lock);
+    private_file(&lock, "lock of the allow file")?;
+    masked.extend([allow, lock]);
+    Ok(masked)
+}
+
+fn private_dir(path: &Path, what: &'static str) -> Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path).map_err(|source| AgentError::Path {
+        what,
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Creates an empty file where none is; an existing one is left as it is.
+fn private_file(path: &Path, what: &'static str) -> Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .map(drop)
+        .map_err(|source| AgentError::Path { what, path: path.to_path_buf(), source })
+}
+
+/// The masked paths that lie inside a path the view binds; the others are absent from every call anyway.
+fn shown_masks(view: &FsView) -> Vec<(PathBuf, bool)> {
+    let bound: Vec<&PathBuf> = std::iter::once(&view.workdir)
+        .chain(&view.ro_paths)
+        .chain([&view.tools_dir])
+        .chain(&view.system_paths)
+        .collect();
+    view.masked
+        .iter()
+        .filter(|path| bound.iter().any(|root| path.starts_with(root)))
+        .map(|path| (path.clone(), path.is_dir()))
+        .collect()
 }
 
 /// The header and body of an `exec` result (I6): `[t12 exit=0 2.1s]`, `[t12 signal=9 0.3s]` or `[t12 timeout
@@ -892,18 +1009,6 @@ fn same_layers(a: &Applied, b: &Applied) -> bool {
 /// A path at its real place, with no link on the way: the worker refuses a view path through one.
 fn real(path: &Path, what: &'static str) -> Result<PathBuf> {
     fs::canonicalize(path).map_err(|source| AgentError::Path { what, path: path.to_path_buf(), source })
-}
-
-/// The real place of a path that may not exist yet: its nearest existing ancestor made real, the rest as given.
-fn planned(path: &Path) -> PathBuf {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    for ancestor in absolute.ancestors() {
-        if let Ok(real) = fs::canonicalize(ancestor) {
-            let rest = absolute.strip_prefix(ancestor).unwrap_or(Path::new(""));
-            return real.join(rest);
-        }
-    }
-    absolute
 }
 
 /// `$XDG_RUNTIME_DIR`, else the temporary directory, whichever lies outside every directory a call may write.
@@ -1123,4 +1228,36 @@ fn line(body: &mut String, text: &str) {
         body.push('\n');
     }
     body.push_str(text);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_delegated_call_without_a_group_names_the_missing_cgroup_limits_once() {
+        let full = Applied { level: "full".into(), ..Applied::default() };
+        let mut applied = full.clone();
+        note_missing_group(&mut applied, true, false);
+        note_missing_group(&mut applied, true, false);
+        assert_eq!(applied.missing, ["cgroup limits"]);
+        for (delegated, grouped) in [(false, false), (true, true)] {
+            let mut applied = full.clone();
+            note_missing_group(&mut applied, delegated, grouped);
+            assert!(applied.missing.is_empty(), "{delegated} {grouped}");
+        }
+        let mut off = Applied { level: "off".into(), ..Applied::default() };
+        note_missing_group(&mut off, true, false);
+        assert!(off.missing.is_empty());
+    }
+
+    #[test]
+    fn a_call_group_that_was_expected_but_not_made_is_a_difference() {
+        let expected = Applied { level: "full".into(), cgroup: true, ..Applied::default() };
+        let mut applied = Applied { cgroup: false, ..expected.clone() };
+        note_missing_group(&mut applied, true, false);
+        assert!(!same_layers(&expected, &applied));
+        assert!(same_layers(&expected, &Applied { missing: vec!["x".into()], ..expected.clone() }));
+    }
 }

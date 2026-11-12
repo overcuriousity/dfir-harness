@@ -15,6 +15,8 @@ pub enum AgentError {
     ProxyListen { path: PathBuf, source: std::io::Error },
     #[error("The {what} {} cannot be used: {}.", path.display(), sentence_tail(source.to_string()))]
     Path { what: &'static str, path: PathBuf, source: std::io::Error },
+    #[error("The working directory {} lies inside {}, which holds files of the harness that no call may see; work in another directory.", workdir.display(), path.display())]
+    MaskedWorkdir { workdir: PathBuf, path: PathBuf },
     #[error("The startup probe of the sandbox failed: {}.", sentence_tail(.0.clone()))]
     Probe(String),
     #[error("The session log could not be written: {}.", sentence_tail(.0.to_string()))]

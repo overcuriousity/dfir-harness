@@ -515,8 +515,14 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
   `[t12 aborted]`.
 - `new` canonicalises the working directory, the `--ro` paths and the tools directory (created if absent); a missing
   one is an error naming it. It makes the harness process non-dumpable, runs the probe once with the session's view
-  and calls `cgroup::detect()` once. A call group that cannot be made leaves that call under rlimits.
-- The `tool_call` entry's `sandbox` is the probe's `Applied` (`cgroup` set when the call got a group; at the level
+  and calls `cgroup::detect()` once. A call group that cannot be made leaves that call under rlimits, and its
+  `applied.missing` names `cgroup limits`; with a delegation the expected `cgroup` is true, so the difference shows.
+- `new` creates every hidden directory (0700), the allow file's directory, the allow file and its `.lock` (0600)
+  where they are missing, so that each mask has a real target, and refuses a hidden path that is or holds the
+  working directory. A call whose shown masked path has become a link, gone or changed kind does not run
+  (`[t12 error]` naming the path).
+- An approver whose `can_answer()` is false makes a denial `no_approver`, for programs and connections alike.
+- The `tool_call` entry's `sandbox` is the probe's `Applied` (`cgroup` set when a subtree is delegated; at the level
   `off`, the `off` report); `null` for a call that does not run. The comparison behind `sandbox_change` ignores
   `net` and `missing`, which depend on the call.
 - `run` writes the `tool_call` entry before the worker starts and the `tool_result` entry before it returns.

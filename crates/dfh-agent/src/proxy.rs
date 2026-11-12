@@ -527,7 +527,9 @@ async fn ask(shared: &Shared, target: &Target, addresses: &[SocketAddr]) -> std:
         }
         return Ok(by);
     }
+    let nobody = matches!(asked, Asked::Answered(Answer::Deny { .. })) && !config.approver.can_answer();
     let reason = match &asked {
+        _ if nobody => format!("Nobody can answer the question about the connection to {subject}, so it was denied."),
         Asked::Answered(Answer::Deny { note: Some(note) }) => {
             format!("The investigator denied the connection to {subject}: {}", note.trim().replace(['\r', '\n'], " "))
         }
@@ -538,7 +540,8 @@ async fn ask(shared: &Shared, target: &Target, addresses: &[SocketAddr]) -> std:
         Asked::Withdrawn => format!("The question about the connection to {subject} was withdrawn."),
         _ => format!("The investigator denied the connection to {subject}."),
     };
-    Err(Refusal::forbidden(asked.denied_by().unwrap_or("denied"), reason))
+    let by = if nobody { "no_approver" } else { asked.denied_by().unwrap_or("denied") };
+    Err(Refusal::forbidden(by, reason))
 }
 
 /// The user's allow stands even when it cannot be written down; the failure is a warning.

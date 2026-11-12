@@ -335,7 +335,7 @@ async fn a_denied_connection_answers_403_and_never_reaches_the_origin() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(origin.connections(), 0);
     let record = &harness.net_records(1).await[0];
-    assert_eq!((record.decision, record.by, record.bytes_up, record.bytes_down), ("deny", "denied", 0, 0));
+    assert_eq!((record.decision, record.by, record.bytes_up, record.bytes_down), ("deny", "no_approver", 0, 0));
     harness.stop().await;
 }
 
