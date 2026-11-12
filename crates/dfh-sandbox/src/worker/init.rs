@@ -13,6 +13,7 @@ use nix::sys::statvfs::{FsFlags, statvfs};
 use nix::unistd::{chdir, pivot_root};
 
 use super::namespaces::write_id_maps;
+use super::netlink::loopback_up;
 use super::{Proof, exit_code};
 use crate::error::{Result, io, sys};
 
@@ -27,13 +28,17 @@ pub(super) fn run(proof: Proof, uid: u32, gid: u32) -> Result<ExitCode> {
     set_pdeathsig(Signal::SIGKILL).map_err(sys("ask to die with its parent"))?;
     mount(None::<&str>, "/", None::<&str>, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None::<&str>)
         .map_err(sys("make the mounts private"))?;
+    if matches!(proof, Proof::Loopback | Proof::NetDev) {
+        loopback_up()?;
+    }
     build_root(Path::new(NEW_ROOT))?;
     switch_root(Path::new(NEW_ROOT))?;
     unshare(CloneFlags::CLONE_NEWUSER).map_err(sys("enter the nested user namespace"))?;
     write_id_maps(&format!("{uid} 0 1"), &format!("{gid} 0 1"))?;
     drop_capabilities()?;
     for (program, args) in proof.programs() {
-        let status = Command::new(program).args(*args).status().map_err(io(format!("run {program}")))?;
+        let program = resolve(program);
+        let status = Command::new(&program).args(*args).status().map_err(io(format!("run {}", program.display())))?;
         if !status.success() {
             return Ok(exit_code(status));
         }
@@ -108,4 +113,16 @@ fn drop_capabilities() -> Result<()> {
 
 fn create_dir(path: &Path) -> Result<()> {
     fs::create_dir(path).map_err(io(format!("create {}", path.display())))
+}
+
+/// A bare name is looked up in the sandbox's /usr/bin and /usr/local/bin, which the host's python3 may live in.
+fn resolve(program: &str) -> PathBuf {
+    if program.starts_with('/') {
+        return PathBuf::from(program);
+    }
+    ["/usr/bin", "/usr/local/bin"]
+        .iter()
+        .map(|dir| Path::new(dir).join(program))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| PathBuf::from(program))
 }

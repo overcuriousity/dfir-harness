@@ -3,6 +3,7 @@
 mod init;
 mod launcher;
 mod namespaces;
+mod netlink;
 
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -15,11 +16,23 @@ pub const WORKER_ARG: &str = "__worker";
 /// Exit status of a stage whose own setup failed, as opposed to the program's.
 const SETUP_FAILED: u8 = 125;
 
+/// Binds 127.0.0.1, connects to itself, sends one byte and prints what arrives.
+const LOOPBACK_SCRIPT: &str = "import socket\n\
+s = socket.socket()\n\
+s.bind(('127.0.0.1', 0))\n\
+s.listen(1)\n\
+c = socket.create_connection(s.getsockname())\n\
+a, _ = s.accept()\n\
+c.sendall(b'x')\n\
+print(a.recv(1).decode())\n";
+
 /// The fixed requests of the namespace proof. Task 5 replaces them with the request protocol.
 #[derive(Clone, Copy)]
 enum Proof {
     Root,
     Pid,
+    Loopback,
+    NetDev,
 }
 
 impl Proof {
@@ -27,6 +40,8 @@ impl Proof {
         match arg {
             "proof" => Some(Self::Root),
             "proof-pid" => Some(Self::Pid),
+            "proof-lo" => Some(Self::Loopback),
+            "proof-netdev" => Some(Self::NetDev),
             _ => None,
         }
     }
@@ -35,6 +50,8 @@ impl Proof {
         match self {
             Self::Root => "proof",
             Self::Pid => "proof-pid",
+            Self::Loopback => "proof-lo",
+            Self::NetDev => "proof-netdev",
         }
     }
 
@@ -42,6 +59,8 @@ impl Proof {
         match self {
             Self::Root => &[("/usr/bin/id", &[]), ("/usr/bin/ls", &["/"])],
             Self::Pid => &[("/usr/bin/cat", &["/proc/self/status"])],
+            Self::NetDev => &[("/usr/bin/cat", &["/proc/net/dev"])],
+            Self::Loopback => &[("python3", &["-c", LOOPBACK_SCRIPT])],
         }
     }
 }

@@ -40,3 +40,33 @@ fn the_program_runs_with_no_capabilities_and_an_empty_bounding_set() {
     assert!(text.lines().any(|l| l == "CapEff:\t0000000000000000"), "{text}");
     assert!(text.lines().any(|l| l == "CapBnd:\t0000000000000000"), "{text}");
 }
+
+fn host_python3() -> Option<std::path::PathBuf> {
+    ["/usr/bin/python3", "/usr/local/bin/python3"].iter().map(std::path::PathBuf::from).find(|p| p.exists())
+}
+
+#[test]
+fn loopback_is_up_inside_the_network_namespace() {
+    const NAME: &str = "loopback_is_up_inside_the_network_namespace";
+    if !userns_available() {
+        return skip(NAME, "user namespaces");
+    }
+    if host_python3().is_none() {
+        return skip(NAME, "python3");
+    }
+    let out = worker().arg("proof-lo").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "x\n");
+}
+
+#[test]
+fn the_network_namespace_has_no_other_interface() {
+    if !userns_available() {
+        return skip("the_network_namespace_has_no_other_interface", "user namespaces");
+    }
+    let out = worker().arg("proof-netdev").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let names: Vec<&str> = text.lines().skip(2).filter_map(|l| l.split(':').next()).map(str::trim).collect();
+    assert_eq!(names, ["lo"], "{text}");
+}
