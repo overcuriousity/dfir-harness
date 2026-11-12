@@ -49,12 +49,12 @@ Tasks 2 to 4 fill this table in and commit the plan with `git add -f`. Later tas
 
 | Risk | Route taken (intended or fallback) | Evidence |
 |---|---|---|
-| Namespace sequence without `unsafe` | | |
-| Invoking uid inside the sandbox | | |
-| Fresh `/proc` | | |
-| Loopback up | | |
-| cgroup v2 delegation | | |
-| Unprivileged path on a stock runner | | |
+| Namespace sequence without `unsafe` | intended: launcher, `unshare(USER\|NS\|PID\|NET\|IPC\|UTS)` + id maps, init as PID 1, private `/`, tmpfs on `/tmp` and `pivot_root` into it at once (old root at `/.old`), then the planned tree: each bind source opened on the host before the pivot and bound from `/.old/<canonical source>` through `/proc/self/fd`, symlinked system paths (`/bin`, `/lib`, `/lib64`) bound as directories of their target, a link anywhere in a source or target path refused; `/.old` detached, root read-only, nested `unshare(USER)`; all through `nix` and `caps`, no `unsafe` (built in task 5; task 2 built the tree before the pivot) | kernel 6.18.44, run as root here; also passed by hand as uid 65534 (`setpriv --reuid 65534`); `tests/proof.rs`: `a_program_runs_as_the_invoking_user_inside_a_fresh_root`, `the_program_is_pid_2_under_an_init_that_is_pid_1` |
+| Invoking uid inside the sandbox | intended: nested user namespace maps `<uid> 0 1`; init then clears the bounding, ambient, inheritable, effective and permitted sets (`caps`) in every case, since uid 0 keeps its capabilities across exec | kernel 6.18.44, root here (uid=0 printed), uid=65534 by hand; `the_program_runs_with_no_capabilities_and_an_empty_bounding_set` (`CapEff` and `CapBnd` all zero; without the drop both read `000001ffffffffff`) |
+| Fresh `/proc` | intended: `mount("proc")` in the new PID namespace, `nosuid,nodev,noexec`; no `EPERM` | kernel 6.18.44, root here; `the_program_is_pid_2_under_an_init_that_is_pid_1` (`Pid: 2`, `PPid: 1` read from the fresh `/proc`) |
+| Loopback up | intended: init, still uid 0 in the first namespaces, sends one hand-built 32-byte `RTM_NEWLINK` (`IFF_UP` on index 1) over a `NETLINK_ROUTE` socket (`nix` `socket`/`send`/`recv`) and checks the `NLMSG_ERROR` reply is 0; no `ip`, no `unsafe` | kernel 6.18.44, root here; `tests/proof.rs`: `loopback_is_up_inside_the_network_namespace` (python3 binds 127.0.0.1, connects to itself, receives `x`; fails with `loopback_up` disabled), `the_network_namespace_has_no_other_interface` (only `lo`); unit tests in `worker/netlink.rs` |
+| cgroup v2 delegation | intended: `detect` reads the single `0::<path>` line, requires a writable directory listing `memory` and `pids`, moves the own process into `<dir>/harness`, enables `+memory +pids`; call groups `call-<name>` with `memory.max`, `memory.swap.max` 0, `pids.max`; `cgroup.kill`, then `rmdir` with retries on drop. In CI the cgroup test binary runs alone under `systemd-run --user --scope -p Delegate=yes` (not via `cargo test`: cargo would stay in the scope as a member process, and a cgroup with members cannot enable controllers for children); limits are enforced, no rlimit fallback needed | CI run 43241236844 (https://github.com/overcuriousity/dfir-harness/actions/runs/43241236844), job `sandbox`, step "With a delegated cgroup": `Running as unit: run-p3028-i1576.scope`, all four cgroup tests ran (no `SKIPPED ...: delegated cgroup v2`), `a_process_in_the_group_that_allocates_past_the_limit_is_killed` (256 MiB under a 64 MiB limit, signal 9), `killing_the_group_kills_every_process_in_it`, `the_group_directory_is_removed_when_the_call_ends`; `without_a_delegated_subtree_detection_returns_none` skipped by name there and ran elsewhere (cgroup v1 here, the runner's root-owned service cgroup in the other steps) |
+| Unprivileged path on a stock runner | intended, once AppArmor allows it: as the runner starts, `kernel.apparmor_restrict_unprivileged_userns` stops the probe and every proof test skips (the degraded level of task 7 is the route there); with the sysctl at 0 the namespace sequence runs as uid `runner` unchanged | CI run 43241236844, job `sandbox`: step "As the runner starts" printed `SKIPPED <test>: user namespaces` for all five `tests/proof.rs` tests; step "Unprivileged, user namespaces allowed" printed `kernel.apparmor_restrict_unprivileged_userns = 0`, then all five proof tests passed with no SKIPPED line (`test result: ok. 5 passed`) |
 
 ## Review Focus
 
@@ -1062,7 +1062,8 @@ Expected: green. List the `SKIPPED` lines; in the development container only the
 - [ ] **Step 5: Try it by hand**
 
 ```bash
-mkdir -p /tmp/w && cd /tmp/w && echo hello > note.txt
+# Not under /tmp, where the sandbox mounts its own and run-tool refuses a working directory, nor under $HOME or /root.
+mkdir -p /var/tmp/dfh-w && cd /var/tmp/dfh-w && echo hello > note.txt
 echo '{"tool":"exec","argv":["cat","note.txt"]}' | dfir-harness run-tool
 echo '{"tool":"exec","argv":["ls","/root","/home"]}' | dfir-harness run-tool
 ```
@@ -1083,7 +1084,7 @@ and report anything that differs.
 
 | Check | Command | Expected |
 |---|---|---|
-| Full level unprivileged | `echo '{"tool":"exec","argv":["id"]}' \| dfir-harness run-tool` | stderr `sandbox: full`; stdout shows your own uid |
+| Full level unprivileged | `echo '{"tool":"exec","argv":["stat","-c","%u","/proc/self"]}' \| dfir-harness run-tool` | stderr `sandbox: full`; stdout shows your own uid, with no question (`stat` is built in) |
 | Home is absent | `echo '{"tool":"exec","argv":["ls","'"$HOME"'"]}' \| dfir-harness run-tool` | "No such file or directory" |
 | Inputs are read-only | `… run-tool --ro ~/evidence` with `{"tool":"write","path":"<that path>/x","content":"x"}` | denied |
 | Ubuntu 24.04 default | the first command, without changing sysctls | `sandbox: degraded: no user namespace (AppArmor: …)` and the call still runs |

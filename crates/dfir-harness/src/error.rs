@@ -6,6 +6,8 @@ pub enum CliError {
     Config(String),
     #[error("{0}")]
     Session(#[from] dfh_session::SessionError),
+    #[error("{0}")]
+    Agent(#[from] dfh_agent::AgentError),
     /// one complete sentence, shown as it is
     #[error("{0}")]
     Message(String),

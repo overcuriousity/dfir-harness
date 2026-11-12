@@ -246,11 +246,9 @@ fn a_usage_error_exits_2() {
 #[test]
 fn later_stage_commands_say_when_they_arrive() {
     let Some(env) = Env::new(false) else { return };
-    for (args, text) in [
-        (&["run-tool"][..], "run-tool arrives in stage 2."),
-        (&["sessions"][..], "sessions arrives in stage 4."),
-        (&["hello"][..], "The agent arrives in stage 3."),
-    ] {
+    for (args, text) in
+        [(&["sessions"][..], "sessions arrives in stage 4."), (&["hello"][..], "The agent arrives in stage 3.")]
+    {
         let ran = env.run(args);
         assert_eq!((ran.code, ran.stderr.trim_end()), (1, text));
     }

@@ -68,6 +68,8 @@ crates/dfir-harness/           bin `dfir-harness`; depends on dfh-agent (and thr
 
 ## I2. `dfh-session`
 
+Checked against 2475264, no changes.
+
 ```rust
 pub const FORMAT: u32 = 1;
 pub type Hash = [u8; 32];
@@ -288,6 +290,7 @@ pub const WORKER_ARG: &str = "__worker";
 pub fn worker_main(args: &[String]) -> std::process::ExitCode;       // args after WORKER_ARG
 pub fn worker_command(exe: &Path) -> std::process::Command;          // exe WORKER_ARG, stdio piped, process_group(0)
 pub fn probe_command(exe: &Path) -> std::process::Command;           // prints one Applied as JSON on stdout
+                                                                     // (exe __worker probe; stdin: the FsView as JSON, or nothing)
 
 pub const READ_MAX_LINES: usize = 2000;
 pub const READ_MAX_BYTES: usize = 50 * 1024;
@@ -310,7 +313,10 @@ pub enum CallKind { Analysis, Network(NetworkRoute) }
 pub struct NetworkRoute { pub proxy_socket: PathBuf, pub port: u16 } // host Unix socket; loopback port inside
 pub enum LevelRequest { Auto, Off }
 pub struct FsView { pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>, pub tools_dir: PathBuf,
-                    pub outputs_dir: Option<PathBuf>, pub system_paths: Vec<PathBuf>, pub tmp_exec: bool }
+                    pub outputs_dir: Option<PathBuf>, pub system_paths: Vec<PathBuf>, pub tmp_exec: bool,
+                    pub masked: Vec<PathBuf> }                   // the harness's own files: config, sessions,
+                                                                 // allow.toml; planned `Empty` where a bind shows
+                                                                 // them, absent elsewhere
 pub struct Limits { pub memory_mb: u64, pub pids: u64, pub timeout_s: u64,
                     pub cgroup: Option<PathBuf> }                 // a call group the worker joins before anything else
 
@@ -320,14 +326,20 @@ pub struct Applied {
     pub landlock_abi: Option<u8>, pub seccomp: bool, pub cgroup: bool, pub rlimits: bool,
     pub uid: UidMode,                  // Invoking | RootNoCaps | Unchanged
     pub net: NetEnforcement,           // None_ | Namespace | LandlockPort | ProxyEnvOnly
-    pub missing: Vec<String>,          // one phrase per layer not applied, for the user
-}
-impl Applied { pub fn summary(&self) -> String; }                    // e.g. "full", "degraded: no user namespace"
+    pub missing: Vec<String>,          // one phrase per layer not applied, for the user: the constants of
+}                                      // `dfh_sandbox::missing`, listed below
+impl Applied {
+    pub fn summary(&self) -> String;                                 // e.g. "full", "degraded: no user namespace"
+    pub fn grade(&mut self);                                         // "full" only with every layer and nothing
+}                                                                    // missing; "off" stays; called again by whoever
+                                                                     // adds a phrase after the worker graded
 
 pub struct WorkerReport {              // the last line of the worker's stderr
     pub applied: Applied, pub exit: Option<i32>, pub signal: Option<i32>, pub timed_out: bool,
-    pub duration_ms: u64, pub error: Option<String>,                 // error: the sandbox could not be set up
-}
+    pub duration_ms: u64, pub error: Option<String>,                 // error: the sandbox could not be set up (no
+}                                                                    // exit then); also the message of a filter kill
+                                                                     // (with the signal) and of a stage that ended
+                                                                     // without a report (on its last report)
 
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BuiltinResult {               // stdout of read / write / edit / hash_tree
@@ -336,14 +348,26 @@ pub enum BuiltinResult {               // stdout of read / write / edit / hash_t
     Binary { size: u64, detected: String, offset: u64, hexdump: String },
     Written { bytes: u64, created: bool },
     Edited { replacements: u32 },
-    Hashed { files: u64, bytes: u64, listing: String },              // lines "<sha256>  <size>  <path>", sorted
+    Hashed { files: u64, bytes: u64, listing: String },              // lines "<sha256>  <size>  <path>", sorted;
+                                                                     // a link "link  0  <path> -> <target>", any
+                                                                     // other non-regular file "special  0  <path>"
     Error { message: String },
 }
 
 pub fn fixed_path(view: &FsView) -> Vec<PathBuf>;                    // tools dir, then system bin dirs
-pub fn resolve_program(argv0: &str, view: &FsView) -> Option<PathBuf>;
+pub fn resolve_program(argv0: &str, view: &FsView) -> Result<Program, Unresolved>;
+pub struct Program { pub path: PathBuf,                              // canonical, as the view shows it: what runs,
+                     pub host: PathBuf,                              // is asked about, ruled on and logged (D13);
+                     pub in_tools_dir: bool }                        // host: the same file, hashed by the harness
+pub enum Unresolved { Missing,                                       // no such name on fixed_path / no file there
+                      NotRunnable }                                  // its real path lies in no executable bind of
+                                                                     // the view (tools dir, system paths)
 pub struct Mount { pub source: MountSource, pub target: PathBuf, pub read_only: bool, pub exec: bool }
-pub fn plan_mounts(view: &FsView, call: &CallKind) -> Vec<Mount>;    // the table of spec 5.2, pure
+pub fn plan_mounts(view: &FsView, call: &CallKind) -> Vec<Mount>;    // the table of spec 5.2, pure; every directory
+                                                                     // between a writable bind and a mount inside
+                                                                     // it is bound onto itself (a pin: no rename or
+                                                                     // rmdir of it inside the call); a mask inside
+                                                                     // another mask is not planned
 
 pub mod cgroup {                                                     // cgroup v2 only
     pub struct Delegation;                                           // a writable subtree with memory and pids
@@ -352,6 +376,28 @@ pub mod cgroup {                                                     // cgroup v
     pub struct CallGroup;                                            // path() -> &Path; kill(); removed on drop
 }
 ```
+
+The fixed phrases of `Applied::missing` (`pub mod missing` in `dfh-sandbox`; stage 5 shows them):
+
+| Constant | Phrase |
+|---|---|
+| `USER_NAMESPACE` | `user namespace` |
+| `USER_NAMESPACE_APPARMOR` | `user namespace (AppArmor: sysctl kernel.apparmor_restrict_unprivileged_userns)` |
+| `NETWORK_NAMESPACE` | `network namespace` |
+| `FRESH_TMP` | `fresh /tmp` |
+| `FRESH_PROC` | `fresh /proc` |
+| `CREDENTIAL_MASKING` | `credential masking` |
+| `HIDDEN_HARNESS_FILES` | `hiding the harness's files inside the view` |
+| `RO_INSIDE` | `read-only inputs inside the working directory` |
+| `INPUTS_HIDDEN` | `inputs hidden from network calls` |
+| `PROCESS_ISOLATION` | `process isolation` |
+| `DESTINATION_ADDRESS` | `destination address (Landlock limits the port only)` |
+| `INVOKING_UID` | `invoking user id (uid 0 without capabilities instead)` |
+| `RESOURCE_LIMITS` | `resource limits` |
+| `PROCESS_COUNT_LIMIT` | `process count limit` (no user namespace and no call group: no `RLIMIT_NPROC`) |
+| `LANDLOCK` | `landlock` |
+| `SECCOMP` | `seccomp` |
+| `CGROUP_LIMITS` | `cgroup limits` |
 
 Protocol of one worker process:
 
@@ -362,10 +408,13 @@ Protocol of one worker process:
   namespace stage, and an init stage that is PID 1 of the sandbox. Only the launcher is visible to the harness.
 - `LevelRequest::Auto` tries the full level on every call and falls back by itself; the harness passes no hint.
 - Exit status of the worker: 0 when a report was written; anything else means the worker itself failed.
+- A planned mask whose target is missing fails the call at the full level (`SandboxError::MaskTargetMissing`);
+  the harness creates its files before the first call, so an earlier call removed it.
 - Timeout: at `limits.timeout_s` the worker kills the program's whole tree and reports `timed_out: true`.
 - Abort: the harness sends `SIGKILL` to the worker's process group; no report follows.
 - Environment of the program: `PATH` from `fixed_path`, `HOME` (a directory on the tmpfs), `LANG=C.UTF-8`,
-  `TZ=UTC`, `TERM=dumb`, then `env`; in a network call also `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their
+  `TZ=UTC`, `TERM=dumb`; at the flat and off levels also `TMPDIR`, both `HOME` and `TMPDIR` in the launcher's
+  private directory; then `env`; in a network call also `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their
   lowercase forms, `http://127.0.0.1:<port>`.
 
 ## I5. `dfh-provider`
@@ -461,11 +510,13 @@ pub enum QuestionKind { Exec, Connect }
 pub enum Answer { Once, Directory, Always, Deny { note: Option<String> } }
 pub trait Approver: Send + Sync {
     fn ask(&self, question: Question) -> tokio::sync::oneshot::Receiver<Answer>;
+    fn can_answer(&self) -> bool { true }                            // false: a denial is `no_approver`
 }
 pub struct DenyAll;                                                  // an Approver that answers Deny at once
 
 pub fn is_private(address: std::net::IpAddr) -> bool;
 
+#[serde(tag = "tool", rename_all = "snake_case")]                   // `network` defaults to false
 pub enum ToolCall {
     Read { path: String, offset: Option<u64>, limit: Option<u64> },
     Write { path: String, content: String },
@@ -474,7 +525,11 @@ pub enum ToolCall {
 }
 pub struct RunnerConfig { pub exe: PathBuf, pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>,
     pub profile: Profile, pub network: NetworkMode, pub sandbox: SandboxSettings, pub allow_file: PathBuf,
-    pub max_stored_output: u64 }                                     // MAX_STORED_OUTPUT unless a test lowers it
+    pub max_stored_output: u64,                                      // MAX_STORED_OUTPUT unless a test lowers it
+    pub hidden: Vec<PathBuf> }                                       // config dir, sessions root, seal dir, model and
+                                                                     // key files; a missing one is created as a
+                                                                     // directory; the session's own dir and
+                                                                     // allow_file are hidden without being listed
 pub struct SandboxSettings { pub level: dfh_sandbox::LevelRequest, pub memory_mb: u64, pub pids: u64,
     pub timeout_s: u64, pub max_timeout_s: u64, pub tmp_exec: bool, pub tools_dir: PathBuf,
     pub system_paths: Vec<PathBuf>, pub env: BTreeMap<String, String> }
@@ -491,16 +546,49 @@ impl ToolRunner {
                   by: &'static str, message: String) -> Result<ToolOutcome>;
 }
 pub struct ToolOutcome { pub call: String, pub text: String, pub image: Option<(String, String)>,
-    pub is_error: bool, pub exit: Option<i32>, pub duration_ms: u64, pub truncated: bool }
+    pub is_error: bool, pub exit: Option<i32>, pub duration_ms: u64, pub truncated: bool,
+    pub sandbox_change: Option<(String, String)> }                   // D11: (expected, applied) summaries when the
+                                                                     // layers differ; the caller raises the warning
 pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
 ```
 
-- `ToolOutcome.text` starts with the header line. `exec`: `[t12 exit=0 2.1s]`, with ` truncated`, ` timeout`,
-  ` signal=9`, ` capped` appended as they apply. Built-ins: `[t12 ok]` or `[t12 error]`. A denied call: `[t12 denied]`.
+- `ToolOutcome.text` starts with the header line. `exec`: `[t12 exit=0 2.1s]`; a program killed by a signal
+  `[t12 signal=9 0.3s]`, a timed-out one `[t12 timeout 600.0s]`; then ` truncated` and ` capped` as they apply. A
+  truncated result ends with `[showing the last 2000 of 5000 lines; full output: <blobs>/<sha256>]`. Built-ins:
+  `[t12 ok]` or `[t12 error]`; a `read` that stops early ends with `[lines 1-2000; continue with offset=2001]`. A
+  denied call: `[t12 denied]`; a call that cannot run (no such program, `reject`, a sandbox that was not set up,
+  an `exec` whose worker reports neither exit, signal nor timeout): `[t12 error]`; an aborted one: `[t12 aborted]`.
+- `new` canonicalises the working directory, the `--ro` paths and the tools directory (created if absent); a missing
+  one is an error naming it. It refuses, in one sentence naming the path, a working directory, `--ro` path, tools
+  directory or stored outputs directory that is `/` or lies at or under `/tmp`, `/dev/shm`, `/dev` or `/proc` (the
+  sandbox's own mounts would cover it), and a working directory at or inside a `--ro` path. It makes the harness process non-dumpable, runs the probe once with the session's view
+  and calls `cgroup::detect()` once. A call group that cannot be made leaves that call under rlimits, and its
+  `applied.missing` names `cgroup limits` and the report is graded again (`Applied::grade`); with a delegation the
+  expected `cgroup` is true, so the difference shows. A kernel without `memory.swap.max` (no swap accounting) gets
+  no swap limit and nothing more is recorded.
+- `new` creates every hidden directory (0700), the allow file's directory, the allow file and its `.lock` (0600)
+  where they are missing (`create_new`; an existing one is never opened for writing), so that each mask has a real
+  target, and refuses a hidden path that is or holds the
+  working directory. It records device and inode of every `--ro` path, every masked path a path of the view shows,
+  and every directory above one of them up to the innermost path of the view that holds it. A call does not run
+  (`[t12 error]` naming the path) when one of them has become a link, gone, changed kind or become another file
+  (the allow file itself, which every append replaces, only by kind): the full level pins those directories, the
+  flat level cannot. `AllowFile::open` keeps the allow file's directory open, so a directory swapped in later is
+  never read or written as the user's rules.
+- An approver whose `can_answer()` is false makes a denial `no_approver`, for programs and connections alike.
+- `exec` resolves its program with `resolve_program`; `Unresolved::NotRunnable` is an `[t12 error]` result
+  (`policy.by` `not_found`): "`<argv0>` is not a program the sandbox can run; …", with nothing read. The question,
+  the rule remembered for a path or tools-directory program, `program.path` and the worker's `program` are the
+  canonical `Program::path`. The hash races the call's cancellation: an abort while hashing is `[t12 aborted]`
+  (`policy` deny, `by` `withdrawn`) and stops the hashing.
+- The `tool_call` entry's `sandbox` is the probe's `Applied` (`cgroup` set when a subtree is delegated; at the level
+  `off`, the `off` report); `null` for a call that does not run. The comparison behind `sandbox_change` ignores
+  `net` and `missing`, which depend on the call.
 - `run` writes the `tool_call` entry before the worker starts and the `tool_result` entry before it returns.
   A denial still writes both. `Err` is reserved for failures of the harness itself (the log cannot be written).
 - The proxy is private to `dfh-agent`: one listener per network call on a Unix socket in a private runtime
-  directory, removed after the call.
+  directory, removed after the call: a `0700` directory under `$XDG_RUNTIME_DIR`, else the temporary directory,
+  whichever lies outside the working and tools directories. The loopback port is one free on the host's loopback.
 
 ## I7. `dfh-agent`: the agent (stages 3 and 4)
 
@@ -586,6 +674,16 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
 - `load` reads `<config_dir>/config.toml` (absent: defaults, with no models), applies `DFIR_HARNESS__SECTION__KEY`
   overrides (`__` separates path parts, case-insensitive), then resolves every `*_file` key that holds a secret
   (`api_key_file`). Later stages convert sections into `RunnerConfig`, `ModelConfig` and `AgentConfig`.
+- `Config::runner_config(&self, flags: &RunFlags, exe: PathBuf, workdir: PathBuf) -> RunnerConfig` (stage 2):
+  `RunFlags` is `--ro`, `--profile`, `--network`, `--sandbox`, shared by the agent and `run-tool`, and overrides the
+  file; `hidden` is the config directory, the sessions root (not the data directory, which holds the default tools
+  directory), `log.seal_dir`, and each `models.*.file` and `models.*.api_key_file` that exists (a missing file is
+  left out: the runner would create it as a directory); `allow_file` is `<config dir>/allow.toml`. `load` records both directories on the `Config`.
+- `run-tool`: one `ToolCall` as JSON on stdin; stderr `session: <dir>`, then `sandbox: <summary>` (`sandbox: off`
+  and a sentence at the level `off`); below the full level a warning names the session and config directories a call
+  can reach: those inside the working directory or an input, or all of them when neither Landlock nor a mount
+  namespace confines the call (the level `off` included) (R40); the result text on stdout; exit 1 when the result is an error. Questions go
+  to `/dev/tty` when it opens, else `DenyAll`. The `session` entry has `model`, `system_prompt` and `builder` null.
 - `verify SESSION [--verbose] [--seal-dir DIR | --no-seal-dir]`: the seal copies are checked in `DIR`, else in
   `log.seal_dir`; `--no-seal-dir` skips the copy check (a colleague's session). `export` prints
   `ExportOutcome.warnings` on stderr. `seal --sign-unsigned` with nothing to sign prints `No unsigned seals.`.

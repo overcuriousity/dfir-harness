@@ -689,7 +689,7 @@ fn a_session_recovered_after_a_crash_passes_both_verifiers() {
     let dir = session.dir().to_path_buf();
     drop(session);
     common::append(&dir.join("log.jsonl"), b"{\"seq\":2,\"da");
-    Session::attach(&dir, serde_json::json!({})).unwrap().close(None).unwrap();
+    attach_once_released(&dir).close(None).unwrap();
 
     let report = verify(&dir, &VerifyOptions::default()).unwrap();
     assert_eq!(codes(&report, Level::Fail), BTreeSet::new(), "{}", report.render(true));
@@ -719,4 +719,18 @@ fn an_export_reports_the_warnings_of_its_seal_and_its_manifest() {
     let fixture = Fixture::build(&keys, &case("untouched"));
     let outcome = export(&fixture.session_dir, &out_root.path().join("clean"), &fixture.signing()).unwrap();
     assert_eq!(outcome.warnings, Vec::<String>::new());
+}
+
+/// Tests beside this one start gpg and python3: a child forked before the drop shares the log's open file, and
+/// with it the lock, until it execs, so the lock may still be held for a moment.
+fn attach_once_released(dir: &Path) -> Session {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match Session::attach(dir, serde_json::json!({})) {
+            Err(SessionError::Locked(_)) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => return other.unwrap(),
+        }
+    }
 }

@@ -44,7 +44,20 @@ pub enum Command {
     /// List sessions.
     Sessions,
     /// Debug: run one tool call from JSON on stdin, with no model.
-    RunTool,
+    RunTool(RunFlags),
+}
+
+/// The flags that shape the sandbox and the policy, shared by the agent and `run-tool`.
+#[derive(Debug, Clone, Args)]
+pub struct RunFlags {
+    #[arg(long, value_name = "PATH")]
+    pub ro: Vec<PathBuf>,
+    #[arg(long, value_enum)]
+    pub profile: Option<Profile>,
+    #[arg(long, value_enum)]
+    pub network: Option<Network>,
+    #[arg(long, value_enum)]
+    pub sandbox: Option<Sandbox>,
 }
 
 // Parsed now so the grammar is fixed; the agent that reads them arrives in stage 3.
@@ -52,16 +65,10 @@ pub enum Command {
 #[allow(dead_code)]
 pub struct AgentArgs {
     pub prompt: Option<String>,
-    #[arg(long, value_name = "PATH")]
-    pub ro: Vec<PathBuf>,
-    #[arg(long, value_enum)]
-    pub profile: Option<Profile>,
+    #[command(flatten)]
+    pub run: RunFlags,
     #[arg(long, value_name = "NAME")]
     pub model: Option<String>,
-    #[arg(long, value_enum)]
-    pub network: Option<Network>,
-    #[arg(long, value_enum)]
-    pub sandbox: Option<Sandbox>,
     #[arg(long)]
     pub hash_inputs: bool,
     #[arg(long, value_name = "FILE")]

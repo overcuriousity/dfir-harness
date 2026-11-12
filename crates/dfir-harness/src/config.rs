@@ -2,8 +2,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use dfh_agent::{MAX_STORED_OUTPUT, Profile, RunnerConfig, SandboxSettings};
+use dfh_sandbox::LevelRequest;
 use serde::Deserialize;
 
+use crate::cli::{self, RunFlags};
 use crate::error::{CliError, Result};
 use crate::paths;
 
@@ -148,6 +151,77 @@ pub struct Config {
     pub sandbox: SandboxSection,
     pub network: NetworkSection,
     pub log: LogSection,
+    /// The directory `load` read; never part of the file format.
+    #[serde(skip)]
+    pub config_dir: PathBuf,
+    /// Where sessions are kept, from the environment `load` was given; never part of the file format.
+    #[serde(skip)]
+    pub sessions_root: PathBuf,
+}
+
+const ALLOW_FILE: &str = "allow.toml";
+
+impl Config {
+    /// The tool runner's settings: these sections, overridden by the command line flags.
+    pub fn runner_config(&self, flags: &RunFlags, exe: PathBuf, workdir: PathBuf) -> RunnerConfig {
+        let profile = match flags.profile {
+            Some(cli::Profile::Triage) => Profile::Triage,
+            Some(cli::Profile::Analysis) | None => Profile::Analysis,
+        };
+        let network = match flags.network {
+            Some(cli::Network::Off) => dfh_agent::NetworkMode::Off,
+            Some(cli::Network::Public) => dfh_agent::NetworkMode::Public,
+            Some(cli::Network::Ask) => dfh_agent::NetworkMode::Ask,
+            None => match self.network.mode {
+                NetworkMode::Off => dfh_agent::NetworkMode::Off,
+                NetworkMode::Public => dfh_agent::NetworkMode::Public,
+                NetworkMode::Ask => dfh_agent::NetworkMode::Ask,
+            },
+        };
+        let level = match (flags.sandbox, self.sandbox.level) {
+            (Some(cli::Sandbox::Off), _) | (None, SandboxLevel::Off) => LevelRequest::Off,
+            (Some(cli::Sandbox::Auto), _) | (None, SandboxLevel::Auto) => LevelRequest::Auto,
+        };
+        let s = &self.sandbox;
+        RunnerConfig {
+            exe,
+            workdir,
+            ro_paths: flags.ro.clone(),
+            profile,
+            network,
+            sandbox: SandboxSettings {
+                level,
+                memory_mb: s.memory_mb,
+                pids: s.pids,
+                timeout_s: s.timeout_s,
+                max_timeout_s: s.max_timeout_s,
+                tmp_exec: s.tmp_exec,
+                tools_dir: s.tools_dir.clone(),
+                system_paths: s.system_paths.clone(),
+                env: s.env.clone(),
+            },
+            allow_file: self.config_dir.join(ALLOW_FILE),
+            max_stored_output: MAX_STORED_OUTPUT,
+            hidden: self.hidden(),
+        }
+    }
+
+    /// What no tool call may see: the config directory, the sessions root rather than the whole data directory
+    /// (which holds the default tools directory) and the seal directory, each created where it is missing; and
+    /// every model's weights and key file that exists, a file the runner must not turn into a directory.
+    fn hidden(&self) -> Vec<PathBuf> {
+        let dirs = [self.config_dir.clone(), self.sessions_root.clone(), PathBuf::from(&self.log.seal_dir)]
+            .into_iter()
+            .filter(|dir| !dir.as_os_str().is_empty());
+        let files = self
+            .models
+            .values()
+            .flat_map(|model| [&model.file, &model.api_key_file])
+            .filter(|file| !file.is_empty())
+            .map(PathBuf::from)
+            .filter(|file| file.exists());
+        dirs.chain(files).collect()
+    }
 }
 
 const DEFAULT_TOOLS_DIR: &str = "~/.local/share/dfir-harness/tools";
@@ -192,6 +266,8 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
     }
     check_keys(&table)?;
     let mut config: Config = table.try_into().map_err(|e: toml::de::Error| bad(format!("{}.", e.message())))?;
+    config.config_dir = config_dir.to_path_buf();
+    config.sessions_root = paths::sessions_root(env);
     let home = env.get("HOME").map(String::as_str);
     let tools_dir = config.sandbox.tools_dir.to_string_lossy().into_owned();
     config.sandbox.tools_dir = if tools_dir == DEFAULT_TOOLS_DIR {
@@ -605,6 +681,55 @@ context_window = 65536
         }
         let c = load(dir_with(MINIMUM).path(), &env(&[("DFIR_HARNESS__LOG__SEAL_DIR", "")])).unwrap();
         assert_eq!(c.log.seal_dir, "");
+    }
+
+    #[test]
+    fn the_runner_config_takes_the_flags_over_the_file_and_hides_the_harness_directories() {
+        let d = dir_with("[sandbox]\nlevel = \"off\"\nmemory_mb = 512\n[network]\nmode = \"ask\"\n");
+        let c = load(d.path(), &env(&[("XDG_DATA_HOME", "/data")])).unwrap();
+        let none = RunFlags { ro: vec![], profile: None, network: None, sandbox: None };
+        let r = c.runner_config(&none, "/bin/h".into(), "/w".into());
+        assert_eq!((r.profile, r.network), (Profile::Analysis, dfh_agent::NetworkMode::Ask));
+        assert!(matches!(r.sandbox.level, LevelRequest::Off));
+        assert_eq!((r.sandbox.memory_mb, r.max_stored_output), (512, MAX_STORED_OUTPUT));
+        assert_eq!(r.allow_file, d.path().join("allow.toml"));
+        assert_eq!(r.hidden, [d.path().to_path_buf(), PathBuf::from("/data/dfir-harness/sessions")]);
+        assert_eq!(r.sandbox.tools_dir, PathBuf::from("/data/dfir-harness/tools"));
+        let flags = RunFlags {
+            ro: vec!["/e".into()],
+            profile: Some(cli::Profile::Triage),
+            network: Some(cli::Network::Public),
+            sandbox: Some(cli::Sandbox::Auto),
+        };
+        let r = c.runner_config(&flags, "/bin/h".into(), "/w".into());
+        assert_eq!((r.profile, r.network), (Profile::Triage, dfh_agent::NetworkMode::Public));
+        assert!(matches!(r.sandbox.level, LevelRequest::Auto));
+        assert_eq!((r.ro_paths, r.workdir, r.exe), (vec![PathBuf::from("/e")], "/w".into(), "/bin/h".into()));
+    }
+
+    #[test]
+    fn the_runner_config_also_hides_the_seal_directory_and_each_model_file_and_key_file() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let (seals, key, weights) = (base.join("seals"), base.join("key"), base.join("w.gguf"));
+        std::fs::write(&key, "secret\n").unwrap();
+        std::fs::write(&weights, "gguf").unwrap();
+        let toml = format!(
+            "{MINIMUM}file = \"{}\"\napi_key_file = \"{}\"\n[models.other]\napi = \"openai\"\nbase_url = \"x\"\n\
+             name = \"o\"\ncontext_window = 1\nfile = \"{}\"\n[log]\nseal_dir = \"{}\"\n",
+            weights.display(),
+            key.display(),
+            base.join("missing.gguf").display(),
+            seals.display()
+        );
+        std::fs::write(base.join(FILE_NAME), toml).unwrap();
+        let c = load(&base, &env(&[("XDG_DATA_HOME", "/data")])).unwrap();
+        let none = RunFlags { ro: vec![], profile: None, network: None, sandbox: None };
+        let r = c.runner_config(&none, "/bin/h".into(), "/w".into());
+        for hidden in [&seals, &key, &weights] {
+            assert!(r.hidden.contains(hidden), "{} not in {:?}", hidden.display(), r.hidden);
+        }
+        assert!(!r.hidden.contains(&base.join("missing.gguf")), "{:?}", r.hidden);
     }
 
     #[test]
