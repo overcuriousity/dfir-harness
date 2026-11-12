@@ -10,6 +10,7 @@ use std::process::{Command, ExitCode, Stdio};
 use caps::CapSet;
 use nix::errno::Errno;
 use nix::mount::{MsFlags, mount};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sched::{CloneFlags, unshare};
 use nix::sys::prctl::{set_dumpable, set_no_new_privs, set_pdeathsig};
 use nix::sys::signal::Signal;
@@ -21,7 +22,7 @@ use super::limits::apply_rlimits;
 use super::namespaces::write_id_maps;
 use super::netlink::loopback_up;
 use super::seccomp::{apply_seccomp, filter_kill_message};
-use super::{FULL, close_inherited_fds, grade, mounts, read_request, read_stdin, write_report};
+use super::{FULL, close_inherited_fds, grade, mounts, read_request, read_stdin, test_init_pause, write_report};
 use crate::error::{Result, SandboxError, io, sys};
 use crate::protocol::{Applied, CallKind, NetEnforcement, ToolRequest, UidMode, WorkerReport, WorkerRequest};
 use crate::view::{Mount, fixed_path, plan_mounts};
@@ -63,7 +64,14 @@ pub(super) fn run(uid: u32, gid: u32) -> ExitCode {
 }
 
 fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> {
+    test_init_pause();
     set_pdeathsig(Signal::SIGKILL).map_err(sys("ask to end with the namespace stage"))?;
+    // The stage may have ended before the request above took effect; `getppid` cannot tell, it is 0 in a new
+    // PID namespace. The read end of init's stderr pipe is the stage's alone, and a pipe whose readers are all
+    // gone polls as an error.
+    if stage_gone()? {
+        return Err(SandboxError::InitOrphaned);
+    }
     // A session of its own leaves the program without the harness's controlling terminal behind /dev/tty.
     setsid().map_err(sys("start a session of its own"))?;
     let request = read_request(&read_stdin()?)?;
@@ -128,6 +136,13 @@ fn restrict(request: &WorkerRequest, plan: &[Mount], applied: &mut Applied) {
 fn lacking(applied: &mut Applied, layer: &str, error: &SandboxError) {
     eprintln!("{error}");
     applied.missing.push(layer.into());
+}
+
+fn stage_gone() -> Result<bool> {
+    let stderr = io::stderr();
+    let mut fds = [PollFd::new(stderr.as_fd(), PollFlags::empty())];
+    poll(&mut fds, PollTimeout::ZERO).map_err(sys("check that the namespace stage is alive"))?;
+    Ok(fds[0].revents().is_some_and(|events| events.intersects(PollFlags::POLLERR | PollFlags::POLLHUP)))
 }
 
 /// The first bytes of the program's file; empty when it cannot be read.

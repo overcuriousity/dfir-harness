@@ -61,6 +61,28 @@ impl Drop for Mounted<'_> {
 }
 
 #[test]
+fn a_nested_mount_keeps_its_access_time_flags_and_turns_read_only() {
+    const NAME: &str = "a_nested_mount_keeps_its_access_time_flags_and_turns_read_only";
+    let Some(dirs) = dirs(NAME) else { return };
+    if !nix::unistd::geteuid().is_root() {
+        return skip(NAME, "root, to mount a file system below the read-only input");
+    }
+    let sub = dirs.ro.join("sub");
+    fs::create_dir(&sub).unwrap();
+    // The kernel locks the access-time flags of an inherited mount as a group; strict plus nodiratime is the
+    // mix that a remount carrying single flags would turn into relatime.
+    mount(Some("tmpfs"), &sub, Some("tmpfs"), MsFlags::MS_STRICTATIME | MsFlags::MS_NODIRATIME, None::<&str>).unwrap();
+    let _mounted = Mounted(&sub);
+    let (out, report) = sh(&dirs, &format!("grep ' {} ' /proc/self/mountinfo; touch {}/f", path(&sub), path(&sub)));
+    assert_eq!(report.error, None, "{out}");
+    assert!(out.contains("Read-only file system"), "{out}");
+    let options = out.lines().next().unwrap().split(' ').nth(5).unwrap();
+    assert!(options.split(',').any(|o| o == "ro") && options.split(',').any(|o| o == "nodiratime"), "{out}");
+    assert!(!options.split(',').any(|o| o == "relatime" || o == "noatime"), "{out}");
+    assert!(!sub.join("f").exists());
+}
+
+#[test]
 fn a_read_only_input_cannot_be_written_through_a_nested_mount() {
     const NAME: &str = "a_read_only_input_cannot_be_written_through_a_nested_mount";
     let Some(dirs) = dirs(NAME) else { return };

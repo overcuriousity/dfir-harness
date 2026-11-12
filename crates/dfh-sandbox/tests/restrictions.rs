@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{Dirs, host_python3, run, sandbox_dirs, sh, skip, userns_available};
+use common::{Dirs, host_python3, run, run_command, sandbox_dirs, sh, skip, userns_available};
 use dfh_sandbox::{WorkerReport, WorkerRequest, cgroup, worker_command};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -28,7 +28,7 @@ const CLONE: i64 = 56;
 const CLONE: i64 = 220;
 
 #[cfg(target_arch = "x86_64")]
-const DENIED: [(&str, i64); 28] = [
+const DENIED: [(&str, i64); 29] = [
     ("ptrace", 101),
     ("process_vm_readv", 310),
     ("bpf", 321),
@@ -57,10 +57,11 @@ const DENIED: [(&str, i64); 28] = [
     ("fsopen", 430),
     ("open_tree", 428),
     ("move_mount", 429),
+    ("open_tree_attr", 467),
 ];
 
 #[cfg(target_arch = "aarch64")]
-const DENIED: [(&str, i64); 28] = [
+const DENIED: [(&str, i64); 29] = [
     ("ptrace", 117),
     ("process_vm_readv", 270),
     ("bpf", 280),
@@ -89,6 +90,7 @@ const DENIED: [(&str, i64); 28] = [
     ("fsopen", 430),
     ("open_tree", 428),
     ("move_mount", 429),
+    ("open_tree_attr", 467),
 ];
 
 /// Calls each system call named by number on the command line with zero arguments; prints "nr result errno".
@@ -184,7 +186,7 @@ print('clone', r, ctypes.get_errno())
 #[cfg(target_arch = "x86_64")]
 fn the_x32_variants_are_denied_as_well() {
     let Some((dirs, python3)) = python_dirs("the_x32_variants_are_denied_as_well") else { return };
-    let numbers = [165, 272, 521, 539].map(|nr| X32_BIT | nr);
+    let numbers = [165, 272, 467, 521, 539].map(|nr| X32_BIT | nr);
     let seen = errnos(&dirs, &python3, &numbers);
     assert_eq!(seen, numbers.map(|nr| (nr, EPERM)));
 }
@@ -425,4 +427,41 @@ fn killing_the_worker_kills_the_program() {
     killpg(Pid::from_raw(i32::try_from(child.id()).unwrap()), Signal::SIGKILL).unwrap();
     child.wait().unwrap();
     wait_until("no marked sleep is left", || processes_running(&sleep).is_empty());
+}
+
+#[test]
+fn a_call_killed_before_its_sandbox_was_set_up_is_not_reported_as_full() {
+    let Some(dirs) = sandbox("a_call_killed_before_its_sandbox_was_set_up_is_not_reported_as_full") else { return };
+    let mut request = dirs.exec(&["sleep", "3"]);
+    request.limits.timeout_s = 0;
+    for _ in 0..4 {
+        let (_, report) = run(&request);
+        assert!(report.timed_out, "{report:?}");
+        if !(report.applied.seccomp && report.applied.landlock_abi.is_some() && report.applied.userns) {
+            assert_eq!(report.applied.level, "degraded", "{report:?}");
+        }
+    }
+}
+
+/// Debug builds only: init waits this long before it asks to end with the namespace stage.
+const INIT_PAUSE: &str = "DFH_TEST_INIT_PAUSE_MS";
+
+#[test]
+fn init_orphaned_before_it_could_ask_to_end_with_the_namespace_stage_runs_nothing() {
+    const NAME: &str = "init_orphaned_before_it_could_ask_to_end_with_the_namespace_stage_runs_nothing";
+    let Some(dirs) = sandbox(NAME) else { return };
+    if !cfg!(debug_assertions) {
+        return skip(NAME, "a debug build of the worker");
+    }
+    // The timeout kills the namespace stage while init still waits, before PR_SET_PDEATHSIG.
+    let mut request = dirs.exec(&["sh", "-c", "echo ran > ran"]);
+    request.limits.timeout_s = 1;
+    let mut command = worker_command(Path::new(env!("CARGO_BIN_EXE_dfh-worker")));
+    command.env(INIT_PAUSE, "2500");
+    let start = Instant::now();
+    // `run_command` returns once nothing holds the worker's stdout any more, init included.
+    let (_, report) = run_command(command, &request);
+    assert!(report.timed_out, "{report:?}");
+    assert!(start.elapsed() >= Duration::from_millis(2500), "init did not wait: {report:?}");
+    assert!(!dirs.work.join("ran").exists(), "the orphaned init ran the program");
 }

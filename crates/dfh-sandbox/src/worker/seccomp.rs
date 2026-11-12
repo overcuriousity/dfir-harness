@@ -15,7 +15,7 @@ use crate::error::Result;
 use crate::protocol::CallKind;
 
 /// Always denied, whatever the arguments.
-const DENIED: [c_long; 39] = [
+const DENIED: [c_long; 40] = [
     libc::SYS_ptrace,
     libc::SYS_process_vm_readv,
     libc::SYS_process_vm_writev,
@@ -30,6 +30,7 @@ const DENIED: [c_long; 39] = [
     libc::SYS_fsconfig,
     libc::SYS_fspick,
     libc::SYS_mount_setattr,
+    SYS_OPEN_TREE_ATTR,
     libc::SYS_pivot_root,
     libc::SYS_chroot,
     libc::SYS_setns,
@@ -41,7 +42,7 @@ const DENIED: [c_long; 39] = [
     libc::SYS_finit_module,
     libc::SYS_delete_module,
     libc::SYS_kexec_load,
-    libc::SYS_kexec_file_load,
+    SYS_KEXEC_FILE_LOAD,
     libc::SYS_reboot,
     libc::SYS_swapon,
     libc::SYS_swapoff,
@@ -56,6 +57,14 @@ const DENIED: [c_long; 39] = [
     libc::SYS_open_by_handle_at,
     libc::SYS_personality,
 ];
+
+/// Linux 6.15; libc has no constant for it yet. The number is the same on x86_64 and aarch64.
+const SYS_OPEN_TREE_ATTR: c_long = 467;
+/// libc has no constant for it on aarch64 with musl.
+#[cfg(target_arch = "aarch64")]
+const SYS_KEXEC_FILE_LOAD: c_long = 294;
+#[cfg(not(target_arch = "aarch64"))]
+const SYS_KEXEC_FILE_LOAD: c_long = libc::SYS_kexec_file_load;
 
 const NAMESPACE_FLAGS: [c_long; 8] = [
     libc::CLONE_NEWNS as c_long,

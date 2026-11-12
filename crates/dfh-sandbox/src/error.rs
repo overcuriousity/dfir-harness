@@ -20,6 +20,8 @@ pub enum SandboxError {
     NotYet(&'static str),
     #[error("The worker's launcher ended before the namespace stage could ask to end with it.")]
     Orphaned,
+    #[error("The worker's namespace stage ended before init could ask to end with it.")]
+    InitOrphaned,
     #[error("The sandbox refuses {} because a symbolic link lies on its way; name the real path, or remove the link if a program planted it.", .0.display())]
     LinkInPath(std::path::PathBuf),
     #[error("The sandbox refuses {} because it is not an absolute path without `.` or `..`.", .0.display())]

@@ -65,7 +65,24 @@ pub fn worker_command(exe: &Path) -> Command {
 fn next_stage(args: &[&str]) -> Command {
     let mut command = Command::new("/proc/self/exe");
     command.arg(WORKER_ARG).args(args).env_clear().stderr(Stdio::piped());
+    #[cfg(debug_assertions)]
+    if let Some(pause) = std::env::var_os(TEST_INIT_PAUSE) {
+        command.env(TEST_INIT_PAUSE, pause);
+    }
     command
+}
+
+/// Debug builds only: how long init waits before it asks to end with the namespace stage, so that a test can
+/// kill the stage inside that window.
+#[cfg(debug_assertions)]
+const TEST_INIT_PAUSE: &str = "DFH_TEST_INIT_PAUSE_MS";
+
+/// Waits for [`TEST_INIT_PAUSE`]; does nothing in a release build.
+fn test_init_pause() {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(TEST_INIT_PAUSE).ok().and_then(|ms| ms.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
 }
 
 /// Closes every descriptor above stderr, so that none the caller left open reaches the program; a directory
@@ -139,9 +156,12 @@ fn settle(report: Option<WorkerReport>, status: ExitStatus, stage: &'static str,
     }
 }
 
-/// "full" while nothing is missing.
+/// "full" only with every layer applied and nothing missing: a stage's fallback report, for a call that ended
+/// before init said what it applied, names nothing missing and must not read as full.
 fn grade(applied: &mut Applied) {
-    applied.level = if applied.missing.is_empty() { FULL } else { DEGRADED }.into();
+    let namespaces = applied.userns && applied.mountns && applied.pidns && applied.netns && applied.ipcns;
+    let layers = namespaces && applied.utsns && applied.landlock_abi.is_some() && applied.seccomp && applied.rlimits;
+    applied.level = if layers && applied.missing.is_empty() { FULL } else { DEGRADED }.into();
 }
 
 /// The report of a call whose sandbox could not be set up.
@@ -151,4 +171,29 @@ fn failed(applied: Applied, error: &SandboxError) -> WorkerReport {
 
 fn nothing_applied() -> Applied {
     Applied { level: DEGRADED.into(), ..Applied::default() }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn graded(mut applied: Applied) -> String {
+        grade(&mut applied);
+        applied.level
+    }
+
+    #[test]
+    fn a_report_with_nothing_applied_is_never_graded_full() {
+        assert_eq!(graded(nothing_applied()), DEGRADED);
+        assert_eq!(graded(init::namespaced()), DEGRADED);
+    }
+
+    #[test]
+    fn every_layer_applied_and_nothing_missing_is_full() {
+        let all = Applied { landlock_abi: Some(7), seccomp: true, rlimits: true, ..init::namespaced() };
+        assert_eq!(graded(all.clone()), FULL);
+        assert_eq!(graded(Applied { missing: vec!["cgroup limits".into()], ..all.clone() }), DEGRADED);
+        assert_eq!(graded(Applied { seccomp: false, ..all }), DEGRADED);
+    }
 }

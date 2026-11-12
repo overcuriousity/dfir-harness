@@ -40,14 +40,13 @@ const DEVICE_LINKS: [(&str, &str); 4] = [
     ("stderr", "/proc/self/fd/2"),
 ];
 /// Flags a mount inherited into a user namespace is locked with; a remount that drops one fails with `EPERM`.
-const LOCKED: [(FsFlags, MsFlags); 7] = [
+/// The access-time flags are locked too, but as one group, and a remount that passes none of them keeps the
+/// group as it is; passing any one would set the rest to the default (relatime), so none is carried.
+const LOCKED: [(FsFlags, MsFlags); 4] = [
     (FsFlags::ST_RDONLY, MsFlags::MS_RDONLY),
     (FsFlags::ST_NOSUID, MsFlags::MS_NOSUID),
     (FsFlags::ST_NODEV, MsFlags::MS_NODEV),
     (FsFlags::ST_NOEXEC, MsFlags::MS_NOEXEC),
-    (FsFlags::ST_NOATIME, MsFlags::MS_NOATIME),
-    (FsFlags::ST_NODIRATIME, MsFlags::MS_NODIRATIME),
-    (FsFlags::ST_RELATIME, MsFlags::MS_RELATIME),
 ];
 
 /// What [`open_path`] does with a component that does not exist.
