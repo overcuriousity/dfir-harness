@@ -69,7 +69,7 @@ Tasks 2 to 4 fill this table in and commit the plan with `git add -f`. Later tas
 - Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor: the worker falls back to the degraded level
   on its own and names the sysctl in `missing`. (Tasks 4 and 7)
 - An approval is pending when the run is cancelled: the question is withdrawn, the call is logged as denied with
-  `by: "no_approver"`, nothing hangs. (Task 14)
+  `by: "withdrawn"`, nothing hangs. (Task 14)
 
 ---
 
@@ -790,10 +790,16 @@ rename. `add` reads the file again each time, so hand edits made while the harne
 ```rust
 pub(crate) struct ProxyConfig { pub socket: PathBuf, pub call: String, pub mode: NetworkMode, pub profile: Profile,
     pub allow: AllowFile, pub approver: Arc<dyn Approver>, pub log: Arc<dyn Fn(NetRecord) + Send + Sync>,
+    pub approvals: Arc<dyn Fn(ApprovalRecord) + Send + Sync>, pub cancel: CancellationToken,
     pub resolver: Resolver, pub classify: fn(IpAddr) -> bool, pub question_timeout: Duration }
 pub(crate) type Resolver = Arc<dyn Fn(String, u16) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> + Send + Sync>;
 pub(crate) struct NetRecord { /* the fields of the `net` entry, I3 */ }
 pub(crate) struct Proxy;            // start(config) -> Result<Proxy>; stop(self).await ends every connection
+
+/// Asks, waits (up to `timeout`, or until `cancel`), writes the `approval` entry through `record`, returns the outcome (D27).
+pub(crate) async fn ask_and_log(approver: &dyn Approver, question: Question, timeout: Option<Duration>,
+    cancel: &CancellationToken, record: &(dyn Fn(ApprovalRecord) + Send + Sync)) -> Asked;
+pub(crate) enum Asked { Answered(Answer), TimedOut, Withdrawn }
 ```
 
 `resolver` and `classify` default to `tokio::net::lookup_host` and `is_private`. They are parameters because a
@@ -823,6 +829,7 @@ body, starts a `Proxy` on a Unix socket in a temporary directory, and speaks to 
     // resolver counts its calls and returns the origin; the origin sees the connection; the count is 1
 }
 #[tokio::test] async fn a_question_nobody_answers_is_denied_after_the_timeout() {}        // question_timeout 200 ms; by "timeout"
+#[tokio::test] async fn every_question_is_recorded_with_its_answer() {}                    // ApprovalRecord{kind connect, subject "host:port", answer}
 #[tokio::test] async fn a_plain_http_request_is_forwarded_with_connection_close() {
     // "GET http://host:port/p HTTP/1.1" => origin receives "GET /p HTTP/1.1" and "Connection: close"
 }
@@ -960,7 +967,7 @@ call `dfh_sandbox::worker_main`, and tests find it with `env!("CARGO_BIN_EXE_dfh
 #[tokio::test] async fn a_timeout_requested_by_the_model_is_clamped_to_the_maximum() {}   // timeout 99999 => limits.timeout_s 3600
 #[tokio::test] async fn a_timed_out_call_says_so_in_its_header() {}                 // "[t1 timeout 1.0s]"
 #[tokio::test] async fn cancelling_kills_the_worker_and_still_logs_a_result() {}    // is_error, text "[t1 aborted]"
-#[tokio::test] async fn cancelling_while_a_question_is_pending_withdraws_it() {}    // by "no_approver"; returns within 1 s
+#[tokio::test] async fn cancelling_while_a_question_is_pending_withdraws_it() {}    // approval answer "withdrawn"; by "withdrawn"; returns within 1 s
 #[tokio::test] async fn read_of_a_text_file_gives_the_content_with_a_continuation_hint() {
     // 2500-line file => text ends with "[lines 1-2000; continue with offset=2001]"
 }
@@ -969,7 +976,7 @@ call `dfh_sandbox::worker_main`, and tests find it with `env!("CARGO_BIN_EXE_dfh
 #[tokio::test] async fn a_network_call_is_denied_when_the_mode_is_off() {}
 #[tokio::test] async fn a_network_call_logs_each_connection() {
     // python3 urllib through the proxy to a local origin, approver allows once => one `net` entry: call "t1", decision "allow",
-    // by "approval_once", bytes_down > 0
+    // by "approval_once", bytes_down > 0; and two `approval` entries: kind exec (python3), kind connect (the origin)
 }
 #[tokio::test] async fn the_result_records_layers_that_differ_from_the_probe() {}   // DFH_TEST_DENY set after the probe => applied differs
 ```

@@ -486,8 +486,9 @@ Copy `GpgOutput`, `run_gpg`, `run_program`, `gpg_error` and `verify_result` from
 - No `Signer` trait, no database, no cache, no `FakeSigner`, no Windows branch.
 - `child.stdin.take().expect(...)` becomes an `ok_or_else` returning `std::io::Error::other`.
 - `crate::pystr::strip` becomes `str::trim`; `splitlines` becomes `str::lines`.
-- Every call adds `--batch --no-tty` and no `--pinentry-mode`, so the agent's pinentry can still ask for the PIN of
-  a hardware token.
+- Every call adds `--batch` and no `--pinentry-mode`, so gpg-agent's pinentry can still ask for the PIN of a
+  hardware token. `--no-tty` is added unless `allow_tty(true)` was set (D26); a unit test asserts both argument
+  lists.
 - `Gpg::find(home)`: the first `gpg` on `PATH` that is a file, never one in the current directory.
 - `clearsign`: `--clearsign --local-user <key>`; success needs `SIG_CREATED` and non-empty stdout, else
   `SessionError::Gpg(gpg_error(stderr))`. `detach_sign`: `--armor --detach-sign --local-user <key>`.
@@ -842,7 +843,7 @@ variables, `GNUPGHOME` and nothing else inherited (`env_clear`, then `PATH`).
 grammar is fixed now.
 
 Commands build `Signing` from the config (`log.gpg_key` empty means `None`; `log.seal_dir` empty means `None`),
-`Gpg::find(None)`, and print warnings from `SealOutcome.warning` on stderr. `verify` passes
+`Gpg::find(None)` with `allow_tty(true)` for `seal` and `export`, and print warnings from `SealOutcome.warning` on stderr. `verify` passes
 `VerifyOptions { gpg, seal_dir, rebuilder: None }` and exits with `report.exit_code()`.
 
 `main`: `tracing_subscriber` to stderr at the level of `DFIR_HARNESS_LOG` (default `warn`), to

@@ -536,7 +536,8 @@ commands on an unbounded channel. One run:
    (forwarding output as `ToolOutput`), emit `ToolEnd`. A call id already answered in this message is rejected
    with `by: "invalid"`.
 7. Emit `TurnEnd`. If the message had tool calls, go to 2. Otherwise end the run as `Done`.
-8. At the end of a run: with `seal_on_idle`, `Session::seal(Idle, …)` and emit `Sealed`; emit `RunEnd`.
+8. At the end of a run: with `seal_on_idle`, seal with reason `idle` on a blocking thread through
+   `dfh_session::seal(dir, …)` (D26), emit `Sealed`, or `Warning` with the outcome's warning; emit `RunEnd`.
 
 - [ ] **Step 1: Write the failing tests**
 

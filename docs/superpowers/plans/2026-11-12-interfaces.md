@@ -38,10 +38,12 @@ The spec leaves these open. They are decided here so the plans agree; each is th
 | D19 | Diagnostics: `DFIR_HARNESS_LOG` (level, default `warn`) and `DFIR_HARNESS_LOG_FILE`. In the TUI, diagnostics go to the file or nowhere. | The spec names no config key; stderr would corrupt the TUI. |
 | D20 | `verify.py` uses the caller's keyring by default. `--bundled-keys` imports `keys/` into a temporary home and reports `key_bundled` as a warning with the fingerprints. | Keys shipped with the export cannot vouch for themselves. |
 | D21 | `time` handling uses `chrono` (clock, std), `uuid` v4 for ids. | Same as factum, whose code is copied. |
+| D22 | `reqwest` 0.13 with `default-features = false, features = ["rustls-no-provider"]`, and `rustls` with `ring` installed as the process default provider. No HTTP/2, no system proxy. | `reqwest`'s `rustls` feature selects aws-lc-rs, which the manifest's licence list and the musl cross build do not want. |
 | D23 | Anthropic requests send `anthropic-version: 2026-10-21` and `x-api-key`. The `[models.x.sampling]` table is merged into the body as given, so `thinking`, `output_config` and the like are set there; a key the server rejects is the server's 400, shown as it is. No beta header is sent. | The current API version. On it, and on current Claude models on any version, `temperature`, `top_p` and `top_k` are rejected; the harness does not second-guess the table. |
 | D24 | Thinking blocks are replayed only to an Anthropic endpoint, only for the model that wrote them, only when they carry a signature, and only from assistant messages logged after the newest `compaction`, `resume` or `model_change` entry on the branch. If the server still answers 400 with "`signature` in `thinking` block", the request is sent once more with no thinking blocks. | Current Claude models bind a thinking block to the unedited history before it; keep-tail compaction and a changed system prompt break that binding (see "preserved thinking" in Anthropic's migration guide). Dropping a leading run of blocks is allowed. |
 | D25 | A tool call that never runs (unknown tool, invalid arguments, cut off by `length`) is still logged as a `tool_call` and a `tool_result` entry, with `policy.by` saying why. Tool results are not `message` entries; the context builder turns `tool_result` entries into tool-result messages. | One record per call, whatever happened to it. |
-| D22 | `reqwest` 0.13 with `default-features = false, features = ["rustls-no-provider"]`, and `rustls` with `ring` installed as the process default provider. No HTTP/2, no system proxy. | `reqwest`'s `rustls` feature selects aws-lc-rs, which the manifest's licence list and the musl cross build do not want. |
+| D26 | Seals made by a running agent call gpg with `--no-tty`, on a blocking thread, through the free function `seal` (D5). A key that needs a terminal pinentry therefore yields an unsigned seal and a warning; `dfir-harness seal --sign-unsigned`, run from a shell, allows the terminal. | A curses pinentry would fight the TUI and block the loop. |
+| D27 | Every approval question, for a program or a connection, is asked through one helper that also writes the `approval` entry. A question withdrawn by an abort is logged with the answer `withdrawn`. | "Every question and answer is a log entry." |
 
 ## I1. Workspace
 
@@ -139,6 +141,7 @@ pub fn sign_unsigned(session_dir: &Path, signing: &Signing) -> Result<Vec<PathBu
 pub struct Gpg { /* binary, home */ }
 impl Gpg {
     pub fn find(home: Option<&Path>) -> Option<Gpg>;
+    pub fn allow_tty(self, allow: bool) -> Gpg;    // default false: gpg gets --no-tty and never takes the terminal
     pub fn clearsign(&self, key: &str, text: &str) -> Result<String>;
     pub fn detach_sign(&self, key: &str, data: &[u8]) -> Result<String>;
     pub fn verify_clearsigned(&self, block: &str) -> SignatureCheck;
@@ -227,7 +230,7 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 | `model_request` | agent, 3 | `{"body_sha256","model","sampling":{…},"builder":1,"purpose":"turn"\|"compaction","thinking_replayed":bool}` |
 | `tool_call` | agent, 2 | `{"call":"t12","tool","arguments":{…},"provider_id","program":{"path","sha256"}\|null,"network":bool,"sandbox":Applied\|null,"limits":{"memory_mb","pids","timeout_s"},"policy":{"outcome":"allow"\|"deny","by","reason"}}` |
 | `tool_result` | agent, 2 | `{"call","exit","signal","timed_out","duration_ms","output":BlobRef\|null,"output_capped":bool,"truncated":bool,"applied":Applied\|null,"is_error":bool,"text","image":{"mime","data"}\|null}` |
-| `approval` | agent, 2 | `{"id":"a3","kind":"exec"\|"connect","call","subject","detail":{…},"answer":"once"\|"directory"\|"always"\|"deny"\|"timeout","note"}` |
+| `approval` | agent, 2 | `{"id":"a3","kind":"exec"\|"connect","call","subject","detail":{…},"answer":"once"\|"directory"\|"always"\|"deny"\|"timeout"\|"withdrawn","note"}` |
 | `net` | agent, 2 | `{"call","host","port","address","decision":"allow"\|"deny","by","bytes_up","bytes_down","duration_ms"}` |
 | `inputs` | agent, 3 | `{"phase":"start"\|"close","listing":BlobRef,"files","bytes","matches":bool\|null,"changed":[…]}` |
 | `compaction` | agent, 4 | `{"summary","first_kept":"<entry id>","tokens_before"}` |
@@ -237,7 +240,7 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 | `close` | session, 1 | `{}` |
 
 - `policy.by`: `builtin`, `rule_always`, `rule_dir`, `approval_once`, `approval_directory`, `approval_always`,
-  `default`, `profile`, `mode_off`, `denied`, `timeout`, `no_approver`, `unknown_tool`, `invalid`, `length`,
+  `default`, `profile`, `mode_off`, `denied`, `timeout`, `withdrawn`, `no_approver`, `unknown_tool`, `invalid`, `length`,
   `not_found`.
 - `ModelIdentity`: `{"name","api","base_url","model","context_window","max_tokens","images":bool,"sampling":{…},"file_sha256","verified":bool,"server":{…}|null}`.
 
