@@ -582,22 +582,27 @@ fn the_seal_payload_has_its_pinned_form() {
   `tests/common/mod.rs` with `pub struct Case { name, mutate: fn(&Fixture), fails: &[&str], warns: &[&str] }` and
   `pub fn cases() -> Vec<Case>`, reused by task 8.
 
-The fixture: a session of 6 entries, one of them referencing a blob; a signed seal at size 4 and one at size 6,
-both copied to a seal folder; the signer's key ultimately trusted in the fixture's GPG home.
+The fixture: a session of 6 hand-written canonical lines (fixed `t`, `mono_ms` and ids, proper parents; line 5 is a
+`resume` whose `mono_ms` starts again, line 6 references a blob), written to `log.jsonl` in a session directory with
+`blobs/` and `seals/`; sealed with the free `seal` (reason Manual, signed, with a seal folder) at 4 lines, then
+lines 5 and 6 appended and sealed again; the signer's key ultimately trusted in the fixture's GPG home. "Before
+sealing" in the table means the hand-written lines are changed before they are written. The FAIL and WARN sets
+follow from the check rules of step 3 (ruling R4); `Case` and `Fixture` in `tests/common/mod.rs` also carry the
+GPG home each case verifies with, for task 8.
 
 - [ ] **Step 1: Write the cases and the failing test**
 
 | Case | Mutation | FAIL | WARN |
 |---|---|---|---|
 | `untouched` | none | | |
-| `a_changed_entry` | change one digit inside line 3 | `seal_mismatch` | |
-| `a_removed_entry` | delete line 3 | `entry_seq`, `seal_mismatch` | |
-| `reordered_entries` | swap lines 3 and 4 | `entry_seq`, `seal_mismatch` | |
+| `a_changed_entry` | change one digit inside the `data` of line 3 | `seal_mismatch` | |
+| `a_removed_entry` | delete line 3 | `entry_seq`, `entry_parent`, `seal_mismatch`, `seal_beyond_log` | |
+| `reordered_entries` | swap lines 3 and 4 | `entry_seq`, `entry_parent`, `entry_time`, `seal_mismatch` | |
 | `a_truncated_log` | delete lines 5 and 6 | `seal_beyond_log` | |
 | `an_altered_blob` | append a byte to the blob | `blob_altered` | |
 | `a_removed_blob` | delete the blob | `blob_missing` | |
-| `an_altered_seal` | change the tree size digit inside the newest `.asc` | `signature_invalid` | |
-| `a_forged_seal` | replace the newest seal by one signed with the same key over a different `root_hash` | `seal_mismatch` | |
+| `an_altered_seal` | change the tree size 6 to 5 inside the newest `.asc` | `signature_invalid`, `seal_mismatch`, `seal_copy_mismatch` | `unsealed_entries` |
+| `a_forged_seal` | replace the newest seal by one signed with the same key over a different `root_hash` | `seal_mismatch`, `seal_copy_mismatch` | |
 | `an_unknown_key` | verify with a GPG home that lacks the key | `key_unknown` | |
 | `an_untrusted_key` | verify with a GPG home that imported the key | `key_untrusted` | |
 | `a_removed_seal` | delete the newest local seal, keep its copy | `seal_removed` | `unsealed_entries` |
@@ -608,9 +613,9 @@ both copied to a seal folder; the signer's key ultimately trusted in the fixture
 | `a_seal_signed_later` | `write_unsigned_seal` with `created_utc` ten minutes ago, then `sign_unsigned` | | `seal_signed_later` |
 | `no_seals` | delete `seals/` and the copies | | `no_seals` |
 | `a_trailing_fragment` | append `{"seq"` without newline | | `trailing_fragment` |
-| `a_dangling_parent` | fixture built from hand-written lines, entry 3 has parent `deadbeef` | `entry_parent` | |
-| `time_running_backwards` | hand-written lines, `mono_ms` 500 then 400 in one attachment | `entry_time` | |
-| `a_line_that_is_not_utf8` | replace line 3 by `\xff\xfe` plus 2 MiB of `a` | `entry_malformed`, `seal_mismatch` | |
+| `a_dangling_parent` | before sealing, line 3 gets parent `deadbeef` | `entry_parent` | |
+| `time_running_backwards` | before sealing, lines 3 and 4 get `mono_ms` 500 and 400 (one attachment) | `entry_time` | |
+| `a_line_that_is_not_utf8` | replace line 3 by `\xff\xfe` plus 2 MiB of `a` | `entry_malformed`, `entry_parent`, `seal_mismatch` | |
 | `signed_seals_without_gpg` | `VerifyOptions { gpg: None, .. }` | `gpg_missing` | |
 
 ```rust
