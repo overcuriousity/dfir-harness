@@ -197,12 +197,12 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
     config.sandbox.tools_dir = if tools_dir == DEFAULT_TOOLS_DIR {
         paths::data_dir(env).join("tools")
     } else {
-        expand_tilde(&tools_dir, home, "sandbox.tools_dir")?.into()
+        absolute_path(&tools_dir, home, "sandbox.tools_dir")?.into()
     };
-    config.log.seal_dir = expand_tilde(&config.log.seal_dir, home, "log.seal_dir")?;
+    config.log.seal_dir = absolute_path(&config.log.seal_dir, home, "log.seal_dir")?;
     for (name, model) in &mut config.models {
-        model.file = expand_tilde(&model.file, home, &format!("models.{name}.file"))?;
-        model.api_key_file = expand_tilde(&model.api_key_file, home, &format!("models.{name}.api_key_file"))?;
+        model.file = absolute_path(&model.file, home, &format!("models.{name}.file"))?;
+        model.api_key_file = absolute_path(&model.api_key_file, home, &format!("models.{name}.api_key_file"))?;
         if !model.api_key_file.is_empty() {
             let text = std::fs::read_to_string(&model.api_key_file).map_err(|e| {
                 bad(format!("cannot read api_key_file `{}` of model `{name}`: {}.", model.api_key_file, e.kind()))
@@ -333,14 +333,20 @@ fn check_table(table: &toml::Table, known: &[&str], prefix: &str) -> Result<()> 
     }
 }
 
-fn expand_tilde(value: &str, home: Option<&str>, key: &str) -> Result<String> {
-    match value.strip_prefix('~') {
+/// `~` expanded; empty stays empty (unset). A relative path would be read from the working directory, which spec
+/// section 4 rules out, so it is refused.
+fn absolute_path(value: &str, home: Option<&str>, key: &str) -> Result<String> {
+    let expanded = match value.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => match home {
-            Some(home) => Ok(format!("{home}{rest}")),
-            None => Err(bad(format!("`{key}` starts with `~` but HOME is not set; write an absolute path."))),
+            Some(home) => format!("{home}{rest}"),
+            None => return Err(bad(format!("`{key}` starts with `~` but HOME is not set; write an absolute path."))),
         },
-        _ => Ok(value.to_string()),
+        _ => value.to_string(),
+    };
+    if !expanded.is_empty() && !Path::new(&expanded).is_absolute() {
+        return Err(bad(format!("`{key}` is the relative path `{value}`; write an absolute path.")));
     }
+    Ok(expanded)
 }
 
 #[cfg(test)]
@@ -573,6 +579,32 @@ context_window = 65536
         let c = load(d.path(), &env(&[("DFIR_HARNESS__MODELS__LOCAL__NAME", "x")])).unwrap();
         assert_eq!(c.models.len(), 1);
         assert_eq!(c.models["Local"].name, "x");
+    }
+
+    #[test]
+    fn an_unreadable_config_file_is_one_sentence_that_names_it() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("config.toml")).unwrap();
+        let err = load(d.path(), &BTreeMap::new()).unwrap_err().to_string();
+        let prefix = format!("Could not read {}: ", d.path().join("config.toml").display());
+        assert!(err.starts_with(&prefix) && err.ends_with('.'), "{err}");
+    }
+
+    #[test]
+    fn a_relative_path_is_refused_naming_the_key() {
+        let cases = [
+            ("DFIR_HARNESS__LOG__SEAL_DIR", "seals", "log.seal_dir"),
+            ("DFIR_HARNESS__SANDBOX__TOOLS_DIR", "./tools", "sandbox.tools_dir"),
+            ("DFIR_HARNESS__MODELS__LOCAL__FILE", "w.gguf", "models.local.file"),
+            ("DFIR_HARNESS__MODELS__LOCAL__API_KEY_FILE", "key", "models.local.api_key_file"),
+            ("DFIR_HARNESS__LOG__SEAL_DIR", "~seals", "log.seal_dir"),
+        ];
+        for (var, value, key) in cases {
+            let err = env_error(MINIMUM, &[(var, value), ("HOME", "/home/a")]);
+            assert_eq!(err, format!("config.toml: `{key}` is the relative path `{value}`; write an absolute path."));
+        }
+        let c = load(dir_with(MINIMUM).path(), &env(&[("DFIR_HARNESS__LOG__SEAL_DIR", "")])).unwrap();
+        assert_eq!(c.log.seal_dir, "");
     }
 
     #[test]

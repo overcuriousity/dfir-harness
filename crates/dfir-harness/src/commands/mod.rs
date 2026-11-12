@@ -20,7 +20,14 @@ pub struct Context {
 
 pub fn run(cli: Cli, context: &Context) -> Result<i32> {
     match cli.command {
-        Some(Command::Verify { session, verbose }) => verify::run(context, &session, verbose),
+        Some(Command::Verify { session, verbose, seal_dir, no_seal_dir }) => {
+            let seal_dir = match (no_seal_dir, seal_dir) {
+                (true, _) => verify::SealDir::None,
+                (false, Some(dir)) => verify::SealDir::Given(dir),
+                (false, None) => verify::SealDir::FromConfig,
+            };
+            verify::run(context, &session, verbose, seal_dir)
+        }
         Some(Command::Export { session, out }) => export::run(context, &session, &out),
         Some(Command::Seal { session, sign_unsigned }) => seal::run(context, &session, sign_unsigned),
         Some(Command::Sessions) => later("sessions", 4),

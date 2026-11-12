@@ -13,7 +13,11 @@ pub fn run(context: &Context, session: &str, sign_only: bool) -> Result<i32> {
         if parts.gpg.is_none() {
             return Err(CliError::Message("gpg was not found on PATH, so nothing can be signed.".into()));
         }
-        for file in sign_unsigned(&dir, &parts.signing())? {
+        let signed = sign_unsigned(&dir, &parts.signing())?;
+        if signed.is_empty() {
+            println!("No unsigned seals.");
+        }
+        for file in signed {
             println!("{}", file.display());
         }
         return Ok(0);

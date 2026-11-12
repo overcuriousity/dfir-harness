@@ -9,7 +9,7 @@ pub enum CliError {
     /// one complete sentence, shown as it is
     #[error("{0}")]
     Message(String),
-    #[error("cannot read {}: {source}.", path.display())]
+    #[error("Could not read {}: {source}.", path.display())]
     Io { path: PathBuf, source: std::io::Error },
 }
 

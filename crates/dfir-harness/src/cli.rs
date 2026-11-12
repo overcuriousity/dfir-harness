@@ -21,6 +21,12 @@ pub enum Command {
         /// Also list notes and good seals.
         #[arg(long)]
         verbose: bool,
+        /// Check the seal copies in DIR instead of `log.seal_dir`.
+        #[arg(long, value_name = "DIR", conflicts_with = "no_seal_dir")]
+        seal_dir: Option<PathBuf>,
+        /// Do not check seal copies, such as for a colleague's session.
+        #[arg(long)]
+        no_seal_dir: bool,
     },
     /// Copy a session with its keys and a standalone verify.py into a new folder.
     Export {

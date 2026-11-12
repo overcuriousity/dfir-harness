@@ -255,3 +255,130 @@ fn later_stage_commands_say_when_they_arrive() {
         assert_eq!((ran.code, ran.stderr.trim_end()), (1, text));
     }
 }
+
+/// A signed export of a sealed six-entry session, in `<work>/evidence-out`.
+fn exported(env: &Env) -> (String, PathBuf, PathBuf) {
+    env.configure_key(None);
+    let (id, dir) = env.session(6);
+    let out = env.work.path().join("evidence-out");
+    let ran = env.run(&["export", &id, "--out", out.to_str().unwrap()]);
+    assert_eq!((ran.code, ran.stderr.as_str()), (0, ""), "{}", ran.stdout);
+    (id, dir, out)
+}
+
+#[test]
+fn verify_of_an_export_folder_checks_its_manifest() {
+    let Some(env) = keyed() else { return };
+    let (_, _, out) = exported(&env);
+    let verified = env.run(&["verify", out.to_str().unwrap()]);
+    assert_eq!((verified.code, verified.last_line()), (0, "RESULT OK entries=6 seals=1"), "{}", verified.stdout);
+    common_append(&out.join("verify.py"), b"# changed\n");
+    let verified = env.run(&["verify", out.to_str().unwrap()]);
+    assert_eq!(verified.code, 1, "{}", verified.stdout);
+    assert!(
+        verified.stdout.contains("FAIL manifest_mismatch: verify.py has changed since the export"),
+        "{}",
+        verified.stdout
+    );
+}
+
+#[test]
+fn seal_and_export_refuse_an_export_folder() {
+    let Some(env) = keyed() else { return };
+    let (_, _, out) = exported(&env);
+    let expected = format!("{} is an export folder; seal or export the original session.\n", out.display());
+    let again = env.work.path().join("again");
+    for args in [
+        vec!["seal", out.to_str().unwrap()],
+        vec!["seal", out.to_str().unwrap(), "--sign-unsigned"],
+        vec!["export", out.to_str().unwrap(), "--out", again.to_str().unwrap()],
+    ] {
+        let ran = env.run(&args);
+        assert_eq!((ran.code, ran.stderr.as_str(), ran.stdout.as_str()), (1, expected.as_str(), ""), "{args:?}");
+    }
+    assert!(!again.exists() && !out.join("seals").exists());
+}
+
+#[test]
+fn verify_takes_the_seal_folder_from_the_command_line_over_the_config() {
+    let Some(env) = keyed() else { return };
+    let seal_dir = TempDir::new().unwrap();
+    env.configure_key(Some(seal_dir.path()));
+    let (id, _) = env.session(6);
+    assert_eq!(env.run(&["seal", &id]).code, 0);
+    assert_eq!(env.run(&["verify", &id]).last_line(), "RESULT OK entries=6 seals=1");
+
+    let unmounted = seal_dir.path().join("unmounted");
+    env.configure_key(Some(&unmounted));
+    let verified = env.run(&["verify", &id]);
+    assert_eq!((verified.code, verified.last_line()), (0, "RESULT WARN entries=6 seals=1"), "{}", verified.stdout);
+    let warnings: Vec<&str> = verified.stdout.lines().filter(|line| line.starts_with("WARN ")).collect();
+    assert_eq!(
+        warnings,
+        [format!(
+            "WARN seal_copy_missing: the seal folder {} does not exist, so no seal copy was checked",
+            unmounted.display()
+        )]
+    );
+
+    for args in
+        [vec!["verify", &id, "--seal-dir", seal_dir.path().to_str().unwrap()], vec!["verify", &id, "--no-seal-dir"]]
+    {
+        let verified = env.run(&args);
+        assert_eq!(
+            (verified.code, verified.last_line()),
+            (0, "RESULT OK entries=6 seals=1"),
+            "{args:?}\n{}",
+            verified.stdout
+        );
+    }
+    let both = env.run(&["verify", &id, "--no-seal-dir", "--seal-dir", seal_dir.path().to_str().unwrap()]);
+    assert_eq!(both.code, 2, "{}", both.stderr);
+}
+
+#[test]
+fn no_seal_dir_lets_a_colleagues_unsigned_session_verify_without_session_unknown() {
+    let Some(env) = Env::new(false) else { return };
+    let seal_dir = TempDir::new().unwrap();
+    env.write_config(&format!("[log]\nseal_dir = \"{}\"\n", seal_dir.path().display()));
+    let (id, dir) = env.session(6);
+    assert_eq!(env.run(&["seal", &id]).code, 0);
+    // renamed, the folder no longer names its session, and an unsigned seal is no one's word for it
+    let theirs = env.work.path().join("from-a-colleague");
+    std::fs::rename(&dir, &theirs).unwrap();
+    let checked = env.run(&["verify", theirs.to_str().unwrap()]);
+    assert!(checked.stdout.contains("FAIL session_unknown:"), "{}", checked.stdout);
+    let checked = env.run(&["verify", theirs.to_str().unwrap(), "--no-seal-dir"]);
+    assert_eq!((checked.code, checked.last_line()), (0, "RESULT WARN entries=6 seals=1"), "{}", checked.stdout);
+    assert!(checked.stdout.starts_with("WARN seal_unsigned: "), "{}", checked.stdout);
+}
+
+#[test]
+fn sign_unsigned_with_nothing_to_sign_says_so() {
+    let Some(env) = keyed() else { return };
+    env.configure_key(None);
+    let (id, _) = env.session(3);
+    assert_eq!(env.run(&["seal", &id]).code, 0);
+    let ran = env.run(&["seal", &id, "--sign-unsigned"]);
+    assert_eq!((ran.code, ran.stdout.as_str(), ran.stderr.as_str()), (0, "No unsigned seals.\n", ""));
+}
+
+#[test]
+fn export_prints_the_warnings_of_a_key_that_cannot_sign() {
+    let Some(env) = keyed() else { return };
+    env.write_config("[log]\ngpg_key = \"0000000000000000000000000000000000000000\"\n");
+    let (id, _) = env.session(3);
+    let out = env.work.path().join("out");
+    let ran = env.run(&["export", &id, "--out", out.to_str().unwrap()]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let lines: Vec<&str> = ran.stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", ran.stderr);
+    assert!(lines[0].starts_with("The seal was written unsigned ("), "{}", lines[0]);
+    assert!(lines[1].starts_with("The manifest was written unsigned ("), "{}", lines[1]);
+    assert!(ran.stdout.contains("manifest unsigned"), "{}", ran.stdout);
+}
+
+fn common_append(path: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(bytes).unwrap();
+}
