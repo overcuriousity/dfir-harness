@@ -1,7 +1,16 @@
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use dfh_sandbox::{CallKind, FsView, LevelRequest, Limits, ToolRequest, WorkerReport, WorkerRequest, resolve_program};
+use tempfile::TempDir;
+
+/// The default `system_paths` of the configuration.
+pub const SYSTEM_PATHS: [&str; 8] = ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt"];
 
 pub fn worker() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dfh-worker"));
@@ -27,4 +36,82 @@ pub fn userns_available() -> bool {
 
 pub fn host_python3() -> Option<PathBuf> {
     ["/usr/bin/python3", "/usr/local/bin/python3"].iter().map(PathBuf::from).find(|p| p.exists())
+}
+
+/// The working, read-only, tools and outputs directories of one test, side by side in `root`.
+pub struct Dirs {
+    pub root: TempDir,
+    pub work: PathBuf,
+    pub ro: PathBuf,
+    pub tools: PathBuf,
+    pub outputs: PathBuf,
+}
+
+/// Fresh directories under the cargo target directory: `/tmp` is replaced inside the sandbox.
+pub fn sandbox_dirs() -> Dirs {
+    sandbox_dirs_in(Path::new(env!("CARGO_TARGET_TMPDIR")))
+}
+
+pub fn sandbox_dirs_in(parent: &Path) -> Dirs {
+    let root = tempfile::Builder::new().prefix("sandbox-").tempdir_in(parent).unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let [work, ro, tools, outputs] = ["work", "ro", "tools", "outputs"].map(|name| base.join(name));
+    for dir in [&work, &ro, &tools, &outputs] {
+        fs::create_dir(dir).unwrap();
+    }
+    Dirs { root, work, ro, tools, outputs }
+}
+
+impl Dirs {
+    pub fn view(&self) -> FsView {
+        FsView {
+            workdir: self.work.clone(),
+            ro_paths: vec![self.ro.clone()],
+            tools_dir: self.tools.clone(),
+            outputs_dir: Some(self.outputs.clone()),
+            system_paths: SYSTEM_PATHS.iter().map(PathBuf::from).collect(),
+            tmp_exec: false,
+        }
+    }
+
+    /// An analysis call of `argv`, resolved as the harness resolves it.
+    pub fn exec(&self, argv: &[&str]) -> WorkerRequest {
+        request(self.view(), argv)
+    }
+}
+
+pub fn request(view: FsView, argv: &[&str]) -> WorkerRequest {
+    let program = resolve_program(argv[0], &view).unwrap_or_else(|| panic!("{} resolves nowhere", argv[0]));
+    WorkerRequest {
+        tool: ToolRequest::Exec { program, argv: argv.iter().map(|arg| arg.to_string()).collect() },
+        call: CallKind::Analysis,
+        level: LevelRequest::Auto,
+        view,
+        limits: Limits { memory_mb: 1024, pids: 256, timeout_s: 30, cgroup: None },
+        env: BTreeMap::new(),
+    }
+}
+
+/// Runs one request through the worker binary; returns its stdout and the report on the last line of stderr.
+/// `DFH_CANARY=1` is set on the worker so that tests can check nothing of the caller's environment passes.
+pub fn run(request: &WorkerRequest) -> (Vec<u8>, WorkerReport) {
+    let mut child = dfh_sandbox::worker_command(Path::new(env!("CARGO_BIN_EXE_dfh-worker")))
+        .env("DFH_CANARY", "1")
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&serde_json::to_vec(request).unwrap()).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "worker failed: {:?}\n{stderr}", out.status);
+    let last = stderr.lines().last().unwrap_or_else(|| panic!("no report on stderr"));
+    let report = serde_json::from_str(last).unwrap_or_else(|e| panic!("no report ({e}) in:\n{stderr}"));
+    (out.stdout, report)
+}
+
+/// `/bin/sh -c script` as an analysis call; returns the combined output and the report.
+pub fn sh(dirs: &Dirs, script: &str) -> (String, WorkerReport) {
+    let (out, report) = run(&dirs.exec(&["sh", "-c", script]));
+    (String::from_utf8_lossy(&out).into_owned(), report)
 }

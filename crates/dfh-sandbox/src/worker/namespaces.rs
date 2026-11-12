@@ -1,12 +1,16 @@
 use std::fs;
-use std::process::ExitCode;
+use std::process::{ExitCode, Stdio};
 
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
-use nix::unistd::{getegid, geteuid};
+use nix::sys::prctl::set_pdeathsig;
+use nix::sys::signal::Signal;
+use nix::unistd::{Gid, Uid, getegid, geteuid, getppid};
 
-use super::{Proof, exit_code, next_stage};
-use crate::error::{Result, io, sys};
+use super::init::namespaced;
+use super::{failed, next_stage, nothing_applied, relay_report, write_report};
+use crate::error::{Result, SandboxError, io, sys};
+use crate::protocol::WorkerReport;
 
 /// Exits 0 when this process may create a user namespace, map its ids and mount in it. A kernel can allow the
 /// `unshare` and still give the namespace no capabilities (Ubuntu's AppArmor userns restriction), so all three run.
@@ -19,7 +23,22 @@ pub(super) fn probe() -> ExitCode {
 }
 
 /// Creates the namespaces, becomes uid 0 in them and starts init, which the new PID namespace makes PID 1.
-pub(super) fn run(proof: Proof) -> Result<ExitCode> {
+/// `launcher` is the pid of the parent this stage must die with.
+pub(super) fn run(launcher: &str) -> ExitCode {
+    let report = match create_namespaces(launcher) {
+        Ok((uid, gid)) => start_init(uid, gid),
+        Err(error) => failed(nothing_applied(), &error),
+    };
+    write_report(&report)
+}
+
+/// Returns the ids this stage had on the host, which init maps back to.
+fn create_namespaces(launcher: &str) -> Result<(Uid, Gid)> {
+    set_pdeathsig(Signal::SIGKILL).map_err(sys("ask to end with the launcher"))?;
+    // The launcher may have ended before the request above took effect.
+    if getppid().to_string() != launcher {
+        return Err(SandboxError::Orphaned);
+    }
     // The kernel lets an unprivileged process map exactly its effective ids.
     let (uid, gid) = (geteuid(), getegid());
     unshare(
@@ -32,10 +51,21 @@ pub(super) fn run(proof: Proof) -> Result<ExitCode> {
     )
     .map_err(sys("create the namespaces"))?;
     write_id_maps(&format!("0 {uid} 1"), &format!("0 {gid} 1"))?;
-    let status = next_stage(&["init", proof.name(), &uid.to_string(), &gid.to_string()])
-        .status()
-        .map_err(io("start init in the new PID namespace"))?;
-    Ok(exit_code(status))
+    Ok((uid, gid))
+}
+
+/// Init reads the request from the stdin it inherits from this stage.
+fn start_init(uid: Uid, gid: Gid) -> WorkerReport {
+    let run = || -> Result<WorkerReport> {
+        let mut child = next_stage(&["init", &uid.to_string(), &gid.to_string()])
+            .stdin(Stdio::inherit())
+            .spawn()
+            .map_err(io("start init in the new PID namespace"))?;
+        let report = relay_report(&mut child)?;
+        let status = child.wait().map_err(io("wait for init"))?;
+        report.ok_or(SandboxError::NoReport { stage: "init", status })
+    };
+    run().unwrap_or_else(|error| failed(namespaced(), &error))
 }
 
 /// Maps one id each; `setgroups` must be denied first or an unprivileged process may not write `gid_map`.

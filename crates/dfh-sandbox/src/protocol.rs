@@ -1,8 +1,84 @@
 //! The request protocol between the harness and one worker process.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+/// The one request a worker reads from stdin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerRequest {
+    pub tool: ToolRequest,
+    pub call: CallKind,
+    pub level: LevelRequest,
+    pub view: FsView,
+    pub limits: Limits,
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum ToolRequest {
+    Read {
+        path: PathBuf,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    },
+    Write {
+        path: PathBuf,
+        content: String,
+    },
+    Edit {
+        path: PathBuf,
+        edits: Vec<TextEdit>,
+    },
+    /// `program` is the absolute path the harness resolved (D13); `argv[0]` is passed as given.
+    Exec {
+        program: PathBuf,
+        argv: Vec<String>,
+    },
+    HashTree {
+        roots: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextEdit {
+    pub old_text: String,
+    pub new_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallKind {
+    Analysis,
+    Network(NetworkRoute),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkRoute {
+    /// The harness's Unix socket on the host.
+    pub proxy_socket: PathBuf,
+    /// The loopback port inside the sandbox that is relayed to the socket.
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LevelRequest {
+    Auto,
+    Off,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsView {
+    pub workdir: PathBuf,
+    pub ro_paths: Vec<PathBuf>,
+    pub tools_dir: PathBuf,
+    pub outputs_dir: Option<PathBuf>,
+    pub system_paths: Vec<PathBuf>,
+    pub tmp_exec: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
@@ -11,4 +87,89 @@ pub struct Limits {
     pub timeout_s: u64,
     /// A call group the worker joins before anything else.
     pub cgroup: Option<PathBuf>,
+}
+
+/// The sandbox layers one call ran under.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Applied {
+    /// "full", "degraded" or "off".
+    pub level: String,
+    pub userns: bool,
+    pub mountns: bool,
+    pub pidns: bool,
+    pub netns: bool,
+    pub ipcns: bool,
+    pub utsns: bool,
+    pub landlock_abi: Option<u8>,
+    pub seccomp: bool,
+    pub cgroup: bool,
+    pub rlimits: bool,
+    pub uid: UidMode,
+    pub net: NetEnforcement,
+    /// One phrase per layer not applied, for the user.
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UidMode {
+    /// The program runs as the invoking user's uid.
+    Invoking,
+    /// uid 0 of the sandbox's user namespace, with every capability dropped.
+    RootNoCaps,
+    #[default]
+    Unchanged,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetEnforcement {
+    #[default]
+    #[serde(rename = "none")]
+    None_,
+    Namespace,
+    LandlockPort,
+    ProxyEnvOnly,
+}
+
+/// The last line of the worker's stderr.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerReport {
+    pub applied: Applied,
+    pub exit: Option<i32>,
+    pub signal: Option<i32>,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    /// Set when the sandbox could not be set up; the program did not run then.
+    pub error: Option<String>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_reads_as_the_tagged_json_of_the_interface() {
+        let text = r#"{
+            "tool": {"tool": "exec", "program": "/usr/bin/true", "argv": ["true"]},
+            "call": {"network": {"proxy_socket": "/run/p.sock", "port": 3128}},
+            "level": "auto",
+            "view": {"workdir": "/w", "ro_paths": ["/e"], "tools_dir": "/t", "outputs_dir": null,
+                     "system_paths": ["/usr"], "tmp_exec": false},
+            "limits": {"memory_mb": 64, "pids": 8, "timeout_s": 5, "cgroup": null},
+            "env": {"A": "1"}
+        }"#;
+        let request: WorkerRequest = serde_json::from_str(text).unwrap();
+        assert_eq!(request.tool, ToolRequest::Exec { program: "/usr/bin/true".into(), argv: vec!["true".into()] });
+        assert_eq!(request.call, CallKind::Network(NetworkRoute { proxy_socket: "/run/p.sock".into(), port: 3128 }));
+        let analysis: CallKind = serde_json::from_str(r#""analysis""#).unwrap();
+        assert_eq!(analysis, CallKind::Analysis);
+    }
+
+    #[test]
+    fn the_enforcement_none_is_written_without_its_underscore() {
+        assert_eq!(serde_json::to_string(&NetEnforcement::None_).unwrap(), r#""none""#);
+        assert_eq!(serde_json::to_string(&UidMode::RootNoCaps).unwrap(), r#""root_no_caps""#);
+    }
 }

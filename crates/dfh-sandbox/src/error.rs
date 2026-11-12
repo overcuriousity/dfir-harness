@@ -14,6 +14,14 @@ pub enum SandboxError {
     NoCgroupKill(std::path::PathBuf),
     #[error("The worker does not understand the arguments {0:?}; it is started only by dfir-harness itself.")]
     Usage(Vec<String>),
+    #[error("The worker could not read its request ({0}); the request is written only by dfir-harness itself.")]
+    Request(#[from] serde_json::Error),
+    #[error("The sandbox cannot run {0} yet; this build of the worker runs programs only.")]
+    NotYet(&'static str),
+    #[error("The worker's launcher ended before the namespace stage could ask to end with it.")]
+    Orphaned,
+    #[error("The sandbox's {stage} ended without a report ({status}).")]
+    NoReport { stage: &'static str, status: std::process::ExitStatus },
 }
 
 pub type Result<T> = std::result::Result<T, SandboxError>;

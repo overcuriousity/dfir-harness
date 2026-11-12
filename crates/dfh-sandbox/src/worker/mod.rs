@@ -1,91 +1,45 @@
 //! The worker: a launcher in the host's namespaces, a namespace stage, and an init stage that is PID 1.
+//!
+//! The request travels on stdin from the launcher through the namespace stage to init. The program's output goes
+//! straight to the launcher's stdout. Each stage's stderr is a pipe to its parent, and its last line is the
+//! stage's [`WorkerReport`]; a parent passes the earlier lines on and writes the report again as its own last line.
 
 mod init;
 mod launcher;
+mod mounts;
 mod namespaces;
 mod netlink;
 
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::io::{self, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 
-use crate::error::SandboxError;
+use crate::error::{Result, SandboxError, io};
+use crate::protocol::{Applied, WorkerReport, WorkerRequest};
 
 pub const WORKER_ARG: &str = "__worker";
 
-/// Exit status of a stage whose own setup failed, as opposed to the program's.
-const SETUP_FAILED: u8 = 125;
-
-/// Binds 127.0.0.1, connects to itself, sends one byte and prints what arrives.
-const LOOPBACK_SCRIPT: &str = "import socket\n\
-s = socket.socket()\n\
-s.bind(('127.0.0.1', 0))\n\
-s.listen(1)\n\
-c = socket.create_connection(s.getsockname())\n\
-a, _ = s.accept()\n\
-c.sendall(b'x')\n\
-print(a.recv(1).decode())\n";
-
-/// The fixed requests of the namespace proof. Task 5 replaces them with the request protocol.
-#[derive(Clone, Copy)]
-enum Proof {
-    Root,
-    Pid,
-    Loopback,
-    NetDev,
-}
-
-impl Proof {
-    fn parse(arg: &str) -> Option<Self> {
-        match arg {
-            "proof" => Some(Self::Root),
-            "proof-pid" => Some(Self::Pid),
-            "proof-lo" => Some(Self::Loopback),
-            "proof-netdev" => Some(Self::NetDev),
-            _ => None,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Root => "proof",
-            Self::Pid => "proof-pid",
-            Self::Loopback => "proof-lo",
-            Self::NetDev => "proof-netdev",
-        }
-    }
-
-    fn programs(self) -> &'static [(&'static str, &'static [&'static str])] {
-        match self {
-            Self::Root => &[("/usr/bin/id", &[]), ("/usr/bin/ls", &["/"])],
-            Self::Pid => &[("/usr/bin/cat", &["/proc/self/status"])],
-            Self::NetDev => &[("/usr/bin/cat", &["/proc/net/dev"])],
-            Self::Loopback => &[("python3", &["-c", LOOPBACK_SCRIPT])],
-        }
-    }
-}
+const FULL: &str = "full";
+const DEGRADED: &str = "degraded";
 
 /// Runs the worker; `args` are the arguments after [`WORKER_ARG`]. Must run before anything creates a thread.
 pub fn worker_main(args: &[String]) -> ExitCode {
-    let result = match args {
-        [mode] if mode == "probe-userns" => return namespaces::probe(),
-        [mode] => Proof::parse(mode).map(launcher::run),
-        [stage, mode] if stage == "ns" => Proof::parse(mode).map(namespaces::run),
-        [stage, mode, uid, gid] if stage == "init" => Proof::parse(mode).and_then(|proof| {
-            let uid = uid.parse().ok()?;
-            let gid = gid.parse().ok()?;
-            Some(init::run(proof, uid, gid))
-        }),
-        _ => None,
+    match args {
+        [] => launcher::run(),
+        [mode] if mode == "probe-userns" => namespaces::probe(),
+        [stage, launcher] if stage == "ns" => namespaces::run(launcher),
+        [stage, uid, gid] if stage == "init" => match (uid.parse(), gid.parse()) {
+            (Ok(uid), Ok(gid)) => init::run(uid, gid),
+            _ => usage(args),
+        },
+        _ => usage(args),
     }
-    .unwrap_or_else(|| Err(SandboxError::Usage(args.to_vec())));
-    match result {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::from(SETUP_FAILED)
-        }
-    }
+}
+
+fn usage(args: &[String]) -> ExitCode {
+    eprintln!("{}", SandboxError::Usage(args.to_vec()));
+    ExitCode::FAILURE
 }
 
 /// `exe __worker`, with piped stdio, in a process group of its own so that the harness can kill the whole tree.
@@ -95,17 +49,59 @@ pub fn worker_command(exe: &Path) -> Command {
     command
 }
 
-/// Starts the next stage from the same binary, so that it begins with a single thread.
+/// Starts the next stage from the same binary, so that it begins with a single thread. It inherits stdin and
+/// stdout; its stderr is piped for [`relay_report`].
 fn next_stage(args: &[&str]) -> Command {
     let mut command = Command::new("/proc/self/exe");
-    command.arg(WORKER_ARG).args(args);
+    command.arg(WORKER_ARG).args(args).stderr(Stdio::piped());
     command
 }
 
-fn exit_code(status: ExitStatus) -> ExitCode {
-    match (status.code(), status.signal()) {
-        (Some(code), _) => ExitCode::from(u8::try_from(code).unwrap_or(SETUP_FAILED)),
-        (None, Some(signal)) => ExitCode::from(u8::try_from(128 + signal).unwrap_or(SETUP_FAILED)),
-        (None, None) => ExitCode::from(SETUP_FAILED),
+fn read_request(bytes: &[u8]) -> Result<WorkerRequest> {
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+fn read_stdin() -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    io::stdin().read_to_end(&mut bytes).map_err(io("read the request from stdin"))?;
+    Ok(bytes)
+}
+
+/// Writes the report as the last line of stderr. Exit status 0 says that a report was written.
+fn write_report(report: &WorkerReport) -> ExitCode {
+    let Ok(line) = serde_json::to_string(report) else { return ExitCode::FAILURE };
+    let mut stderr = io::stderr().lock();
+    match writeln!(stderr, "{line}") {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
     }
+}
+
+/// Reads the child's stderr to its end, passes every line but the last on to this stage's stderr, and returns
+/// the report on the last line, or `None` when there is none.
+fn relay_report(child: &mut Child) -> Result<Option<WorkerReport>> {
+    let mut text = Vec::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        stderr.read_to_end(&mut text).map_err(io("read the report of the next stage"))?;
+    }
+    let body = text.strip_suffix(b"\n").unwrap_or(&text);
+    let split = body.iter().rposition(|&byte| byte == b'\n').map_or(0, |newline| newline + 1);
+    let (earlier, last) = body.split_at(split);
+    let report = serde_json::from_slice(last).ok();
+    // Diagnostics only: a stderr that cannot be written loses nothing the harness needs.
+    let mut stderr = io::stderr().lock();
+    let _ = stderr.write_all(earlier);
+    if report.is_none() && !last.is_empty() {
+        let _ = stderr.write_all(last).and_then(|()| stderr.write_all(b"\n"));
+    }
+    Ok(report)
+}
+
+/// The report of a call whose sandbox could not be set up.
+fn failed(applied: Applied, error: &SandboxError) -> WorkerReport {
+    WorkerReport { applied, error: Some(error.to_string()), ..WorkerReport::default() }
+}
+
+fn nothing_applied() -> Applied {
+    Applied { level: DEGRADED.into(), ..Applied::default() }
 }
