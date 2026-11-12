@@ -19,8 +19,6 @@ pub enum SandboxError {
     Usage(Vec<String>),
     #[error("The worker could not read its request ({0}); the request is written only by dfir-harness itself.")]
     Request(#[from] serde_json::Error),
-    #[error("The sandbox cannot run {0} yet; this build of the worker runs programs only.")]
-    NotYet(&'static str),
     #[error("The worker's launcher ended before the {0} could ask to end with it.")]
     Orphaned(&'static str),
     /// A namespace step the kernel refused before anything ran; the launcher runs the call without namespaces.

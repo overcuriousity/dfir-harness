@@ -128,10 +128,7 @@ pub(super) fn run_tool(request: &WorkerRequest, home: &Path, report: &mut Worker
             report.error = report.signal.and_then(|signal| filter_kill_message(signal, &head(program)));
             Ok(())
         }
-        ToolRequest::Read { .. } => Err(SandboxError::NotYet("the read tool")),
-        ToolRequest::Write { .. } => Err(SandboxError::NotYet("the write tool")),
-        ToolRequest::Edit { .. } => Err(SandboxError::NotYet("the edit tool")),
-        ToolRequest::HashTree { .. } => Err(SandboxError::NotYet("the hash_tree tool")),
+        builtin => crate::builtin::run_and_print(builtin),
     }
 }
 
