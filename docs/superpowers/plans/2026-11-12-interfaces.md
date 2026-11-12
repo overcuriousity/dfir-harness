@@ -215,7 +215,7 @@ Output line: `<LEVEL> <code>: <message>`. Last line: `RESULT <OK|WARN|FAIL> entr
 
 | Level | Codes |
 |---|---|
-| FAIL | `log_missing`, `entry_malformed`, `entry_seq`, `entry_parent`, `entry_time`, `blob_missing`, `blob_altered`, `seal_malformed`, `seal_mismatch`, `seal_beyond_log`, `seal_removed`, `seal_copy_mismatch`, `signature_invalid`, `key_unknown`, `key_untrusted`, `gpg_missing`, `request_mismatch`, `manifest_mismatch`, `manifest_signature` |
+| FAIL | `log_missing`, `entry_malformed`, `entry_seq`, `entry_parent`, `entry_time`, `blob_missing`, `blob_altered`, `seal_malformed`, `seal_mismatch`, `seal_beyond_log`, `seal_removed`, `seal_copy_mismatch`, `signature_invalid`, `key_unknown`, `key_untrusted`, `gpg_missing`, `session_unknown`, `request_mismatch`, `manifest_mismatch`, `manifest_signature` |
 | WARN | `no_seals`, `unsealed_entries`, `seal_unsigned`, `seal_signed_later`, `seal_copy_missing`, `trailing_fragment`, `key_expired`, `key_bundled`, `manifest_unsigned` |
 | NOTE | `request_unchecked`, `signer` |
 

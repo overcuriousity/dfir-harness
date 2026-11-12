@@ -617,6 +617,9 @@ GPG home each case verifies with, for task 8.
 | `time_running_backwards` | before sealing, lines 3 and 4 get `mono_ms` 500 and 400 (one attachment) | `entry_time` | |
 | `a_line_that_is_not_utf8` | replace line 3 by `\xff\xfe` plus 2 MiB of `a` | `entry_malformed`, `entry_parent`, `seal_mismatch` | |
 | `signed_seals_without_gpg` | `VerifyOptions { gpg: None, .. }` | `gpg_missing` | |
+| `a_renamed_session_directory` | rename the session directory to `evidence_copy` (no session id in the name) | | |
+| `seals_removed_from_a_renamed_directory` | delete every file in `seals/`, then rename as above | `session_unknown` | `no_seals` |
+| `unsigned_seals_naming_another_session` | change line 3's `data`, replace both seals by unsigned `.json` seals over the changed log with `session_id` `x`, then rename as above | `session_unknown` | `seal_unsigned` |
 
 ```rust
 #[test]
@@ -651,7 +654,8 @@ Order of checks, on the raw bytes of `log.jsonl` (the fragment after the last ne
 2. `seq` equals the line index, else `entry_seq`. `parent` is `null` only at `seq` 0 and otherwise the `id` of an
    earlier line, else `entry_parent`. Within one attachment (from a `session` or `resume` entry to the next
    `resume`) `mono_ms` never decreases, else `entry_time`.
-3. Every blob reference: the file exists (`blob_missing`), its size and SHA-256 match (`blob_altered`).
+3. Every blob reference, once per (digest, size): the file exists (`blob_missing`), its size and SHA-256 match
+   (`blob_altered`).
 4. Seals, by tree size: unreadable is `seal_malformed`; `session_id` or `format` wrong is `seal_malformed`;
    `tree_size` above the line count is `seal_beyond_log`; the root at that size differs is `seal_mismatch`.
 5. Signatures: `.json` is `seal_unsigned`. `.asc` without `options.gpg` is `gpg_missing` (once). Otherwise
@@ -661,14 +665,21 @@ Order of checks, on the raw bytes of `log.jsonl` (the fragment after the last ne
    signature time more than 300 s after `created_utc` is `seal_signed_later` (D6). Each distinct signer adds a
    `signer` note with fingerprint and user id.
 6. `options.seal_dir`: a local seal without its copy is `seal_copy_missing`; a copy that differs is
-   `seal_copy_mismatch`; a copy with no local seal is `seal_removed`.
+   `seal_copy_mismatch`; a copy with no local seal is `seal_removed`. The copies are in `<seal_dir>/<session id>/`.
+   The session id is the UUID after the first `_` of the directory name. When the name holds none (an export's
+   `session/`, a renamed copy), it is the `session_id` of the first seal, by tree size, whose signature is valid,
+   covers its payload and was made by a `TRUST_FULLY`/`TRUST_ULTIMATE` key. That id also drives the `session_id`
+   check of step 4; with no id, step 4 skips that check. With `seal_dir` given and no id, the result is
+   `session_unknown` instead of the copy checks.
 7. No seal at all is `no_seals`; lines beyond the newest seal's size are `unsealed_entries` (message: how many).
 8. `model_request` entries: as the last test states.
 9. When `target` holds `MANIFEST.sha256` and `session/`, check the manifest first (task 8 adds this) and verify
    `session/`.
 
 `render(verbose)`: findings in the order found; with `verbose` also one `OK seal <name>` line per good seal and
-the `signer` notes; always the `RESULT` line. Without `verbose`, notes are not printed.
+the `signer` notes; always the `RESULT` line. Without `verbose`, notes are not printed. A good seal is a signed
+seal whose signature was checked and that no FAIL finding names, copy findings included. An unsigned seal is never
+one, and neither is any seal when gpg is missing.
 
 - [ ] **Step 4: Run** `cargo test -p dfh-session` — Expected: PASS.
 
