@@ -349,7 +349,11 @@ pub enum BuiltinResult {               // stdout of read / write / edit / hash_t
 pub fn fixed_path(view: &FsView) -> Vec<PathBuf>;                    // tools dir, then system bin dirs
 pub fn resolve_program(argv0: &str, view: &FsView) -> Option<PathBuf>;
 pub struct Mount { pub source: MountSource, pub target: PathBuf, pub read_only: bool, pub exec: bool }
-pub fn plan_mounts(view: &FsView, call: &CallKind) -> Vec<Mount>;    // the table of spec 5.2, pure
+pub fn plan_mounts(view: &FsView, call: &CallKind) -> Vec<Mount>;    // the table of spec 5.2, pure; every directory
+                                                                     // between a writable bind and a mount inside
+                                                                     // it is bound onto itself (a pin: no rename or
+                                                                     // rmdir of it inside the call); a mask inside
+                                                                     // another mask is not planned
 
 pub mod cgroup {                                                     // cgroup v2 only
     pub struct Delegation;                                           // a writable subtree with memory and pids
@@ -368,6 +372,8 @@ Protocol of one worker process:
   namespace stage, and an init stage that is PID 1 of the sandbox. Only the launcher is visible to the harness.
 - `LevelRequest::Auto` tries the full level on every call and falls back by itself; the harness passes no hint.
 - Exit status of the worker: 0 when a report was written; anything else means the worker itself failed.
+- A planned mask whose target is missing fails the call at the full level (`SandboxError::MaskTargetMissing`);
+  the harness creates its files before the first call, so an earlier call removed it.
 - Timeout: at `limits.timeout_s` the worker kills the program's whole tree and reports `timed_out: true`.
 - Abort: the harness sends `SIGKILL` to the worker's process group; no report follows.
 - Environment of the program: `PATH` from `fixed_path`, `HOME` (a directory on the tmpfs), `LANG=C.UTF-8`,
@@ -520,8 +526,12 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
   `applied.missing` names `cgroup limits`; with a delegation the expected `cgroup` is true, so the difference shows.
 - `new` creates every hidden directory (0700), the allow file's directory, the allow file and its `.lock` (0600)
   where they are missing, so that each mask has a real target, and refuses a hidden path that is or holds the
-  working directory. A call whose shown masked path has become a link, gone or changed kind does not run
-  (`[t12 error]` naming the path).
+  working directory. It records device and inode of every `--ro` path, every masked path a path of the view shows,
+  and every directory above one of them up to the innermost path of the view that holds it. A call does not run
+  (`[t12 error]` naming the path) when one of them has become a link, gone, changed kind or become another file
+  (the allow file itself, which every append replaces, only by kind): the full level pins those directories, the
+  flat level cannot. `AllowFile::open` keeps the allow file's directory open, so a directory swapped in later is
+  never read or written as the user's rules.
 - An approver whose `can_answer()` is false makes a denial `no_approver`, for programs and connections alike.
 - The `tool_call` entry's `sandbox` is the probe's `Applied` (`cgroup` set when a subtree is delegated; at the level
   `off`, the `off` report); `null` for a call that does not run. The comparison behind `sandbox_change` ignores

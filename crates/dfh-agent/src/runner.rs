@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -147,8 +147,9 @@ pub struct ToolRunner {
     /// What a call is expected to run under: the probe's layers, or nothing at the level `off`.
     expected: Applied,
     delegation: Option<Delegation>,
-    /// The masked paths a path of the view shows, and whether each is a directory, checked before every call.
-    shown_masks: Vec<(PathBuf, bool)>,
+    /// The inputs, the masked paths a path of the view shows and the directories above them, checked before
+    /// every call.
+    guarded: Vec<Guarded>,
     ids: Ids,
     /// Where each network call gets the private directory of its proxy socket; `None` when no candidate lies
     /// outside what a call may write.
@@ -176,7 +177,8 @@ impl ToolRunner {
             let session = lock(&session);
             (session.dir().to_path_buf(), session.blobs_dir())
         };
-        let mut masked = harness_files(&config, session_dir)?;
+        let (mut masked, allow_file) = harness_files(&config, session_dir)?;
+        let allow = AllowFile::open(&allow_file, &config.workdir);
         masked.sort();
         masked.dedup();
         if let Some(path) = masked.iter().find(|path| config.workdir.starts_with(path)) {
@@ -201,8 +203,7 @@ impl ToolRunner {
             LevelRequest::Auto => cgroup::detect(),
         };
         let runtime_dir = runtime_dir(&view);
-        let shown_masks = shown_masks(&view);
-        let allow = AllowFile::open(&config.allow_file, &config.workdir);
+        let guarded = guarded(&view, &allow_file);
         let ids = Ids { session: session.clone(), issued: Arc::new(Mutex::new(Issued::default())) };
         Ok(ToolRunner {
             config,
@@ -213,7 +214,7 @@ impl ToolRunner {
             available,
             expected,
             delegation,
-            shown_masks,
+            guarded,
             ids,
             runtime_dir,
         })
@@ -509,7 +510,7 @@ impl ToolRunner {
         on_output: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<ToolOutcome> {
         let exec = matches!(run.request, ToolRequest::Exec { .. });
-        if let Some(message) = self.masks_changed() {
+        if let Some(message) = self.guarded.iter().find_map(Guarded::changed) {
             let text = format!("[{} error]\n{message}", run.id);
             return self.finish(run.id, Finished { text, is_error: true, ..Finished::default() });
         }
@@ -814,31 +815,6 @@ impl ToolRunner {
     fn append(&self, ty: EntryType, data: &impl Serialize) -> Result<()> {
         append_to(&self.session, ty, data)
     }
-
-    /// A masked path that a call turned into a link, removed or replaced with another kind of file: its mask
-    /// would be skipped or refused, so the call does not run.
-    fn masks_changed(&self) -> Option<String> {
-        self.shown_masks.iter().find_map(|(path, dir)| {
-            let now = match fs::symlink_metadata(path) {
-                Err(_) => "missing",
-                Ok(meta) if meta.file_type().is_symlink() => "a symbolic link",
-                Ok(_) if fs::canonicalize(path).ok().as_deref() != Some(path.as_path()) => "behind a symbolic link",
-                Ok(meta) if meta.is_dir() != *dir => {
-                    if meta.is_dir() {
-                        "a directory"
-                    } else {
-                        "not a directory"
-                    }
-                }
-                Ok(_) => return None,
-            };
-            Some(format!(
-                "{} holds files of the harness that no call may see, but it is now {now}; restore it before the next \
-                 call.",
-                path.display()
-            ))
-        })
-    }
 }
 
 /// A delegation without a group for this call: the call ran under rlimits, and the record says so (R4).
@@ -850,10 +826,10 @@ fn note_missing_group(applied: &mut Applied, delegated: bool, grouped: bool) {
 }
 
 /// The paths every call must not see: the session's directory, the allow file and its lock, and the hidden
-/// directories. Each is created first where it is missing, so that its mask has a real target: the worker skips
-/// a mask whose target does not exist, and a call could then create it (an allow file of its own) or plant a link
-/// there that fails every later call.
-fn harness_files(config: &RunnerConfig, session_dir: PathBuf) -> Result<Vec<PathBuf>> {
+/// directories; and the allow file's real path. Each is created first where it is missing, so that its mask has a
+/// real target: the worker refuses a mask whose target does not exist, and a call could otherwise create it (an
+/// allow file of its own).
+fn harness_files(config: &RunnerConfig, session_dir: PathBuf) -> Result<(Vec<PathBuf>, PathBuf)> {
     let mut masked = vec![real(&session_dir, "session directory")?];
     for dir in &config.hidden {
         private_dir(dir, "hidden directory")?;
@@ -870,8 +846,8 @@ fn harness_files(config: &RunnerConfig, session_dir: PathBuf) -> Result<Vec<Path
     lock.push(".lock");
     let lock = PathBuf::from(lock);
     private_file(&lock, "lock of the allow file")?;
-    masked.extend([allow, lock]);
-    Ok(masked)
+    masked.extend([allow.clone(), lock]);
+    Ok((masked, allow))
 }
 
 fn private_dir(path: &Path, what: &'static str) -> Result<()> {
@@ -894,18 +870,106 @@ fn private_file(path: &Path, what: &'static str) -> Result<()> {
         .map_err(|source| AgentError::Path { what, path: path.to_path_buf(), source })
 }
 
-/// The masked paths that lie inside a path the view binds; the others are absent from every call anyway.
-fn shown_masks(view: &FsView) -> Vec<(PathBuf, bool)> {
-    let bound: Vec<&PathBuf> = std::iter::once(&view.workdir)
+/// The inputs and the masked paths that lie inside a path the view binds (the others are absent from every call),
+/// and every directory above one of them up to the innermost such path. A mount point cannot be renamed inside
+/// a call at the full level, but a directory above one could be, and the flat level has no mounts at all: a call
+/// could move the directory aside and put a forged input or allow file of its own at the old path for the next
+/// call. The allow file itself is replaced by every append, of this harness or another, so only its kind counts.
+fn guarded(view: &FsView, allow_file: &Path) -> Vec<Guarded> {
+    let roots: Vec<&PathBuf> = std::iter::once(&view.workdir)
         .chain(&view.ro_paths)
         .chain([&view.tools_dir])
         .chain(&view.system_paths)
         .collect();
-    view.masked
+    let inputs = view.ro_paths.iter().map(|path| (path, Role::Input));
+    let masks = view
+        .masked
         .iter()
-        .filter(|path| bound.iter().any(|root| path.starts_with(root)))
-        .map(|path| (path.clone(), path.is_dir()))
-        .collect()
+        .filter(|path| roots.iter().any(|root| path.starts_with(root)))
+        .map(|path| (path, Role::Masked));
+    let mut guarded: Vec<Guarded> = Vec::new();
+    for (path, role) in inputs.chain(masks) {
+        let innermost = roots
+            .iter()
+            .filter(|root| path.starts_with(root) && **root != path)
+            .max_by_key(|root| root.components().count());
+        let above = innermost.into_iter().flat_map(|root| {
+            let reached = path.ancestors().skip(1).position(|dir| dir == root.as_path()).unwrap_or(0);
+            path.ancestors().skip(1).take(reached + 1)
+        });
+        let candidates = std::iter::once((path.as_path(), role.clone()))
+            .chain(above.map(|dir| (dir, Role::Above { below: path.clone(), masked: role == Role::Masked })));
+        for (candidate, role) in candidates {
+            if guarded.iter().any(|known| known.path == candidate) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(candidate) else { continue };
+            let check_id = candidate != allow_file;
+            let id = (meta.dev(), meta.ino());
+            guarded.push(Guarded { path: candidate.to_path_buf(), dir: meta.is_dir(), id, check_id, role });
+        }
+    }
+    guarded
+}
+
+/// A path whose file must stay the one `new` found there.
+struct Guarded {
+    path: PathBuf,
+    dir: bool,
+    /// Device and inode.
+    id: (u64, u64),
+    check_id: bool,
+    role: Role,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Role {
+    Input,
+    Masked,
+    /// A directory above an input or a masked path.
+    Above {
+        below: PathBuf,
+        masked: bool,
+    },
+}
+
+impl Guarded {
+    /// The message of an error result when the path is gone, a link, behind one, of another kind or another file.
+    fn changed(&self) -> Option<String> {
+        let now = match fs::symlink_metadata(&self.path) {
+            Err(_) => "missing",
+            Ok(meta) if meta.file_type().is_symlink() => "a symbolic link",
+            Ok(_) if fs::canonicalize(&self.path).ok().as_deref() != Some(self.path.as_path()) => {
+                "behind a symbolic link"
+            }
+            Ok(meta) if meta.is_dir() != self.dir => {
+                if meta.is_dir() {
+                    "a directory"
+                } else {
+                    "not a directory"
+                }
+            }
+            Ok(meta) if self.check_id && (meta.dev(), meta.ino()) != self.id => "another file than at the start",
+            Ok(_) => return None,
+        };
+        let path = self.path.display();
+        Some(match &self.role {
+            Role::Input => {
+                format!("{path} is a read-only input, but it is now {now}; restore it before the next call.")
+            }
+            Role::Masked => format!(
+                "{path} holds files of the harness that no call may see, but it is now {now}; restore it before the next \
+                 call."
+            ),
+            Role::Above { below, masked } => {
+                let which = if *masked { "holds files of the harness" } else { "is a read-only input" };
+                format!(
+                    "{path} lies above {}, which {which}, but it is now {now}; restore it before the next call.",
+                    below.display()
+                )
+            }
+        })
+    }
 }
 
 /// The header and body of an `exec` result (I6): `[t12 exit=0 2.1s]`, `[t12 signal=9 0.3s]` or `[t12 timeout

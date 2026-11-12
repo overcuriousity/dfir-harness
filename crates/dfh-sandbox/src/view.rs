@@ -73,7 +73,49 @@ pub fn plan_mounts(view: &FsView, call: &CallKind) -> Vec<Mount> {
     // Path order compares component by component, so a parent sorts before everything inside it; the sort is
     // stable, so of two mounts on the same path the later, more restrictive one stays on top.
     mounts.sort_by(|a, b| a.target.cmp(&b.target));
+    let mut mounts = without_covered_masks(mounts);
+    mounts.extend(pins(&mounts));
+    mounts.sort_by(|a, b| a.target.cmp(&b.target));
     mounts
+}
+
+/// The mount that shows `mounts[i]`'s target before `mounts[i]` itself is made: the last one at or above it.
+pub(crate) fn enclosing(mounts: &[Mount], i: usize) -> Option<&Mount> {
+    mounts[..i].iter().rev().find(|outer| mounts[i].target.starts_with(&outer.target))
+}
+
+/// A mask inside another mask covers nothing that is still there; the worker refuses a mask whose target is
+/// missing, so it is not planned.
+fn without_covered_masks(mounts: Vec<Mount>) -> Vec<Mount> {
+    let mut kept: Vec<Mount> = Vec::with_capacity(mounts.len());
+    for mount in mounts {
+        let covered = mount.source == MountSource::Empty
+            && kept
+                .iter()
+                .rev()
+                .find(|outer| mount.target.starts_with(&outer.target))
+                .is_some_and(|outer| outer.source == MountSource::Empty);
+        if !covered {
+            kept.push(mount);
+        }
+    }
+    kept
+}
+
+/// Every directory between a writable bind and a mount inside it, bound onto itself with the bind's flags: a
+/// mount point cannot be renamed or removed, so a call cannot move the directories above an input or a mask
+/// aside and leave the next call to mount whatever it put at the old path.
+fn pins(mounts: &[Mount]) -> Vec<Mount> {
+    let mut pinned = std::collections::BTreeSet::new();
+    for (i, inner) in mounts.iter().enumerate() {
+        let Some(outer) = enclosing(mounts, i) else { continue };
+        if outer.read_only || !matches!(outer.source, MountSource::Bind(_)) || outer.target == inner.target {
+            continue;
+        }
+        let between = inner.target.ancestors().skip(1).take_while(|dir| *dir != outer.target);
+        pinned.extend(between.map(|dir| (dir.to_path_buf(), outer.exec)));
+    }
+    pinned.into_iter().map(|(dir, exec)| bind(&dir, false, exec)).collect()
 }
 
 /// The tools directory, then the system program directories that lie under a system path.
@@ -245,6 +287,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_directory_between_a_writable_bind_and_a_mount_inside_it_is_pinned_with_the_binds_flags() {
+        let deep = FsView {
+            ro_paths: vec!["/w/a/b/ev".into()],
+            masked: vec!["/w/c/d/cfg".into(), "/t/x/hidden".into()],
+            outputs_dir: None,
+            ..view()
+        };
+        let m = plan_mounts(&deep, &CallKind::Analysis);
+        for dir in ["/w/a", "/w/a/b", "/w/c", "/w/c/d"] {
+            assert_eq!(find(&m, dir), (false, false), "{dir}: {m:#?}");
+        }
+        assert!(absent(&m, "/t/x"), "the tools directory is read-only in an analysis call: {m:#?}");
+        assert_eq!(find(&m, "/w/a/b/ev"), (true, false));
+        let m = plan_mounts(&deep, &CallKind::Network(route()));
+        assert_eq!(find(&m, "/t/x"), (false, true), "{m:#?}");
+        assert_eq!(find(&m, "/w/a/b"), (false, false), "{m:#?}");
+        assert_eq!(source(&m, "/w/a/b/ev"), MountSource::Empty);
+        assert!(index(&m, "/w/a") < index(&m, "/w/a/b") && index(&m, "/w/a/b") < index(&m, "/w/a/b/ev"));
+    }
+
+    #[test]
+    fn a_mask_inside_another_mask_is_not_planned_since_the_outer_one_covers_it() {
+        let nested = FsView { masked: vec!["/w/data".into(), "/w/data/session".into()], ..view() };
+        let m = plan_mounts(&nested, &CallKind::Analysis);
+        assert_eq!(source(&m, "/w/data"), MountSource::Empty);
+        assert!(absent(&m, "/w/data/session"), "{m:#?}");
+        let twice = FsView { masked: vec!["/w/data".into(), "/w/data".into()], ..view() };
+        let m = plan_mounts(&twice, &CallKind::Analysis);
+        assert_eq!(m.iter().filter(|m| m.target == Path::new("/w/data")).count(), 1, "{m:#?}");
     }
 
     #[test]

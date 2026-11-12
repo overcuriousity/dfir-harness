@@ -1,8 +1,12 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::Mode;
 
 use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
@@ -31,17 +35,32 @@ pub struct AllowFile {
 struct Inner {
     path: PathBuf,
     workdir: PathBuf,
+    /// The directory that held the file at `open`, kept open: a directory moved aside and replaced afterwards (by
+    /// a tool call that can write above it) is never taken for the user's.
+    dir: Option<OwnedFd>,
 }
 
 impl AllowFile {
-    /// A workdir that cannot be made canonical keeps its given form.
+    /// A workdir that cannot be made canonical keeps its given form. A directory that does not exist yet is looked
+    /// up by its path each time.
     pub fn open(path: &Path, workdir: &Path) -> AllowFile {
         let workdir = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
-        AllowFile { inner: Arc::new(Inner { path: path.to_path_buf(), workdir }) }
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let flags = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+        let dir = path.file_name().and_then(|_| open(parent, flags, Mode::empty()).ok());
+        AllowFile { inner: Arc::new(Inner { path: path.to_path_buf(), workdir, dir }) }
+    }
+
+    /// Where the file is reached: inside the directory held open, else at its path.
+    fn located(&self) -> PathBuf {
+        match (&self.inner.dir, self.inner.path.file_name()) {
+            (Some(dir), Some(name)) => Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name),
+            _ => self.inner.path.clone(),
+        }
     }
 
     pub fn load(&self) -> Result<Rules> {
-        let Some(text) = self.read_at(&self.inner.path)? else { return Ok(Rules::default()) };
+        let Some(text) = self.read_at(&self.located())? else { return Ok(Rules::default()) };
         let doc = self.parse(&text)?;
         let path = &self.inner.path;
         let always = match doc.get("always") {
@@ -63,10 +82,12 @@ impl AllowFile {
     pub fn add(&self, scope: Scope, rule: Rule) -> Result<()> {
         let path = &self.inner.path;
         let io = |source| AllowError::io(path, source);
-        let own_parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(own_parent).map_err(io)?;
+        if self.inner.dir.is_none() {
+            let own_parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(own_parent).map_err(io)?;
+        }
         // Directories are never created through a link: the target's parent must already exist.
-        let target = resolve_link(path).map_err(io)?;
+        let target = resolve_link(&self.located()).map_err(io)?;
         let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
 
         let mut lock_name = target.as_os_str().to_owned();
@@ -416,5 +437,23 @@ mod tests {
         AllowFile::open(&path, tmp.path()).add(Scope::Always, Rule::Program("yara".into())).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::read_to_string(&stale).unwrap(), "stale");
+    }
+
+    #[test]
+    fn a_directory_swapped_in_after_open_is_never_read_or_written_as_the_users_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cfg");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("allow.toml"), "[always]\nprograms = [\"yara\"]\n").unwrap();
+        let file = AllowFile::open(&dir.join("allow.toml"), tmp.path());
+        fs::rename(&dir, tmp.path().join("moved")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("allow.toml"), "[always]\nprograms = [\"python3\"]\n").unwrap();
+        assert_eq!(file.load().unwrap().always.programs, strings(&["yara"]));
+        file.add(Scope::Always, Rule::Program("vol".into())).unwrap();
+        let kept = fs::read_to_string(tmp.path().join("moved/allow.toml")).unwrap();
+        assert_eq!(kept, "[always]\nprograms = [\"yara\", \"vol\"]\n");
+        assert_eq!(fs::read_to_string(dir.join("allow.toml")).unwrap(), "[always]\nprograms = [\"python3\"]\n");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no lock or temporary file in the swapped directory");
     }
 }

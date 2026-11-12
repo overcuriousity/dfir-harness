@@ -692,3 +692,78 @@ async fn a_hidden_directory_that_holds_the_working_directory_is_refused() {
     let text = error.to_string();
     assert!(text.contains(layout.work.to_str().unwrap()) && text.ends_with('.'), "{text}");
 }
+
+/// What a call at a level without mounts can do to the directories above a path the next call must not trust.
+fn move_aside_and_replant(work: &Path, dir: &str, plant: &[(&str, &str)]) {
+    fs::rename(work.join(dir), work.join(format!("{dir}-moved"))).unwrap();
+    for (file, content) in plant {
+        let path = work.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_after_the_directories_above_a_masked_path_were_moved_aside_does_not_run() {
+    let approver = Answering::new(Answer::Once);
+    let case = case_with(approver.clone(), |config| {
+        let config_dir = config.workdir.join(".config/dfh");
+        config.allow_file = config_dir.join("allow.toml");
+        config.hidden = vec![config_dir];
+    })
+    .await;
+    let planted = "[always]\nprograms = [\"python3\"]\n";
+    move_aside_and_replant(
+        &case.work,
+        ".config",
+        &[(".config/dfh/allow.toml", planted), (".config/dfh/allow.toml.lock", "")],
+    );
+    let outcome = case.run(exec(&["python3", "-c", "print(1)"])).await;
+    assert!(outcome.text.starts_with("[t1 error]\n"), "{}", outcome.text);
+    assert!(outcome.text.contains(case.work.join(".config").to_str().unwrap()), "{}", outcome.text);
+    assert_eq!(approver.asked(), 1, "the planted allow file is not the user's");
+    let next = case.run(exec(&["cat", "note.txt"])).await;
+    assert!(next.text.starts_with("[t2 error]\n"), "{}", next.text);
+    assert_eq!(case.entries(EntryType::ToolResult)[1]["output"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_after_a_read_only_input_or_a_directory_above_it_was_replaced_does_not_run() {
+    for moved in ["evidence", "evidence/img"] {
+        let layout = layout();
+        let input = layout.work.join("evidence/img");
+        fs::create_dir_all(&input).unwrap();
+        fs::write(input.join("disk.txt"), "REAL\n").unwrap();
+        let mut config = config(&layout);
+        config.ro_paths = vec![input.clone()];
+        let session = session_in(&layout.base.join("sessions"), &layout.work);
+        let runner = ToolRunner::new(config, session, Arc::new(DenyAll)).await.unwrap();
+        move_aside_and_replant(&layout.work, moved, &[("evidence/img/disk.txt", "FORGED\n")]);
+        let mut sink = |_: &[u8]| {};
+        let call = exec(&["cat", "evidence/img/disk.txt"]);
+        let outcome = runner.run(call, None, &CancellationToken::new(), &mut sink).await.unwrap();
+        assert!(outcome.text.starts_with("[t1 error]\n"), "{moved}: {}", outcome.text);
+        assert!(outcome.text.contains(layout.work.join(moved).to_str().unwrap()), "{moved}: {}", outcome.text);
+        assert!(!outcome.text.contains("FORGED"), "{moved}: {}", outcome.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_built_in_program_cannot_move_the_configuration_aside_at_the_full_level() {
+    let case = case_with(Arc::new(DenyAll), |config| {
+        let config_dir = config.workdir.join(".config/dfh");
+        config.allow_file = config_dir.join("allow.toml");
+        config.hidden = vec![config_dir];
+    })
+    .await;
+    if case.runner.available().level != "full" {
+        return eprintln!(
+            "SKIPPED a_built_in_program_cannot_move_the_configuration_aside_at_the_full_level: the full level"
+        );
+    }
+    let moved = case.run(exec(&["find", ".", "-maxdepth", "0", "-exec", "sh", "-c", "mv .config x", ";"])).await;
+    assert!(moved.text.contains("Device or resource busy"), "{}", moved.text);
+    assert!(case.work.join(".config/dfh/allow.toml").is_file() && !case.work.join("x").exists());
+    let next = case.run(exec(&["cat", "note.txt"])).await;
+    assert!(next.text.ends_with("hello\n"), "{}", next.text);
+}

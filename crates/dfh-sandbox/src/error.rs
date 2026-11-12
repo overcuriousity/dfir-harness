@@ -33,6 +33,8 @@ pub enum SandboxError {
     NotAPlainPath(std::path::PathBuf),
     #[error("The sandbox could not find the mount it made on {}, so it cannot set its flags.", .0.display())]
     MountMissing(std::path::PathBuf),
+    #[error("The sandbox must hide {}, but it no longer exists; restore it before the next call.", .0.display())]
+    MaskTargetMissing(std::path::PathBuf),
     #[error("The sandbox could not build its system-call filter ({0}).")]
     Seccomp(#[from] seccompiler::Error),
     #[error("The sandbox could not restrict the file system with Landlock ({0}).")]

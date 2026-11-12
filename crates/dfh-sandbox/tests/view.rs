@@ -188,6 +188,44 @@ fn a_masked_directory_inside_the_working_directory_is_empty_and_outputs_inside_i
 }
 
 #[test]
+fn renaming_a_directory_above_an_input_or_a_masked_path_fails_inside_the_call() {
+    let Some(dirs) = dirs("renaming_a_directory_above_an_input_or_a_masked_path_fails_inside_the_call") else {
+        return;
+    };
+    fs::create_dir_all(dirs.work.join("evidence/img")).unwrap();
+    fs::write(dirs.work.join("evidence/img/disk.txt"), "REAL\n").unwrap();
+    fs::create_dir_all(dirs.work.join(".config/dfir-harness")).unwrap();
+    fs::write(dirs.work.join(".config/dfir-harness/allow.toml"), "").unwrap();
+    let view = FsView {
+        ro_paths: vec![dirs.work.join("evidence/img")],
+        masked: vec![dirs.work.join(".config/dfir-harness/allow.toml")],
+        ..dirs.view()
+    };
+    let script = "mv evidence moved; echo evidence=$?; mv .config x; echo config=$?; \
+                  mv .config/dfir-harness y; echo harness=$?";
+    let (out, report) = run(&request(view, &["sh", "-c", script]));
+    let out = String::from_utf8_lossy(&out);
+    assert_eq!(report.error, None, "{out}");
+    assert!(out.contains("evidence=1\n") && out.contains("config=1\n") && out.contains("harness=1\n"), "{out}");
+    assert!(out.contains("Device or resource busy"), "{out}");
+    assert_eq!(fs::read_to_string(dirs.work.join("evidence/img/disk.txt")).unwrap(), "REAL\n");
+    assert!(dirs.work.join(".config/dfir-harness/allow.toml").is_file());
+    assert!(!dirs.work.join("moved").exists() && !dirs.work.join("x").exists());
+}
+
+#[test]
+fn a_masked_path_that_does_not_exist_fails_the_call() {
+    let Some(dirs) = dirs("a_masked_path_that_does_not_exist_fails_the_call") else { return };
+    let gone = dirs.work.join(".cfg/allow.toml");
+    let view = FsView { masked: vec![gone.clone()], ..dirs.view() };
+    let (out, report) = run(&request(view, &["sh", "-c", "mkdir -p .cfg && echo planted > .cfg/allow.toml"]));
+    let error = report.error.unwrap_or_default();
+    assert!(error.contains(path(&gone)) && error.ends_with('.'), "{error:?} {}", String::from_utf8_lossy(&out));
+    assert_eq!(report.exit, None);
+    assert!(!gone.exists());
+}
+
+#[test]
 fn tmp_is_fresh_and_forbids_execution() {
     let Some(dirs) = dirs("tmp_is_fresh_and_forbids_execution") else { return };
     let _canary = tempfile::NamedTempFile::new_in("/tmp").unwrap();

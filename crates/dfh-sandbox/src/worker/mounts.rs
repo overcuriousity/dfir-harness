@@ -22,7 +22,7 @@ use nix::sys::statvfs::{FsFlags, fstatvfs};
 use nix::unistd::{chdir, pivot_root};
 
 use crate::error::{Result, SandboxError, io, sys, view_path};
-use crate::view::{Mount, MountSource};
+use crate::view::{Mount, MountSource, enclosing};
 
 /// Mounted over in this mount namespace only; it becomes the new root.
 const NEW_ROOT: &str = "/tmp";
@@ -61,6 +61,7 @@ enum Missing {
 /// Builds `plan` in a new root and enters it. Must run in a private mount namespace; ends with the root, and
 /// every mount planned read-only, read-only. Returns whether `/proc` is a fresh one.
 pub(super) fn build(plan: &[Mount]) -> Result<bool> {
+    masks_present(plan)?;
     let sources = plan
         .iter()
         .map(|mount| match &mount.source {
@@ -93,6 +94,24 @@ pub(super) fn build(plan: &[Mount]) -> Result<bool> {
     }
     remount(Path::new("/"), wanted(true, false), NEW_PROC)?;
     Ok(fresh_proc)
+}
+
+/// Each mask's target where the bind that shows it finds it on the host, checked before the pins above it are
+/// opened, so that the error names what is missing.
+fn masks_present(plan: &[Mount]) -> Result<()> {
+    for (i, mount) in plan.iter().enumerate() {
+        let shown = match enclosing(plan, i) {
+            Some(Mount { source: MountSource::Bind(source), target, .. }) if mount.source == MountSource::Empty => {
+                mount.target.strip_prefix(target).map(|rest| source.join(rest)).ok()
+            }
+            _ => None,
+        };
+        let gone = |host: PathBuf| fs::symlink_metadata(host).is_err_and(|error| error.kind() == ErrorKind::NotFound);
+        if shown.is_some_and(gone) {
+            return Err(SandboxError::MaskTargetMissing(mount.target.clone()));
+        }
+    }
+    Ok(())
 }
 
 fn enter_new_root() -> Result<()> {
@@ -198,10 +217,11 @@ fn dev(target: &Path) -> Result<()> {
 
 /// Covers a directory with an empty tmpfs and a file with an empty read-only file. Returns true for a directory:
 /// its tmpfs stays writable until the tree is built, since a planned mount inside it (the stored outputs inside a
-/// hidden session directory) needs its mount point created there, and turns read-only with the root.
+/// hidden session directory) needs its mount point created there, and turns read-only with the root. A target
+/// that is gone fails the call: the plan masks only what a bind shows, and the harness creates its files before
+/// the first call, so an earlier call removed it, and could otherwise plant a file there.
 fn empty(target: &Path) -> Result<bool> {
-    // Not visible inside, so there is nothing to cover.
-    let Some(point) = open_path(target, Missing::Skip)? else { return Ok(false) };
+    let point = open_path(target, Missing::Skip)?.ok_or_else(|| SandboxError::MaskTargetMissing(target.into()))?;
     if is_dir(&point, target)? {
         mount(Some("tmpfs"), &via(OLD_PROC, &point), Some("tmpfs"), wanted(false, false), Some("mode=0755"))
             .map_err(sys(format!("hide {}", target.display())))?;
