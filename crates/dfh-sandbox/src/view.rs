@@ -31,11 +31,18 @@ const SYSTEM_BIN_DIRS: [&str; 6] = ["/usr/local/sbin", "/usr/local/bin", "/usr/s
 pub(crate) const PROXY_SOCKET: &str = "/run/dfh/proxy.sock";
 
 /// The mounts of one call, each parent before what lies inside it. Only `system_paths` and the credential masks
-/// are checked for existence here; the other paths are planned as given.
+/// are looked up here: a system path is bound from its real path (`/bin` may be a link to `/usr/bin`), and one that
+/// does not exist is left out. The other paths are planned as given; the worker refuses one that is not real.
 pub fn plan_mounts(view: &FsView, call: &CallKind) -> Vec<Mount> {
     let network = matches!(call, CallKind::Network(_));
-    let mut mounts: Vec<Mount> =
-        view.system_paths.iter().filter(|path| path.exists()).map(|path| bind(path, true, true)).collect();
+    let mut mounts: Vec<Mount> = view
+        .system_paths
+        .iter()
+        .filter_map(|path| {
+            let real = fs::canonicalize(path).ok()?;
+            Some(Mount { source: MountSource::Bind(real), target: path.clone(), read_only: true, exec: true })
+        })
+        .collect();
     mounts.push(bind(&view.workdir, false, false));
     mounts.push(bind(&view.tools_dir, !network, true));
     let evidence = view.ro_paths.iter().chain(view.outputs_dir.iter());
@@ -46,9 +53,8 @@ pub fn plan_mounts(view: &FsView, call: &CallKind) -> Vec<Mount> {
     } else {
         mounts.extend(evidence.map(|path| bind(path, true, false)).collect::<Vec<_>>());
     }
-    let credentials: Vec<PathBuf> =
-        credential_paths().into_iter().filter(|path| path.exists() && visible(&mounts, path)).collect();
-    mounts.extend(credentials.iter().map(|path| empty(path)));
+    let masks = credential_masks(&mounts, credential_paths());
+    mounts.extend(masks);
     mounts.push(fresh(MountSource::Proc, "/proc", false, false));
     mounts.push(fresh(MountSource::Dev, "/dev", true, false));
     mounts.push(fresh(MountSource::Tmpfs, "/tmp", false, view.tmp_exec));
@@ -104,6 +110,22 @@ fn visible(mounts: &[Mount], path: &Path) -> bool {
     mounts.iter().any(|mount| matches!(mount.source, MountSource::Bind(_)) && path.starts_with(&mount.target))
 }
 
+/// A mask for each credential path at every place a bind shows its real path, so that a link on the way, in
+/// `/etc` or in a system path, neither hides it from the mask nor leaves the mask on a link.
+fn credential_masks(mounts: &[Mount], candidates: Vec<PathBuf>) -> Vec<Mount> {
+    let real: Vec<PathBuf> = candidates.iter().filter_map(|path| fs::canonicalize(path).ok()).collect();
+    let mut masks = Vec::new();
+    for mount in mounts {
+        let MountSource::Bind(source) = &mount.source else { continue };
+        for path in &real {
+            if let Ok(rest) = path.strip_prefix(source) {
+                masks.push(empty(&mount.target.join(rest)));
+            }
+        }
+    }
+    masks
+}
+
 fn credential_paths() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = CREDENTIALS.iter().map(PathBuf::from).collect();
     if let Ok(entries) = fs::read_dir("/etc") {
@@ -123,6 +145,8 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::os::unix::fs::symlink;
+
     use super::*;
     use crate::protocol::NetworkRoute;
 
@@ -232,6 +256,23 @@ mod tests {
         let without_etc = FsView { system_paths: vec!["/usr".into()], ..view() };
         let m = plan_mounts(&without_etc, &CallKind::Analysis);
         assert!(!m.iter().any(|m| m.target.starts_with("/etc")), "{m:#?}");
+    }
+
+    #[test]
+    fn a_linked_system_path_is_bound_from_its_real_path_and_its_credentials_are_masked_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("real/ssh")).unwrap();
+        fs::write(base.join("real/shadow"), "secret").unwrap();
+        symlink("real", base.join("link")).unwrap();
+        symlink("../real/ssh", base.join("real/ssh-link")).unwrap();
+        let linked = FsView { system_paths: vec![base.join("link")], ..view() };
+        let m = plan_mounts(&linked, &CallKind::Analysis);
+        assert_eq!(source(&m, base.join("link").to_str().unwrap()), MountSource::Bind(base.join("real")));
+        let masks = credential_masks(&m, vec![base.join("real/shadow"), base.join("link/ssh-link"), base.join("none")]);
+        let targets: Vec<PathBuf> = masks.iter().map(|mask| mask.target.clone()).collect();
+        assert_eq!(targets, [base.join("link/shadow"), base.join("link/ssh")]);
+        assert!(masks.iter().all(|mask| mask.source == MountSource::Empty && mask.read_only));
     }
 
     #[test]

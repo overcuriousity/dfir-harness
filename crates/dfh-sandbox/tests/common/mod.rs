@@ -95,10 +95,12 @@ pub fn request(view: FsView, argv: &[&str]) -> WorkerRequest {
 /// Runs one request through the worker binary; returns its stdout and the report on the last line of stderr.
 /// `DFH_CANARY=1` is set on the worker so that tests can check nothing of the caller's environment passes.
 pub fn run(request: &WorkerRequest) -> (Vec<u8>, WorkerReport) {
-    let mut child = dfh_sandbox::worker_command(Path::new(env!("CARGO_BIN_EXE_dfh-worker")))
-        .env("DFH_CANARY", "1")
-        .spawn()
-        .unwrap();
+    run_command(dfh_sandbox::worker_command(Path::new(env!("CARGO_BIN_EXE_dfh-worker"))), request)
+}
+
+/// [`run`] with a command of the caller's, which must start the worker with piped stdio.
+pub fn run_command(mut command: Command, request: &WorkerRequest) -> (Vec<u8>, WorkerReport) {
+    let mut child = command.env("DFH_CANARY", "1").spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(&serde_json::to_vec(request).unwrap()).unwrap();
     drop(stdin);

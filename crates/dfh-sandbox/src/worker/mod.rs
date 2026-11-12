@@ -10,7 +10,9 @@ mod mounts;
 mod namespaces;
 mod netlink;
 
+use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -26,7 +28,10 @@ const DEGRADED: &str = "degraded";
 /// Runs the worker; `args` are the arguments after [`WORKER_ARG`]. Must run before anything creates a thread.
 pub fn worker_main(args: &[String]) -> ExitCode {
     match args {
-        [] => launcher::run(),
+        [] => {
+            close_inherited_fds();
+            launcher::run()
+        }
         [mode] if mode == "probe-userns" => namespaces::probe(),
         [stage, launcher] if stage == "ns" => namespaces::run(launcher),
         [stage, uid, gid] if stage == "init" => match (uid.parse(), gid.parse()) {
@@ -50,11 +55,25 @@ pub fn worker_command(exe: &Path) -> Command {
 }
 
 /// Starts the next stage from the same binary, so that it begins with a single thread. It inherits stdin and
-/// stdout; its stderr is piped for [`relay_report`].
+/// stdout; its stderr is piped for [`relay_report`]. No stage needs the caller's environment, and the program
+/// could read init's.
 fn next_stage(args: &[&str]) -> Command {
     let mut command = Command::new("/proc/self/exe");
-    command.arg(WORKER_ARG).args(args).stderr(Stdio::piped());
+    command.arg(WORKER_ARG).args(args).env_clear().stderr(Stdio::piped());
     command
+}
+
+/// Closes every descriptor above stderr, so that none the caller left open reaches the program; a directory
+/// descriptor would reach past the mount view. Runs first in a stage, while nothing in this process owns one:
+/// `close` takes the bare number, and closing a descriptor that something owned would break it.
+fn close_inherited_fds() {
+    let Ok(entries) = fs::read_dir("/proc/self/fd") else { return };
+    let numbers: Vec<RawFd> =
+        entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok()).filter(|&fd| fd > 2).collect();
+    // The listing's own descriptor is among the numbers and already closed: `close` answers EBADF for it.
+    for fd in numbers {
+        let _ = nix::unistd::close(fd);
+    }
 }
 
 fn read_request(bytes: &[u8]) -> Result<WorkerRequest> {

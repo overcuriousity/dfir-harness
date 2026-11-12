@@ -1,26 +1,35 @@
 //! Builds the planned mount tree in a fresh root.
 //!
 //! The root is a tmpfs that `pivot_root` enters first, with the host's root kept at `/.old` until the tree is
-//! built. Sources are therefore read below `/.old`, where no mount of the new tree covers them (the host's `/tmp`
-//! included), and targets resolve inside the new root, so a symbolic link cannot carry a mount out of the view.
+//! built. Every path is opened one component at a time, and a symbolic link anywhere on the way is refused: the
+//! working directory is writable by earlier calls, so a link there could otherwise point a read-only mount at the
+//! wrong place or bind a host directory of the program's choosing. Sources are opened on the host before anything
+//! covers them (the host's `/tmp` included); mounts are made through `/proc/self/fd`, on exactly what was opened.
 
-use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, open, openat};
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
-use nix::sys::statvfs::{FsFlags, statvfs};
+use nix::sys::stat::{Mode, SFlag, fstat, mkdirat};
+use nix::sys::statvfs::{FsFlags, fstatvfs};
 use nix::unistd::{chdir, pivot_root};
 
-use crate::error::{Result, io, sys};
+use crate::error::{Result, SandboxError, io, sys};
 use crate::view::{Mount, MountSource};
 
 /// Mounted over in this mount namespace only; it becomes the new root.
 const NEW_ROOT: &str = "/tmp";
 const OLD_ROOT: &str = "/.old";
+/// The host's `/proc` while the old root is attached, then the sandbox's own.
+const OLD_PROC: &str = "/.old/proc";
+const NEW_PROC: &str = "/proc";
 /// Bound over masked files; removed again before the root turns read-only.
 const EMPTY_FILE: &str = "/.empty";
 const DEVICES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
@@ -41,23 +50,29 @@ const LOCKED: [(FsFlags, MsFlags); 7] = [
     (FsFlags::ST_RELATIME, MsFlags::MS_RELATIME),
 ];
 
+/// What [`open_path`] does with a component that does not exist.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    Skip,
+    Dir,
+    /// Directories on the way, a regular file last.
+    File,
+}
+
 /// Builds `plan` in a new root and enters it. Must run in a private mount namespace; ends with the root, and
 /// every mount planned read-only, read-only.
 pub(super) fn build(plan: &[Mount]) -> Result<()> {
-    // Resolved on the host, before the pivot: a link in a source path may point anywhere on the host.
     let sources = plan
         .iter()
         .map(|mount| match &mount.source {
-            MountSource::Bind(source) => {
-                fs::canonicalize(source).map(Some).map_err(io(format!("find {}", source.display())))
-            }
+            MountSource::Bind(source) => existing(source).map(Some),
             _ => Ok(None),
         })
         .collect::<Result<Vec<_>>>()?;
     enter_new_root()?;
     for (mount, source) in plan.iter().zip(&sources) {
         match (&mount.source, source) {
-            (MountSource::Bind(_), Some(source)) => bind(&below_old_root(source), mount)?,
+            (MountSource::Bind(_), Some(source)) => bind(source, mount)?,
             (MountSource::Tmpfs, _) => tmpfs(mount)?,
             (MountSource::Proc, _) => proc(&mount.target)?,
             (MountSource::Dev, _) => dev(&mount.target)?,
@@ -65,11 +80,12 @@ pub(super) fn build(plan: &[Mount]) -> Result<()> {
             (MountSource::Bind(_), None) => {}
         }
     }
+    drop(sources);
     leave_old_root()?;
     for mount in plan.iter().filter(|mount| mount.source == MountSource::Dev && mount.read_only) {
-        remount(&mount.target, wanted(true, false))?;
+        remount(&mount.target, wanted(true, false), NEW_PROC)?;
     }
-    remount(Path::new("/"), wanted(true, false))
+    remount(Path::new("/"), wanted(true, false), NEW_PROC)
 }
 
 fn enter_new_root() -> Result<()> {
@@ -77,7 +93,7 @@ fn enter_new_root() -> Result<()> {
     mount(Some("tmpfs"), new, Some("tmpfs"), MsFlags::MS_NOSUID | MsFlags::MS_NODEV, Some("mode=0755"))
         .map_err(sys(format!("mount a tmpfs on {NEW_ROOT}")))?;
     let old = new.join(OLD_ROOT.trim_start_matches('/'));
-    create_dir(&old)?;
+    fs::create_dir(&old).map_err(io(format!("create {}", old.display())))?;
     pivot_root(new, &old).map_err(sys("pivot_root into the new root"))?;
     chdir("/").map_err(sys("change to the new root"))
 }
@@ -91,53 +107,62 @@ fn leave_old_root() -> Result<()> {
     fs::remove_dir(OLD_ROOT).map_err(io("remove the old root's mount point"))
 }
 
-fn below_old_root(source: &Path) -> PathBuf {
-    Path::new(OLD_ROOT).join(source.strip_prefix("/").unwrap_or(source))
+/// The path through which a mount call reaches exactly the file `fd` was opened on.
+fn via(proc: &str, fd: &OwnedFd) -> PathBuf {
+    PathBuf::from(format!("{proc}/self/fd/{}", fd.as_raw_fd()))
 }
 
-fn bind(source: &Path, planned: &Mount) -> Result<()> {
+fn bind(source: &OwnedFd, planned: &Mount) -> Result<()> {
     let target = &planned.target;
-    create_target(target, source.is_dir())?;
-    mount(Some(source), target, None::<&str>, MsFlags::MS_BIND | MsFlags::MS_REC, None::<&str>)
-        .map_err(sys(format!("bind {}", target.display())))?;
+    let dir = is_dir(source, target)?;
+    let point = create(target, if dir { Missing::Dir } else { Missing::File })?;
+    mount(
+        Some(&via(OLD_PROC, source)),
+        &via(OLD_PROC, &point),
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .map_err(sys(format!("bind {}", target.display())))?;
     let mountinfo =
-        fs::read_to_string(below_old_root(Path::new("/proc/self/mountinfo"))).map_err(io("read the mount table"))?;
+        fs::read_to_string(Path::new(OLD_PROC).join("self/mountinfo")).map_err(io("read the mount table"))?;
+    let points = mount_points_at_or_below(&mountinfo, target);
+    if !points.iter().any(|point| point == target) {
+        return Err(SandboxError::MountMissing(target.clone()));
+    }
     // The recursive bind brought the host's mounts below the source along; each needs the planned flags too.
-    for point in mount_points_at_or_below(&mountinfo, target) {
-        remount(&point, wanted(planned.read_only, planned.exec))?;
+    for point in points {
+        remount(&point, wanted(planned.read_only, planned.exec), OLD_PROC)?;
     }
     Ok(())
 }
 
 fn tmpfs(planned: &Mount) -> Result<()> {
-    create_dir_all(&planned.target)?;
+    let point = create(&planned.target, Missing::Dir)?;
     let flags = wanted(planned.read_only, planned.exec);
-    mount(Some("tmpfs"), &planned.target, Some("tmpfs"), flags, Some("mode=1777"))
+    mount(Some("tmpfs"), &via(OLD_PROC, &point), Some("tmpfs"), flags, Some("mode=1777"))
         .map_err(sys(format!("mount a tmpfs on {}", planned.target.display())))
 }
 
 fn proc(target: &Path) -> Result<()> {
-    create_dir_all(target)?;
+    let point = create(target, Missing::Dir)?;
     let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
-    mount(Some("proc"), target, Some("proc"), flags, None::<&str>).map_err(sys("mount a fresh /proc"))
+    mount(Some("proc"), &via(OLD_PROC, &point), Some("proc"), flags, None::<&str>).map_err(sys("mount a fresh /proc"))
 }
 
 /// A tmpfs with a few device nodes bound from the host. The nodes cannot be `nodev`, or they would not open.
 fn dev(target: &Path) -> Result<()> {
-    create_dir_all(target)?;
+    let point = create(target, Missing::Dir)?;
     let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
-    mount(Some("tmpfs"), target, Some("tmpfs"), flags, Some("mode=0755"))
+    mount(Some("tmpfs"), &via(OLD_PROC, &point), Some("tmpfs"), flags, Some("mode=0755"))
         .map_err(sys(format!("mount a tmpfs on {}", target.display())))?;
     for name in DEVICES {
-        let host = below_old_root(&Path::new("/dev").join(name));
-        if !host.exists() {
-            continue;
-        }
+        let Some(host) = open_path(&Path::new(OLD_ROOT).join("dev").join(name), Missing::Skip)? else { continue };
         let node = target.join(name);
-        create_target(&node, false)?;
-        mount(Some(&host), &node, None::<&str>, MsFlags::MS_BIND, None::<&str>)
+        let point = create(&node, Missing::File)?;
+        mount(Some(&via(OLD_PROC, &host)), &via(OLD_PROC, &point), None::<&str>, MsFlags::MS_BIND, None::<&str>)
             .map_err(sys(format!("bind /dev/{name}")))?;
-        remount(&node, MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC)?;
+        remount(&node, MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC, OLD_PROC)?;
     }
     for (name, link) in DEVICE_LINKS {
         symlink(link, target.join(name)).map_err(io(format!("link /dev/{name}")))?;
@@ -147,23 +172,17 @@ fn dev(target: &Path) -> Result<()> {
 
 /// Covers a directory with an empty read-only tmpfs and a file with an empty read-only file.
 fn empty(target: &Path) -> Result<()> {
-    let meta = match fs::metadata(target) {
-        Ok(meta) => meta,
-        // Not visible inside, so there is nothing to cover.
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(io(format!("inspect {}", target.display()))(error)),
-    };
+    // Not visible inside, so there is nothing to cover.
+    let Some(point) = open_path(target, Missing::Skip)? else { return Ok(()) };
     let masked = wanted(true, false);
-    if meta.is_dir() {
-        return mount(Some("tmpfs"), target, Some("tmpfs"), masked, Some("mode=0755"))
+    if is_dir(&point, target)? {
+        return mount(Some("tmpfs"), &via(OLD_PROC, &point), Some("tmpfs"), masked, Some("mode=0755"))
             .map_err(sys(format!("hide {}", target.display())));
     }
-    if !Path::new(EMPTY_FILE).exists() {
-        File::create(EMPTY_FILE).map_err(io("create the empty mask file"))?;
-    }
-    mount(Some(EMPTY_FILE), target, None::<&str>, MsFlags::MS_BIND, None::<&str>)
+    let file = create(Path::new(EMPTY_FILE), Missing::File)?;
+    mount(Some(&via(OLD_PROC, &file)), &via(OLD_PROC, &point), None::<&str>, MsFlags::MS_BIND, None::<&str>)
         .map_err(sys(format!("hide {}", target.display())))?;
-    remount(target, masked)
+    remount(target, masked, OLD_PROC)
 }
 
 fn wanted(read_only: bool, exec: bool) -> MsFlags {
@@ -173,38 +192,80 @@ fn wanted(read_only: bool, exec: bool) -> MsFlags {
     flags
 }
 
-/// Remounts one mount point with `flags`, keeping the flags it already has.
-fn remount(point: &Path, flags: MsFlags) -> Result<()> {
-    let present = statvfs(point).map_err(sys(format!("read the mount flags of {}", point.display())))?.flags();
+/// Remounts the mount on `point` with `flags`, keeping the flags it already has.
+fn remount(point: &Path, flags: MsFlags, proc: &str) -> Result<()> {
+    let fd = existing(point)?;
+    let present = fstatvfs(&fd).map_err(sys(format!("read the mount flags of {}", point.display())))?.flags();
     let mut flags = flags | MsFlags::MS_BIND | MsFlags::MS_REMOUNT;
     for (fs_flag, ms_flag) in LOCKED {
         if present.contains(fs_flag) {
             flags |= ms_flag;
         }
     }
-    mount(None::<&str>, point, None::<&str>, flags, None::<&str>)
+    mount(None::<&str>, &via(proc, &fd), None::<&str>, flags, None::<&str>)
         .map_err(sys(format!("set the mount flags of {}", point.display())))
 }
 
-fn create_target(target: &Path, dir: bool) -> Result<()> {
-    if dir {
-        return create_dir_all(target);
-    }
-    if let Some(parent) = target.parent() {
-        create_dir_all(parent)?;
-    }
-    if fs::symlink_metadata(target).is_err() {
-        File::create(target).map_err(io(format!("create {}", target.display())))?;
-    }
-    Ok(())
+fn existing(path: &Path) -> Result<OwnedFd> {
+    open_path(path, Missing::Skip)?
+        .ok_or_else(|| io(format!("find {}", path.display()))(io::Error::from(ErrorKind::NotFound)))
 }
 
-fn create_dir(path: &Path) -> Result<()> {
-    fs::create_dir(path).map_err(io(format!("create {}", path.display())))
+fn create(path: &Path, missing: Missing) -> Result<OwnedFd> {
+    open_path(path, missing)?
+        .ok_or_else(|| io(format!("create {}", path.display()))(io::Error::from(ErrorKind::NotFound)))
 }
 
-fn create_dir_all(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).map_err(io(format!("create {}", path.display())))
+fn is_dir(fd: &OwnedFd, path: &Path) -> Result<bool> {
+    let stat = fstat(fd).map_err(sys(format!("inspect {}", path.display())))?;
+    Ok(SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFDIR)
+}
+
+/// Opens the absolute `path` from `/`, one component at a time and without following links, creating missing
+/// components as `missing` says. Refuses a symbolic link anywhere on the way, and `.` or `..` in the path.
+fn open_path(path: &Path, missing: Missing) -> Result<Option<OwnedFd>> {
+    let flags = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut fd = open("/", flags | OFlag::O_DIRECTORY, Mode::empty()).map_err(sys("open /"))?;
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => names.push(name),
+            _ => return Err(SandboxError::NotAPlainPath(path.to_path_buf())),
+        }
+    }
+    let last = names.len().saturating_sub(1);
+    for (i, name) in names.into_iter().enumerate() {
+        let next = match openat(&fd, name, flags, Mode::empty()) {
+            Err(Errno::ENOENT) if missing == Missing::Skip => return Ok(None),
+            Err(Errno::ENOENT) => {
+                make(&fd, name, missing == Missing::File && i == last, path)?;
+                openat(&fd, name, flags, Mode::empty())
+            }
+            other => other,
+        }
+        .map_err(sys(format!("open {}", path.display())))?;
+        let stat = fstat(&next).map_err(sys(format!("inspect {}", path.display())))?;
+        if SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFLNK {
+            return Err(SandboxError::LinkInPath(path.to_path_buf()));
+        }
+        fd = next;
+    }
+    Ok(Some(fd))
+}
+
+/// Creates one directory or empty file in `dir`; one that appeared meanwhile is fine, since it is opened next.
+fn make(dir: &OwnedFd, name: &OsStr, file: bool, path: &Path) -> Result<()> {
+    let made = if file {
+        let flags = OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        openat(dir, name, flags, Mode::from_bits_truncate(0o644)).map(drop)
+    } else {
+        mkdirat(dir, name, Mode::from_bits_truncate(0o755))
+    };
+    match made {
+        Ok(()) | Err(Errno::EEXIST) => Ok(()),
+        Err(error) => Err(sys(format!("create {}", path.display()))(error)),
+    }
 }
 
 /// The mount points of a `/proc/self/mountinfo` text that are `target` or lie below it, in table order.

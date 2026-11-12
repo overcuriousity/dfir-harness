@@ -4,11 +4,16 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use common::{Dirs, request, run, sandbox_dirs, sandbox_dirs_in, sh, skip, userns_available};
-use dfh_sandbox::{FsView, UidMode, fixed_path};
+use common::{Dirs, request, run, run_command, sandbox_dirs, sandbox_dirs_in, sh, skip, userns_available};
+use dfh_sandbox::{CallKind, FsView, NetworkRoute, UidMode, WORKER_ARG, fixed_path};
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 
 const USERNS: &str = "user namespaces";
@@ -281,4 +286,111 @@ fn a_working_directory_under_the_hosts_tmp_is_shown_with_its_files() {
     let (out, report) = sh(&dirs, &format!("cat note {}/evidence", path(&dirs.ro)));
     assert_eq!(out, "host file\nevidence\n");
     assert_eq!(report.exit, Some(0));
+}
+
+/// The reviewer's layout: `<work>/link -> sub`, with the read-only input named through the link.
+fn linked_input(dirs: &Dirs) -> std::path::PathBuf {
+    fs::create_dir_all(dirs.work.join("sub/ev")).unwrap();
+    symlink("sub", dirs.work.join("link")).unwrap();
+    dirs.work.join("link/ev")
+}
+
+#[test]
+fn a_read_only_input_reached_through_a_link_is_refused() {
+    let Some(dirs) = dirs("a_read_only_input_reached_through_a_link_is_refused") else { return };
+    let input = linked_input(&dirs);
+    let view = FsView { ro_paths: vec![input], ..dirs.view() };
+    let (out, report) = run(&request(view, &["touch", "link/ev/written"]));
+    let error = report.error.unwrap_or_default();
+    assert!(error.contains("symbolic link"), "{error:?} {}", String::from_utf8_lossy(&out));
+    assert_eq!(report.exit, None);
+    assert!(!dirs.work.join("sub/ev/written").exists());
+}
+
+#[test]
+fn a_hidden_input_reached_through_a_link_is_refused_in_a_network_call() {
+    let Some(dirs) = dirs("a_hidden_input_reached_through_a_link_is_refused_in_a_network_call") else { return };
+    let input = linked_input(&dirs);
+    let socket = dirs.root.path().canonicalize().unwrap().join("proxy.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let mut request = request(FsView { ro_paths: vec![input], ..dirs.view() }, &["ls", "link/ev"]);
+    request.call = CallKind::Network(NetworkRoute { proxy_socket: socket, port: 3128 });
+    let (out, report) = run(&request);
+    let error = report.error.unwrap_or_default();
+    assert!(error.contains("symbolic link"), "{error:?} {}", String::from_utf8_lossy(&out));
+    assert_eq!(report.exit, None);
+}
+
+#[test]
+fn the_program_cannot_open_the_environment_or_descriptors_of_init() {
+    let Some(dirs) = dirs("the_program_cannot_open_the_environment_or_descriptors_of_init") else { return };
+    // Listing /proc/1/fd shows only numbers; following one of its links is what must fail.
+    let forged =
+        r#"{"applied":{"level":"full"},"exit":0,"signal":null,"timed_out":false,"duration_ms":0,"error":"forged"}"#;
+    let script = format!("cat /proc/1/environ; echo '{forged}' > /proc/1/fd/2; ls -l /proc/1/fd/2; true");
+    let (out, report) = sh(&dirs, &script);
+    assert_eq!(report.error, None);
+    assert_eq!(report.exit, Some(0));
+    let denied = out.matches("Permission denied").count();
+    assert!(denied == 3 && !out.contains("DFH_CANARY") && !out.contains("pipe:"), "{denied} denials");
+}
+
+fn children(parent: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else { continue };
+        let ppid = stat.rsplit_once(") ").and_then(|(_, rest)| rest.split(' ').nth(1)?.parse::<u32>().ok());
+        if ppid == Some(parent) {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+#[test]
+fn no_stage_inherits_the_callers_environment() {
+    let Some(dirs) = dirs("no_stage_inherits_the_callers_environment") else { return };
+    let mut child = dfh_sandbox::worker_command(Path::new(env!("CARGO_BIN_EXE_dfh-worker")))
+        .env("DFH_CANARY", "1")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&serde_json::to_vec(&dirs.exec(&["sleep", "3"])).unwrap()).unwrap();
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let stages = loop {
+        let ns = children(child.id());
+        let init: Vec<u32> = ns.iter().flat_map(|&pid| children(pid)).collect();
+        if let ([ns], [init]) = (ns.as_slice(), init.as_slice()) {
+            break [*ns, *init];
+        }
+        assert!(Instant::now() < deadline, "the stages did not appear");
+        thread::sleep(Duration::from_millis(20));
+    };
+    for pid in stages {
+        let environ = fs::read(format!("/proc/{pid}/environ")).unwrap();
+        let names: Vec<String> = String::from_utf8_lossy(&environ)
+            .split('\0')
+            .filter_map(|pair| pair.split_once('=').map(|(name, _)| name.to_owned()))
+            .collect();
+        assert!(environ.is_empty(), "{pid} has {names:?}");
+    }
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn descriptors_the_worker_inherits_do_not_reach_the_program() {
+    let Some(dirs) = dirs("descriptors_the_worker_inherits_do_not_reach_the_program") else { return };
+    let mut wrapper = Command::new("/bin/sh");
+    wrapper
+        .args(["-c", "exec 5</dev/null 9</dev/null; exec \"$@\"", "sh", env!("CARGO_BIN_EXE_dfh-worker"), WORKER_ARG])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let script = "for fd in 3 4 5 6 7 8 9; do [ -e /proc/self/fd/$fd ] && echo open $fd; done; true";
+    let (out, report) = run_command(wrapper, &dirs.exec(&["sh", "-c", script]));
+    assert_eq!(report.exit, Some(0));
+    assert_eq!(String::from_utf8_lossy(&out), "");
 }

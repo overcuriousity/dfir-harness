@@ -11,14 +11,14 @@ use caps::CapSet;
 use nix::errno::Errno;
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
-use nix::sys::prctl::set_pdeathsig;
+use nix::sys::prctl::{set_dumpable, set_pdeathsig};
 use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{Pid, sethostname, setsid};
 
 use super::namespaces::write_id_maps;
 use super::netlink::loopback_up;
-use super::{DEGRADED, FULL, mounts, read_request, read_stdin, write_report};
+use super::{DEGRADED, FULL, close_inherited_fds, mounts, read_request, read_stdin, write_report};
 use crate::error::{Result, SandboxError, io, sys};
 use crate::protocol::{Applied, CallKind, NetEnforcement, ToolRequest, UidMode, WorkerReport, WorkerRequest};
 use crate::view::{fixed_path, plan_mounts};
@@ -47,6 +47,7 @@ pub(super) fn namespaced() -> Applied {
 /// PID 1 of the sandbox: builds the view, returns to the invoking ids, drops every capability, runs the tool and
 /// writes the report.
 pub(super) fn run(uid: u32, gid: u32) -> ExitCode {
+    close_inherited_fds();
     let mut report = WorkerReport { applied: namespaced(), ..WorkerReport::default() };
     if let Err(error) = sandbox_and_run(uid, gid, &mut report) {
         report.error = Some(error.to_string());
@@ -75,6 +76,9 @@ fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> 
         report.applied.missing.push("invoking user id (uid 0 without capabilities instead)".into());
     }
     drop_capabilities()?;
+    // The program runs with init's credentials; without this it could open init's /proc entries, its report
+    // pipe among them. Only now: a process that is not dumpable cannot write its own id maps.
+    set_dumpable(false).map_err(sys("hide init from the program"))?;
     std::env::set_current_dir(&request.view.workdir)
         .map_err(io(format!("change to the working directory {}", request.view.workdir.display())))?;
     match &request.tool {
