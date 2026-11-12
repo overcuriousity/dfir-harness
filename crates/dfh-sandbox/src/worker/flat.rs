@@ -1,0 +1,181 @@
+//! The flat stage: a call in the host's namespaces, at the degraded level, or at the level `off`.
+//!
+//! It is the launcher's child and stays in the worker's process group, so that the harness's abort (`SIGKILL` to
+//! the group) reaches the program; the launcher kills whatever of the call is left when it ends. At the degraded
+//! level Landlock carries what it can of the planned view, on the host's real paths, and seccomp, the limits,
+//! `no_new_privs` and the capability drop are those of the full level. What the view needed and Landlock cannot
+//! express is named in `missing`. At the level `off` only the clean environment, the private home directory and
+//! the launcher's timeout remain.
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use nix::sys::prctl::{set_dumpable, set_no_new_privs, set_pdeathsig};
+use nix::sys::signal::Signal;
+use nix::unistd::getppid;
+
+use super::init::{drop_held_capabilities, enter_workdir, restrict, run_tool};
+use super::{DEGRADED, OFF, close_inherited_fds, nothing_applied, read_request, read_stdin, write_report};
+use crate::error::{Result, SandboxError, sys};
+use crate::protocol::{Applied, CallKind, FsView, LevelRequest, NetEnforcement, UidMode, WorkerReport};
+use crate::view::{Mount, MountSource, plan_mounts};
+
+const FRESH_TMP: &str = "fresh /tmp";
+const FRESH_PROC: &str = "fresh /proc";
+const CREDENTIAL_MASKING: &str = "credential masking";
+const RO_INSIDE: &str = "read-only inputs inside the working directory";
+const NETWORK_NAMESPACE: &str = "network namespace";
+/// The first Landlock ABI that restricts TCP connections.
+const LANDLOCK_TCP_ABI: u8 = 4;
+
+/// `launcher` is the pid of the parent this stage must die with; `home` is the private directory it made.
+pub(super) fn run(launcher: &str, home: &Path) -> ExitCode {
+    close_inherited_fds();
+    let mut report = WorkerReport { applied: nothing_applied(), ..WorkerReport::default() };
+    if let Err(error) = sandbox_and_run(launcher, home, &mut report) {
+        report.error = Some(error.to_string());
+    }
+    write_report(&report)
+}
+
+fn sandbox_and_run(launcher: &str, home: &Path, report: &mut WorkerReport) -> Result<()> {
+    set_pdeathsig(Signal::SIGKILL).map_err(sys("ask to end with the launcher"))?;
+    // The launcher may have ended before the request above took effect.
+    if getppid().to_string() != launcher {
+        return Err(SandboxError::Orphaned("flat stage"));
+    }
+    let request = read_request(&read_stdin()?)?;
+    if request.level == LevelRequest::Off {
+        report.applied = Applied { level: OFF.into(), ..Applied::default() };
+    } else {
+        report.applied = Applied { level: DEGRADED.into(), uid: UidMode::Invoking, ..Applied::default() };
+        let plan = plan_mounts(&request.view, &request.call);
+        report.applied.missing.extend(unexpressed(&plan, &request.view).into_iter().map(String::from));
+        drop_held_capabilities()?;
+        set_no_new_privs().map_err(sys("set no_new_privs"))?;
+        restrict(&request, &plan, &mut report.applied, false)?;
+        network(&request.call, &mut report.applied);
+    }
+    // Also at the level `off`: the program runs as this user, and could otherwise open this stage's report pipe
+    // through /proc. A process that is not dumpable is open only to one that holds CAP_SYS_PTRACE.
+    set_dumpable(false).map_err(sys("hide the flat stage from the program"))?;
+    enter_workdir(&request)?;
+    write_report(report);
+    run_tool(&request, home, report)
+}
+
+/// What the planned view needs and Landlock cannot give on the host's paths. `/tmp` and `/proc` are the host's.
+/// A mask is a rule that takes access away, which Landlock has none of. For the same reason a read-only input
+/// inside a writable mount (the working directory, or `/tmp`) stays writable there, and in a network call, where
+/// such an input is masked, visible.
+fn unexpressed(plan: &[Mount], view: &FsView) -> Vec<&'static str> {
+    let input = |path: &Path| view.ro_paths.iter().chain(&view.outputs_dir).any(|p| p == path);
+    let writable =
+        |mount: &Mount| !mount.read_only && matches!(mount.source, MountSource::Bind(_) | MountSource::Tmpfs);
+    let mut missing = vec![FRESH_TMP, FRESH_PROC];
+    if plan.iter().any(|mount| mount.source == MountSource::Empty && !input(&mount.target)) {
+        missing.push(CREDENTIAL_MASKING);
+    }
+    let exposed = plan.iter().filter(|mount| input(&mount.target)).any(|inner| {
+        plan.iter()
+            .any(|outer| writable(outer) && outer.target != inner.target && inner.target.starts_with(&outer.target))
+    });
+    if exposed {
+        missing.push(RO_INSIDE);
+    }
+    missing
+}
+
+/// Without a network namespace a network call is held to the proxy port by Landlock where the kernel can
+/// (spec 5.5), and otherwise only by the proxy variables. An analysis call has no network through seccomp's
+/// socket rule; without seccomp it has the host's.
+fn network(call: &CallKind, applied: &mut Applied) {
+    match call {
+        CallKind::Network(_) => {
+            applied.missing.push(NETWORK_NAMESPACE.into());
+            applied.net = if applied.landlock_abi.is_some_and(|abi| abi >= LANDLOCK_TCP_ABI) {
+                NetEnforcement::LandlockPort
+            } else {
+                NetEnforcement::ProxyEnvOnly
+            };
+        }
+        CallKind::Analysis if !applied.seccomp => applied.missing.push(NETWORK_NAMESPACE.into()),
+        CallKind::Analysis => {}
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::protocol::NetworkRoute;
+
+    fn view(ro_paths: &[&str]) -> FsView {
+        FsView {
+            workdir: "/w".into(),
+            ro_paths: ro_paths.iter().map(PathBuf::from).collect(),
+            tools_dir: "/t".into(),
+            outputs_dir: Some("/o".into()),
+            system_paths: vec!["/usr".into()],
+            tmp_exec: false,
+        }
+    }
+
+    fn mask(target: &str) -> Mount {
+        Mount { source: MountSource::Empty, target: target.into(), read_only: true, exec: false }
+    }
+
+    #[test]
+    fn a_fresh_tmp_and_proc_are_always_missing_and_nothing_else_for_a_plain_view() {
+        let view = view(&["/e"]);
+        assert_eq!(unexpressed(&plan_mounts(&view, &CallKind::Analysis), &view), [FRESH_TMP, FRESH_PROC]);
+    }
+
+    #[test]
+    fn a_read_only_input_inside_the_working_directory_or_tmp_is_missing() {
+        for inside in ["/w/in", "/tmp/in"] {
+            let view = view(&["/e", inside]);
+            assert!(unexpressed(&plan_mounts(&view, &CallKind::Analysis), &view).contains(&RO_INSIDE), "{inside}");
+        }
+        let route = NetworkRoute { proxy_socket: "/p.sock".into(), port: 3128 };
+        let view = view(&["/w/in"]);
+        assert!(unexpressed(&plan_mounts(&view, &CallKind::Network(route)), &view).contains(&RO_INSIDE));
+    }
+
+    #[test]
+    fn a_credential_mask_is_missing_but_a_masked_input_is_not_a_credential() {
+        let view = view(&["/w/in"]);
+        let mut plan = plan_mounts(&view, &CallKind::Analysis);
+        assert!(!unexpressed(&plan, &view).contains(&CREDENTIAL_MASKING));
+        plan.push(mask("/w/in"));
+        assert!(!unexpressed(&plan, &view).contains(&CREDENTIAL_MASKING));
+        plan.push(mask("/etc/shadow"));
+        assert!(unexpressed(&plan, &view).contains(&CREDENTIAL_MASKING));
+    }
+
+    #[test]
+    fn an_analysis_call_without_seccomp_has_no_network_boundary() {
+        let mut applied = Applied { seccomp: true, ..Applied::default() };
+        network(&CallKind::Analysis, &mut applied);
+        assert!(applied.missing.is_empty());
+        let mut applied = Applied::default();
+        network(&CallKind::Analysis, &mut applied);
+        assert_eq!(applied.missing, [NETWORK_NAMESPACE]);
+    }
+
+    #[test]
+    fn a_network_call_is_held_to_its_port_by_landlock_4_and_otherwise_by_the_variables_only() {
+        let route = CallKind::Network(NetworkRoute { proxy_socket: "/p.sock".into(), port: 3128 });
+        let mut applied = Applied { landlock_abi: Some(4), ..Applied::default() };
+        network(&route, &mut applied);
+        assert_eq!(
+            (applied.net, applied.missing.as_slice()),
+            (NetEnforcement::LandlockPort, &[NETWORK_NAMESPACE.into()][..])
+        );
+        let mut applied = Applied { landlock_abi: Some(3), ..Applied::default() };
+        network(&route, &mut applied);
+        assert_eq!(applied.net, NetEnforcement::ProxyEnvOnly);
+    }
+}

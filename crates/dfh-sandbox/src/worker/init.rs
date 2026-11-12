@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
-use caps::CapSet;
+use caps::{CapSet, Capability};
 use nix::errno::Errno;
 use nix::mount::{MsFlags, mount};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -22,8 +22,11 @@ use super::limits::apply_rlimits;
 use super::namespaces::write_id_maps;
 use super::netlink::loopback_up;
 use super::seccomp::{apply_seccomp, filter_kill_message};
-use super::{FULL, close_inherited_fds, grade, mounts, read_request, read_stdin, test_init_pause, write_report};
-use crate::error::{Result, SandboxError, io, sys};
+use super::{
+    FULL, USERNS_APPARMOR, close_inherited_fds, failed, grade, mounts, read_request, read_stdin, test_denied,
+    test_init_pause, write_report,
+};
+use crate::error::{Result, SandboxError, io, refused, sys};
 use crate::protocol::{Applied, CallKind, NetEnforcement, ToolRequest, UidMode, WorkerReport, WorkerRequest};
 use crate::view::{Mount, fixed_path, plan_mounts};
 
@@ -56,8 +59,10 @@ pub(super) fn namespaced() -> Applied {
 pub(super) fn run(uid: u32, gid: u32) -> ExitCode {
     close_inherited_fds();
     let mut report = WorkerReport { applied: namespaced(), ..WorkerReport::default() };
-    if let Err(error) = sandbox_and_run(uid, gid, &mut report) {
-        report.error = Some(error.to_string());
+    match sandbox_and_run(uid, gid, &mut report) {
+        Ok(()) => {}
+        Err(error @ SandboxError::NamespaceRefused { .. }) => report = failed(namespaced(), &error),
+        Err(error) => report.error = Some(error.to_string()),
     }
     grade(&mut report.applied);
     write_report(&report)
@@ -77,8 +82,10 @@ fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> 
     let request = read_request(&read_stdin()?)?;
     // Planned before the pivot: the plan looks at the host's files.
     let plan = plan_mounts(&request.view, &request.call);
+    // The first mount: a namespace whose capabilities AppArmor withholds refuses it.
     mount(None::<&str>, "/", None::<&str>, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None::<&str>)
-        .map_err(sys("make the mounts private"))?;
+        .map_err(sys("make the mounts private"))
+        .map_err(refused(USERNS_APPARMOR))?;
     sethostname(HOST_NAME).map_err(sys("set the host name"))?;
     loopback_up()?;
     mounts::build(&plan)?;
@@ -93,14 +100,23 @@ fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> 
     // pipe among them. Only now: a process that is not dumpable cannot write its own id maps.
     set_dumpable(false).map_err(sys("hide init from the program"))?;
     set_no_new_privs().map_err(sys("set no_new_privs"))?;
-    restrict(&request, &plan, &mut report.applied);
-    std::env::set_current_dir(&request.view.workdir)
-        .map_err(io(format!("change to the working directory {}", request.view.workdir.display())))?;
+    restrict(&request, &plan, &mut report.applied, true)?;
+    enter_workdir(&request)?;
     grade(&mut report.applied);
     write_report(report);
+    run_tool(&request, Path::new(HOME), report)
+}
+
+pub(super) fn enter_workdir(request: &WorkerRequest) -> Result<()> {
+    std::env::set_current_dir(&request.view.workdir)
+        .map_err(io(format!("change to the working directory {}", request.view.workdir.display())))
+}
+
+/// Runs the requested tool with `home` as its `HOME` and fills in how it ended.
+pub(super) fn run_tool(request: &WorkerRequest, home: &Path, report: &mut WorkerReport) -> Result<()> {
     match &request.tool {
         ToolRequest::Exec { program, argv } => {
-            (report.exit, report.signal) = exec(program, argv, &request)?;
+            (report.exit, report.signal) = exec(program, argv, request, home)?;
             report.error = report.signal.and_then(|signal| filter_kill_message(signal, &head(program)));
             Ok(())
         }
@@ -111,9 +127,11 @@ fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> 
     }
 }
 
-/// rlimits, Landlock, then seccomp, the last once init needs nothing more that it might deny. A layer that cannot
-/// be applied is missing, and the call goes on without it.
-fn restrict(request: &WorkerRequest, plan: &[Mount], applied: &mut Applied) {
+/// rlimits, Landlock, then seccomp, the last once the stage needs nothing more that it might deny. A layer that
+/// cannot be applied is missing, and the call goes on without it, but a path of the view that cannot be opened for
+/// its rule (in the flat stage: a link on its way) fails the call, as a mount of it would. `namespaced` is false
+/// in the flat stage.
+pub(super) fn restrict(request: &WorkerRequest, plan: &[Mount], applied: &mut Applied, namespaced: bool) -> Result<()> {
     match apply_rlimits(&request.limits) {
         Ok(()) => applied.rlimits = true,
         Err(error) => lacking(applied, "resource limits", &error),
@@ -122,15 +140,24 @@ fn restrict(request: &WorkerRequest, plan: &[Mount], applied: &mut Applied) {
         CallKind::Network(route) => Some(route),
         CallKind::Analysis => None,
     };
-    match apply_landlock(plan, route, true) {
+    let landlock = if test_denied("landlock") { Ok(None) } else { apply_landlock(plan, route, namespaced) };
+    match landlock {
         Ok(Some(abi)) => applied.landlock_abi = Some(abi),
         Ok(None) => applied.missing.push("landlock".into()),
-        Err(error) => lacking(applied, "landlock", &error),
+        Err(error @ (SandboxError::Landlock(_) | SandboxError::LandlockPath(_))) => {
+            lacking(applied, "landlock", &error)
+        }
+        Err(error) => return Err(error),
+    }
+    if test_denied("seccomp") {
+        applied.missing.push("seccomp".into());
+        return Ok(());
     }
     match apply_seccomp(&request.call) {
         Ok(()) => applied.seccomp = true,
         Err(error) => lacking(applied, "seccomp", &error),
     }
+    Ok(())
 }
 
 fn lacking(applied: &mut Applied, layer: &str, error: &SandboxError) {
@@ -164,6 +191,19 @@ fn enter_invoking_uid(uid: u32, gid: u32) -> Result<UidMode> {
     Ok(UidMode::Invoking)
 }
 
+/// Without namespaces: a caller that holds CAP_SETPCAP (root) drops everything as init does. Any other caller may
+/// not empty its bounding set and need not: it holds no capability, and no_new_privs keeps `execve` from granting
+/// one from the bounding set.
+pub(super) fn drop_held_capabilities() -> Result<()> {
+    if caps::has_cap(None, CapSet::Effective, Capability::CAP_SETPCAP)? {
+        return drop_capabilities();
+    }
+    for set in [CapSet::Ambient, CapSet::Inheritable, CapSet::Effective, CapSet::Permitted] {
+        caps::clear(None, set)?;
+    }
+    Ok(())
+}
+
 /// Bounding set first: dropping from it needs CAP_SETPCAP, which clearing the permitted set gives up. `caps`
 /// drops from the bounding set only the capabilities it knows, so the set is checked afterwards: a newer kernel's
 /// capability left in it fails the call.
@@ -181,14 +221,14 @@ fn drop_capabilities() -> Result<()> {
 
 /// Runs the program with its stderr on stdout and returns its exit status or signal. A program that cannot be
 /// started gets a shell's message and status, since that is the program's failure, not the sandbox's.
-fn exec(program: &Path, argv: &[String], request: &WorkerRequest) -> Result<(Option<i32>, Option<i32>)> {
+fn exec(program: &Path, argv: &[String], request: &WorkerRequest, home: &Path) -> Result<(Option<i32>, Option<i32>)> {
     let output = io::stdout().as_fd().try_clone_to_owned().map_err(io("share stdout with the program's stderr"))?;
     let errors = output.try_clone().map_err(io("share stdout with the program's stderr"))?;
     let child = Command::new(program)
         .arg0(argv.first().map_or(program.as_os_str(), OsStr::new))
         .args(argv.iter().skip(1))
         .env_clear()
-        .envs(environment(request))
+        .envs(environment(request, home))
         .stdin(Stdio::null())
         .stdout(output)
         .stderr(errors)
@@ -209,7 +249,8 @@ fn exec(program: &Path, argv: &[String], request: &WorkerRequest) -> Result<(Opt
 }
 
 /// As PID 1, init inherits every orphan: it reaps them all until the program itself has exited. Whatever is left
-/// then ends with the PID namespace when init exits.
+/// then ends with the PID namespace when init exits. In the flat stage the only child is the program; its orphans
+/// go to the launcher, which kills them.
 fn wait_reaping(program: Pid) -> Result<(Option<i32>, Option<i32>)> {
     loop {
         match waitpid(None::<Pid>, None) {
@@ -222,7 +263,7 @@ fn wait_reaping(program: Pid) -> Result<(Option<i32>, Option<i32>)> {
 }
 
 /// The documented environment (spec 5.4), then the request's variables, then the proxy of a network call.
-fn environment(request: &WorkerRequest) -> Vec<(OsString, OsString)> {
+fn environment(request: &WorkerRequest, home: &Path) -> Vec<(OsString, OsString)> {
     let mut path = OsString::new();
     for (i, dir) in fixed_path(&request.view).iter().enumerate() {
         if i > 0 {
@@ -232,7 +273,7 @@ fn environment(request: &WorkerRequest) -> Vec<(OsString, OsString)> {
     }
     let mut env: Vec<(OsString, OsString)> = vec![
         ("PATH".into(), path),
-        ("HOME".into(), HOME.into()),
+        ("HOME".into(), home.into()),
         ("LANG".into(), "C.UTF-8".into()),
         ("TZ".into(), "UTC".into()),
         ("TERM".into(), "dumb".into()),

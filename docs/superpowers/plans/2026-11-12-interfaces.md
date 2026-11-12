@@ -290,6 +290,7 @@ pub const WORKER_ARG: &str = "__worker";
 pub fn worker_main(args: &[String]) -> std::process::ExitCode;       // args after WORKER_ARG
 pub fn worker_command(exe: &Path) -> std::process::Command;          // exe WORKER_ARG, stdio piped, process_group(0)
 pub fn probe_command(exe: &Path) -> std::process::Command;           // prints one Applied as JSON on stdout
+                                                                     // (exe __worker probe; stdin: the FsView as JSON, or nothing)
 
 pub const READ_MAX_LINES: usize = 2000;
 pub const READ_MAX_BYTES: usize = 50 * 1024;

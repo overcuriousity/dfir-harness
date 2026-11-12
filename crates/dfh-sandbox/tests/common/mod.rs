@@ -117,3 +117,37 @@ pub fn sh(dirs: &Dirs, script: &str) -> (String, WorkerReport) {
     let (out, report) = run(&dirs.exec(&["sh", "-c", script]));
     (String::from_utf8_lossy(&out).into_owned(), report)
 }
+
+/// True when this kernel enforces Landlock: a throwaway thread restricts itself, which leaves the others alone.
+pub fn landlock_enforced() -> bool {
+    use landlock::{ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetStatus};
+    std::thread::spawn(|| {
+        let status = Ruleset::default().handle_access(AccessFs::from_all(ABI::V1))?.create()?.restrict_self()?;
+        Ok::<_, landlock::RulesetError>(status.ruleset != RulesetStatus::NotEnforced)
+    })
+    .join()
+    .is_ok_and(|enforced| enforced.unwrap_or(false))
+}
+
+/// A `sleep 300` whose duration carries this test's marker, so that the check below finds only its own.
+pub fn marked_sleep(marker: &str) -> String {
+    format!("sleep 300.{}{marker}", std::process::id())
+}
+
+/// Processes on the host whose command line is exactly `command`.
+pub fn processes_running(command: &str) -> Vec<u32> {
+    let wanted: Vec<u8> = command.split(' ').flat_map(|arg| arg.bytes().chain([0])).collect();
+    let Ok(entries) = fs::read_dir("/proc") else { return vec![] };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| cmdline == wanted))
+        .collect()
+}
+
+pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting until {what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}

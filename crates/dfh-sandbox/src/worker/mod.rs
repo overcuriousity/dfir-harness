@@ -5,7 +5,12 @@
 //! stage's [`WorkerReport`]. A stage passes every line on as it arrives, reports included, so that the launcher
 //! still has init's report from just before the program started when it has to kill the namespace stage; the
 //! launcher keeps the reports back and writes one of its own as the last line.
+//!
+//! When the kernel refuses a namespace step before anything ran, the launcher starts the flat stage instead: the
+//! same restrictions without namespaces, at the degraded level. The level `off` runs in the flat stage too, with
+//! no restriction but the clean environment and the timeout.
 
+mod flat;
 mod init;
 mod landlock;
 mod launcher;
@@ -13,6 +18,7 @@ mod limits;
 mod mounts;
 mod namespaces;
 mod netlink;
+mod probe;
 mod seccomp;
 
 use std::fs;
@@ -29,6 +35,11 @@ pub const WORKER_ARG: &str = "__worker";
 
 const FULL: &str = "full";
 const DEGRADED: &str = "degraded";
+const OFF: &str = "off";
+/// The missing phrase when the kernel refuses to create a user namespace.
+const USERNS_MISSING: &str = "user namespace";
+/// The missing phrase when it creates one but gives it no capabilities: Ubuntu's AppArmor restriction.
+const USERNS_APPARMOR: &str = "user namespace (AppArmor: sysctl kernel.apparmor_restrict_unprivileged_userns)";
 
 /// Runs the worker; `args` are the arguments after [`WORKER_ARG`]. Must run before anything creates a thread.
 pub fn worker_main(args: &[String]) -> ExitCode {
@@ -38,7 +49,9 @@ pub fn worker_main(args: &[String]) -> ExitCode {
             launcher::run()
         }
         [mode] if mode == "probe-userns" => namespaces::probe(),
+        [mode] if mode == "probe" => probe::run(),
         [stage, launcher] if stage == "ns" => namespaces::run(launcher),
+        [stage, launcher, home] if stage == "flat" => flat::run(launcher, Path::new(home)),
         [stage, uid, gid] if stage == "init" => match (uid.parse(), gid.parse()) {
             (Ok(uid), Ok(gid)) => init::run(uid, gid),
             _ => usage(args),
@@ -59,6 +72,15 @@ pub fn worker_command(exe: &Path) -> Command {
     command
 }
 
+/// `exe __worker probe`: runs one call at the level `auto` and prints the [`Applied`] of its report as one line of
+/// JSON on stdout. Its stdin may carry the [`crate::FsView`] of the session as JSON, so that the layers that view
+/// needs are named too; at the end of file without one (as with `output()`), the probe uses a view of its own.
+pub fn probe_command(exe: &Path) -> Command {
+    let mut command = Command::new(exe);
+    command.args([WORKER_ARG, "probe"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+}
+
 /// Starts the next stage from the same binary, so that it begins with a single thread. It inherits stdin and
 /// stdout; its stderr is piped for [`relay_report`]. No stage needs the caller's environment, and the program
 /// could read init's.
@@ -66,10 +88,28 @@ fn next_stage(args: &[&str]) -> Command {
     let mut command = Command::new("/proc/self/exe");
     command.arg(WORKER_ARG).args(args).env_clear().stderr(Stdio::piped());
     #[cfg(debug_assertions)]
-    if let Some(pause) = std::env::var_os(TEST_INIT_PAUSE) {
-        command.env(TEST_INIT_PAUSE, pause);
+    for name in [TEST_INIT_PAUSE, TEST_DENY] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
     }
     command
+}
+
+/// Debug builds only: the layers, comma separated (`userns`, `landlock`, `seccomp`), that the worker treats as
+/// unavailable, so that the degraded paths can be tested on a kernel that has everything. The stages pass it on
+/// from their own environment, which the launcher's starts; a program inside cannot set it.
+#[cfg(debug_assertions)]
+const TEST_DENY: &str = "DFH_TEST_DENY";
+
+/// Whether [`TEST_DENY`] names `layer`; always false in a release build.
+fn test_denied(layer: &str) -> bool {
+    #[cfg(debug_assertions)]
+    if let Ok(layers) = std::env::var(TEST_DENY) {
+        return layers.split(',').any(|named| named.trim() == layer);
+    }
+    let _ = layer;
+    false
 }
 
 /// Debug builds only: how long init waits before it asks to end with the namespace stage, so that a test can
@@ -164,8 +204,15 @@ fn grade(applied: &mut Applied) {
     applied.level = if layers && applied.missing.is_empty() { FULL } else { DEGRADED }.into();
 }
 
-/// The report of a call whose sandbox could not be set up.
+/// The report of a call whose sandbox could not be set up. A refused namespace step reports nothing applied and
+/// its phrase as the only thing missing, which is what the launcher falls back on.
 fn failed(applied: Applied, error: &SandboxError) -> WorkerReport {
+    let applied = match error {
+        SandboxError::NamespaceRefused { phrase, .. } => {
+            Applied { missing: vec![(*phrase).into()], ..nothing_applied() }
+        }
+        _ => applied,
+    };
     WorkerReport { applied, error: Some(error.to_string()), ..WorkerReport::default() }
 }
 

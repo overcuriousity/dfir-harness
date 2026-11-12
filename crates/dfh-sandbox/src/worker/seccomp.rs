@@ -77,6 +77,12 @@ const NAMESPACE_FLAGS: [c_long; 8] = [
     libc::CLONE_NEWTIME as c_long,
 ];
 
+/// `ioctl` requests that put input into a terminal or reach the console. At the degraded level the program stays
+/// in the harness's session, so its terminal would be the harness's. The numbers are the same on x86_64 and
+/// aarch64; libc's constants differ in type between gnu and musl.
+const TIOCSTI: u64 = 0x5412;
+const TIOCLINUX: u64 = 0x541C;
+
 /// On x86_64 the kernel also dispatches x32 system calls, numbered with this bit. A kernel built without the x32
 /// ABI answers `ENOSYS` to them, but the filter sees the number before that and denies them all the same.
 #[cfg(target_arch = "x86_64")]
@@ -106,8 +112,8 @@ pub(crate) fn apply_seccomp(call: &CallKind) -> Result<()> {
     Ok(())
 }
 
-/// The `EPERM` rules: the deny list, `clone` with a namespace flag, and in an analysis call every socket that is
-/// not a Unix socket.
+/// The `EPERM` rules: the deny list, `clone` with a namespace flag, the terminal requests of `ioctl`, and in an
+/// analysis call every socket that is not a Unix socket.
 fn denied(call: &CallKind) -> Result<Rules> {
     let mut rules: Rules = DENIED.iter().map(|&nr| (nr, vec![])).collect();
     let clone = NAMESPACE_FLAGS
@@ -115,6 +121,8 @@ fn denied(call: &CallKind) -> Result<Rules> {
         .map(|&flag| rule(0, SeccompCmpOp::MaskedEq(flag.unsigned_abs()), flag.unsigned_abs()))
         .collect::<Result<Vec<_>>>()?;
     rules.insert(libc::SYS_clone, clone);
+    // The kernel reads the request as an unsigned int, so the low 32 bits that a Dword compares are all of it.
+    rules.insert(libc::SYS_ioctl, vec![rule(1, SeccompCmpOp::Eq, TIOCSTI)?, rule(1, SeccompCmpOp::Eq, TIOCLINUX)?]);
     #[cfg(target_arch = "x86_64")]
     rules.extend(X32_ONLY.iter().map(|nr| (nr | X32_BIT, vec![])));
     if *call == CallKind::Analysis {

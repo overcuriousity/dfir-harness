@@ -12,4 +12,4 @@ pub use protocol::{
     WorkerReport, WorkerRequest,
 };
 pub use view::{Mount, MountSource, fixed_path, plan_mounts, resolve_program};
-pub use worker::{WORKER_ARG, worker_command, worker_main};
+pub use worker::{WORKER_ARG, probe_command, worker_command, worker_main};

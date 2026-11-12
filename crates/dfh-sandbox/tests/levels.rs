@@ -1,0 +1,449 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use common::{
+    Dirs, host_python3, landlock_enforced, marked_sleep, processes_running, request, run, run_command, sandbox_dirs,
+    skip, userns_available, wait_until,
+};
+use dfh_sandbox::{
+    Applied, FsView, LevelRequest, NetEnforcement, UidMode, WorkerReport, WorkerRequest, fixed_path, probe_command,
+    worker_command,
+};
+
+/// Debug builds only: the layers the worker treats as unavailable.
+const DENY: &str = "DFH_TEST_DENY";
+const USERNS_MISSING: &str = "user namespace";
+const RO_INSIDE: &str = "read-only inputs inside the working directory";
+
+fn exe() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_dfh-worker"))
+}
+
+/// A worker that treats `layers` as unavailable, or `None` after the skip line in a release build, which ignores
+/// the variable.
+fn denying(test: &str, layers: &str) -> Option<Command> {
+    if !cfg!(debug_assertions) {
+        skip(test, "a debug build of the worker");
+        return None;
+    }
+    let mut command = worker_command(exe());
+    command.env(DENY, layers);
+    Some(command)
+}
+
+/// Runs the request; a worker denied user namespaces must have run the call without them.
+fn run_denying(command: Command, request: &WorkerRequest) -> (String, WorkerReport) {
+    let userns_denied = command
+        .get_envs()
+        .any(|(name, value)| name == DENY && value.is_some_and(|v| v.to_string_lossy().contains("userns")));
+    let (out, report) = run_command(command, request);
+    if userns_denied {
+        assert!(report.applied.level == "degraded" && !report.applied.userns, "{report:?}");
+    }
+    (String::from_utf8_lossy(&out).into_owned(), report)
+}
+
+fn sh_request(dirs: &Dirs, script: &str) -> WorkerRequest {
+    dirs.exec(&["sh", "-c", script])
+}
+
+fn path(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+/// The first phrase of a call that fell back from the namespaces: the plain one, or the AppArmor one.
+fn lacks_user_namespace(applied: &Applied) -> bool {
+    applied.missing.first().is_some_and(|phrase| phrase.starts_with(USERNS_MISSING))
+}
+
+/// Tries each operation in a degraded call and prints "<name> allowed" or "<name> denied <errno>".
+const ATTEMPTS: &str = r"import fcntl, os, socket, sys, termios
+ro, home = sys.argv[1], sys.argv[2]
+def attempt(name, operation):
+    try:
+        operation()
+        print(name, 'allowed')
+    except OSError as error:
+        print(name, 'denied', error.errno)
+attempt('write ro', lambda: open(ro + '/f', 'w'))
+attempt('list home', lambda: os.listdir(home))
+attempt('inet socket', lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+attempt('launcher environ', lambda: open('/proc/%d/environ' % os.getpgid(0), 'rb').read())
+attempt('report pipe', lambda: open('/proc/%d/fd/2' % os.getppid(), 'w'))
+attempt('terminal input', lambda: fcntl.ioctl(0, termios.TIOCSTI, b'x'))
+attempt('write work', lambda: open('f', 'w').write('x'))
+";
+
+#[test]
+fn without_user_namespaces_landlock_and_seccomp_still_restrict_the_call() {
+    const NAME: &str = "without_user_namespaces_landlock_and_seccomp_still_restrict_the_call";
+    let Some(command) = denying(NAME, "userns") else { return };
+    if !landlock_enforced() {
+        return skip(NAME, "landlock");
+    }
+    let Some(python3) = host_python3() else { return skip(NAME, "python3") };
+    let dirs = sandbox_dirs();
+    let home = Path::new(&std::env::var("HOME").unwrap()).canonicalize().unwrap();
+    let argv = [path(&python3), "-c", ATTEMPTS, path(&dirs.ro), path(&home)];
+    let (out, report) = run_denying(command, &dirs.exec(&argv));
+    // The host's /tmp is visible at this level (missing "fresh /tmp"), and a home directory in it with it.
+    let home_listing = if home.starts_with("/tmp") { "allowed" } else { "denied 13" };
+    assert_eq!(
+        out,
+        format!(
+            "write ro denied 13\nlist home {home_listing}\ninet socket denied 1\nlauncher environ denied 13\n\
+             report pipe denied 13\nterminal input denied 1\nwrite work allowed\n"
+        ),
+        "{report:?}"
+    );
+    let a = &report.applied;
+    assert_eq!((a.level.as_str(), report.exit, &report.error), ("degraded", Some(0), &None), "{report:?}");
+    assert!(!a.userns && !a.mountns && !a.pidns && !a.netns && !a.ipcns && !a.utsns, "{report:?}");
+    assert!(a.landlock_abi.is_some() && a.seccomp && a.rlimits, "{report:?}");
+    assert_eq!(a.uid, UidMode::Invoking, "{report:?}");
+    assert!(lacks_user_namespace(a), "{report:?}");
+    assert!(!dirs.ro.join("f").exists());
+}
+
+#[test]
+fn the_degraded_level_says_what_is_missing() {
+    let Some(command) = denying("the_degraded_level_says_what_is_missing", "userns") else { return };
+    let dirs = sandbox_dirs();
+    let (_, report) = run_denying(command, &sh_request(&dirs, "true"));
+    let missing = &report.applied.missing;
+    assert_eq!(missing.first().map(String::as_str), Some(USERNS_MISSING), "{report:?}");
+    for phrase in ["fresh /tmp", "fresh /proc"] {
+        assert!(missing.iter().any(|m| m == phrase), "no {phrase:?} in {missing:?}");
+    }
+    assert_eq!(missing.iter().any(|m| m == "credential masking"), Path::new("/etc/shadow").exists(), "{missing:?}");
+    assert!(!missing.iter().any(|m| m == RO_INSIDE), "{missing:?}");
+
+    let inside = dirs.work.join("in");
+    fs::create_dir(&inside).unwrap();
+    let view = FsView { ro_paths: vec![dirs.ro.clone(), inside], ..dirs.view() };
+    let (_, report) = run_denying(denying("", "userns").unwrap(), &request(view, &["true"]));
+    assert!(report.applied.missing.iter().any(|m| m == RO_INSIDE), "{report:?}");
+}
+
+#[test]
+fn without_landlock_the_mount_namespace_alone_restricts() {
+    const NAME: &str = "without_landlock_the_mount_namespace_alone_restricts";
+    if !userns_available() {
+        return skip(NAME, "user namespaces");
+    }
+    let Some(command) = denying(NAME, "landlock") else { return };
+    let dirs = sandbox_dirs();
+    let home = Path::new(&std::env::var("HOME").unwrap()).canonicalize().unwrap();
+    let script = format!("echo x > {}/f; ls -A {} 2>&1; echo x > f && cat f", path(&dirs.ro), path(&home));
+    let (out, report) = run_denying(command, &sh_request(&dirs, &script));
+    assert!(out.contains("Read-only file system") && out.ends_with("x\n"), "{out}");
+    let towards = dirs.work.strip_prefix(&home).ok().and_then(|rest| rest.components().next());
+    if towards.is_none() {
+        assert!(out.contains("No such file or directory"), "{out}");
+    }
+    let a = &report.applied;
+    assert_eq!((a.level.as_str(), &a.missing, a.landlock_abi), ("degraded", &vec!["landlock".to_owned()], None));
+    assert!(a.userns && a.mountns && a.seccomp, "{report:?}");
+    assert!(!dirs.ro.join("f").exists());
+}
+
+#[test]
+fn with_nothing_available_the_call_still_runs_and_says_so() {
+    const NAME: &str = "with_nothing_available_the_call_still_runs_and_says_so";
+    let Some(command) = denying(NAME, "userns,landlock,seccomp") else { return };
+    let dirs = sandbox_dirs();
+    let (out, report) = run_denying(command, &sh_request(&dirs, "echo ran"));
+    assert_eq!((out.as_str(), report.exit, &report.error), ("ran\n", Some(0), &None), "{report:?}");
+    let a = &report.applied;
+    assert_eq!(a.level, "degraded");
+    assert!(a.landlock_abi.is_none() && !a.seccomp && !a.userns, "{report:?}");
+    for phrase in [USERNS_MISSING, "landlock", "seccomp"] {
+        assert!(a.missing.iter().any(|m| m == phrase), "no {phrase:?} in {:?}", a.missing);
+    }
+}
+
+fn expected_environment(dirs: &Dirs, home: &str) -> BTreeSet<String> {
+    let path: Vec<String> = fixed_path(&dirs.view()).iter().map(|p| p.display().to_string()).collect();
+    [
+        format!("PATH={}", path.join(":")),
+        format!("HOME={home}"),
+        "LANG=C.UTF-8".into(),
+        "TZ=UTC".into(),
+        "TERM=dumb".into(),
+        "CASE=7".into(),
+    ]
+    .into()
+}
+
+/// The environment of the call, its `HOME` on its own, and whether that is an empty, private, writable directory
+/// below the host's `/tmp` that is gone after the call.
+fn check_environment_and_home(dirs: &Dirs, mut run: impl FnMut(WorkerRequest) -> (String, WorkerReport)) {
+    let mut env = dirs.exec(&["env"]);
+    env.env.insert("CASE".into(), "7".into());
+    let (out, report) = run(env);
+    assert_eq!((report.exit, &report.error), (Some(0), &None), "{out}");
+    let home = out.lines().find_map(|line| line.strip_prefix("HOME=")).unwrap_or_else(|| panic!("no HOME in {out}"));
+    let seen: BTreeSet<String> = out.lines().map(str::to_owned).collect();
+    assert_eq!(seen, expected_environment(dirs, home), "{out}");
+    let (out, report) = run(dirs.exec(&[
+        "sh",
+        "-c",
+        "echo \"$HOME\"; ls -A \"$HOME\"; stat -c %a \"$HOME\"; touch \"$HOME/x\" && echo written",
+    ]));
+    let (home, rest) = out.split_once('\n').unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(rest, "700\nwritten\n", "{report:?}");
+    let home = Path::new(home);
+    assert!(home.starts_with("/tmp") && home != Path::new("/tmp"), "{}", home.display());
+    assert!(!home.exists(), "the home directory {} was left behind", home.display());
+}
+
+#[test]
+fn off_runs_a_plain_child_with_the_clean_environment_and_the_timeout() {
+    let dirs = sandbox_dirs();
+    let off = |mut request: WorkerRequest| {
+        request.level = LevelRequest::Off;
+        let (out, report) = run(&request);
+        assert_eq!(report.applied, Applied { level: "off".into(), ..Applied::default() }, "{report:?}");
+        (String::from_utf8(out).unwrap(), report)
+    };
+    check_environment_and_home(&dirs, off);
+
+    let sleep = marked_sleep("71");
+    let mut tree = dirs.exec(&["sh", "-c", &format!("{sleep} & {sleep} & wait")]);
+    tree.level = LevelRequest::Off;
+    tree.limits.timeout_s = 1;
+    let start = Instant::now();
+    let (_, report) = run(&tree);
+    assert!(start.elapsed() < Duration::from_secs(5), "{report:?}");
+    assert!(report.timed_out, "{report:?}");
+    assert_eq!(report.applied.level, "off");
+    wait_until("no marked sleep is left", || processes_running(&sleep).is_empty());
+}
+
+#[test]
+fn a_degraded_call_gets_the_documented_environment_and_a_private_home_that_is_removed_afterwards() {
+    const NAME: &str = "a_degraded_call_gets_the_documented_environment_and_a_private_home_that_is_removed_afterwards";
+    if denying(NAME, "userns").is_none() {
+        return;
+    }
+    let dirs = sandbox_dirs();
+    check_environment_and_home(&dirs, |request| run_denying(denying(NAME, "userns").unwrap(), &request));
+}
+
+#[test]
+fn a_degraded_call_that_exceeds_its_timeout_is_killed_with_its_whole_tree() {
+    const NAME: &str = "a_degraded_call_that_exceeds_its_timeout_is_killed_with_its_whole_tree";
+    let Some(command) = denying(NAME, "userns") else { return };
+    let dirs = sandbox_dirs();
+    // The second sleep leaves the process group; the launcher adopts it once its parent shell is killed.
+    let sleep = marked_sleep("72");
+    let mut request = sh_request(&dirs, &format!("{sleep} & setsid {sleep} & wait"));
+    request.limits.timeout_s = 1;
+    let start = Instant::now();
+    let (_, report) = run_denying(command, &request);
+    assert!(start.elapsed() < Duration::from_secs(5), "{report:?}");
+    assert!(report.timed_out, "{report:?}");
+    assert_eq!((report.applied.level.as_str(), &report.error), ("degraded", &None), "{report:?}");
+    wait_until("no marked sleep is left", || processes_running(&sleep).is_empty());
+}
+
+#[test]
+fn a_degraded_call_ends_when_the_program_exits_and_takes_its_lingering_children_along() {
+    const NAME: &str = "a_degraded_call_ends_when_the_program_exits_and_takes_its_lingering_children_along";
+    let Some(command) = denying(NAME, "userns") else { return };
+    let dirs = sandbox_dirs();
+    let sleep = marked_sleep("73");
+    let start = Instant::now();
+    let (out, report) = run_denying(command, &sh_request(&dirs, &format!("{sleep} & setsid {sleep} & echo started")));
+    assert_eq!((out.as_str(), report.exit, report.timed_out), ("started\n", Some(0), false), "{report:?}");
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    wait_until("no marked sleep is left", || processes_running(&sleep).is_empty());
+}
+
+#[test]
+fn a_degraded_program_runs_without_capabilities_and_with_no_new_privs() {
+    const NAME: &str = "a_degraded_program_runs_without_capabilities_and_with_no_new_privs";
+    let Some(command) = denying(NAME, "userns") else { return };
+    let dirs = sandbox_dirs();
+    let (out, report) = run_denying(command, &dirs.exec(&["cat", "/proc/self/status"]));
+    assert_eq!(report.exit, Some(0), "{out}");
+    for line in
+        ["NoNewPrivs:\t1", "CapInh:\t0000000000000000", "CapPrm:\t0000000000000000", "CapEff:\t0000000000000000"]
+    {
+        assert!(out.lines().any(|l| l == line), "no {line:?} in\n{out}");
+    }
+}
+
+#[test]
+fn a_degraded_call_refuses_an_input_reached_through_a_link() {
+    let Some(command) = denying("a_degraded_call_refuses_an_input_reached_through_a_link", "userns") else { return };
+    let dirs = sandbox_dirs();
+    fs::create_dir_all(dirs.work.join("sub/ev")).unwrap();
+    symlink("sub", dirs.work.join("link")).unwrap();
+    let view = FsView { ro_paths: vec![dirs.work.join("link/ev")], ..dirs.view() };
+    let (out, report) = run_denying(command, &request(view, &["touch", "ran"]));
+    let error = report.error.clone().unwrap_or_default();
+    assert!(error.contains("symbolic link"), "{error:?} {out}");
+    assert_eq!(report.exit, None, "{report:?}");
+    assert!(!dirs.work.join("ran").exists());
+}
+
+#[test]
+fn a_degraded_network_call_says_it_has_no_network_namespace() {
+    const NAME: &str = "a_degraded_network_call_says_it_has_no_network_namespace";
+    let Some(command) = denying(NAME, "userns") else { return };
+    let dirs = sandbox_dirs();
+    let socket = dirs.root.path().canonicalize().unwrap().join("proxy.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut request = sh_request(&dirs, "true");
+    request.call = dfh_sandbox::CallKind::Network(dfh_sandbox::NetworkRoute { proxy_socket: socket, port: 3128 });
+    let (_, report) = run_denying(command, &request);
+    let a = &report.applied;
+    assert!(a.missing.iter().any(|m| m == "network namespace"), "{report:?}");
+    let expected = if a.landlock_abi.is_some_and(|abi| abi >= 4) {
+        NetEnforcement::LandlockPort
+    } else {
+        NetEnforcement::ProxyEnvOnly
+    };
+    assert_eq!(a.net, expected, "{report:?}");
+}
+
+#[test]
+fn without_user_namespaces_on_this_kernel_the_call_falls_back_by_itself() {
+    const NAME: &str = "without_user_namespaces_on_this_kernel_the_call_falls_back_by_itself";
+    if userns_available() {
+        return skip(NAME, "a kernel that refuses user namespaces");
+    }
+    let dirs = sandbox_dirs();
+    let (out, report) = run(&sh_request(&dirs, "echo ran"));
+    assert_eq!(String::from_utf8_lossy(&out), "ran\n", "{report:?}");
+    assert_eq!((report.applied.level.as_str(), report.exit, &report.error), ("degraded", Some(0), &None));
+    assert!(lacks_user_namespace(&report.applied), "{report:?}");
+    eprintln!("{NAME}: {}", report.applied.summary());
+}
+
+fn probe(command: &mut Command, view: Option<&FsView>) -> Applied {
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    if let Some(view) = view {
+        stdin.write_all(&serde_json::to_vec(view).unwrap()).unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"))
+}
+
+#[test]
+fn the_probe_prints_the_layers_this_machine_offers() {
+    let out = probe_command(exe()).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let applied: Applied = serde_json::from_slice(&out.stdout).unwrap();
+    let summary = applied.summary();
+    assert!(summary == "full" || summary.starts_with("degraded: "), "{summary}");
+    assert_eq!(applied.userns, userns_available(), "{applied:?}");
+    if applied.userns && landlock_enforced() {
+        assert_eq!(summary, "full", "{applied:?}");
+    }
+}
+
+#[test]
+fn the_probe_without_user_namespaces_names_read_only_inputs_it_cannot_protect() {
+    const NAME: &str = "the_probe_without_user_namespaces_names_read_only_inputs_it_cannot_protect";
+    if !cfg!(debug_assertions) {
+        return skip(NAME, "a debug build of the worker");
+    }
+    let applied = probe(probe_command(exe()).env(DENY, "userns"), None);
+    assert_eq!(applied.level, "degraded");
+    assert!(lacks_user_namespace(&applied), "{applied:?}");
+    assert!(!applied.missing.iter().any(|m| m == RO_INSIDE), "{applied:?}");
+
+    let dirs = sandbox_dirs();
+    let inside = dirs.work.join("evidence");
+    fs::create_dir(&inside).unwrap();
+    let view = FsView { ro_paths: vec![inside], ..dirs.view() };
+    let applied = probe(probe_command(exe()).env(DENY, "userns"), Some(&view));
+    assert!(applied.missing.iter().any(|m| m == RO_INSIDE), "{applied:?}");
+    assert!(applied.summary().contains(RO_INSIDE), "{}", applied.summary());
+}
+
+fn full() -> Applied {
+    Applied {
+        level: "full".into(),
+        userns: true,
+        mountns: true,
+        pidns: true,
+        netns: true,
+        ipcns: true,
+        utsns: true,
+        landlock_abi: Some(6),
+        seccomp: true,
+        rlimits: true,
+        uid: UidMode::Invoking,
+        net: NetEnforcement::Namespace,
+        ..Applied::default()
+    }
+}
+
+fn no_userns() -> Applied {
+    Applied {
+        level: "degraded".into(),
+        landlock_abi: Some(6),
+        seccomp: true,
+        rlimits: true,
+        uid: UidMode::Invoking,
+        missing: vec![USERNS_MISSING.into()],
+        ..Applied::default()
+    }
+}
+
+fn off() -> Applied {
+    Applied { level: "off".into(), ..Applied::default() }
+}
+
+#[test]
+fn the_summary_is_one_short_phrase() {
+    assert_eq!(full().summary(), "full");
+    assert_eq!(no_userns().summary(), "degraded: no user namespace");
+    assert_eq!(off().summary(), "off");
+    let more = Applied { missing: vec![USERNS_MISSING.into(), "fresh /tmp".into(), RO_INSIDE.into()], ..no_userns() };
+    assert_eq!(more.summary(), format!("degraded: no user namespace, fresh /tmp, {RO_INSIDE}"));
+    let unreported = Applied { level: "degraded".into(), ..Applied::default() };
+    assert_eq!(unreported.summary(), "degraded: the call ended before the sandbox was set up");
+}
+
+#[test]
+fn a_program_cannot_push_input_into_a_terminal_at_the_full_level_either() {
+    const NAME: &str = "a_program_cannot_push_input_into_a_terminal_at_the_full_level_either";
+    if !userns_available() {
+        return skip(NAME, "user namespaces");
+    }
+    let Some(python3) = host_python3() else { return skip(NAME, "python3") };
+    let dirs = sandbox_dirs();
+    let script = "import fcntl, termios\ntry:\n    fcntl.ioctl(0, termios.TIOCSTI, b'x')\nexcept OSError as e:\n    print(e.errno)\n";
+    let (out, report) = run(&dirs.exec(&[path(&python3), "-c", script]));
+    assert_eq!(String::from_utf8_lossy(&out), "1\n", "{report:?}");
+}
+
+#[test]
+fn a_tools_directory_entry_stays_executable_at_the_degraded_level() {
+    const NAME: &str = "a_tools_directory_entry_stays_executable_at_the_degraded_level";
+    let Some(command) = denying(NAME, "userns") else { return };
+    let dirs = sandbox_dirs();
+    let tool = dirs.tools.join("hello");
+    fs::write(&tool, "#!/bin/sh\necho hello from the tools directory\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let (out, report) = run_denying(command, &dirs.exec(&["hello"]));
+    assert_eq!(out, "hello from the tools directory\n", "{report:?}");
+}

@@ -1,6 +1,7 @@
 use std::fs;
 use std::process::{ExitCode, Stdio};
 
+use nix::errno::Errno;
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
 use nix::sys::prctl::set_pdeathsig;
@@ -8,8 +9,11 @@ use nix::sys::signal::Signal;
 use nix::unistd::{Gid, Uid, getegid, geteuid, getppid};
 
 use super::init::namespaced;
-use super::{failed, next_stage, nothing_applied, relay_report, settle, write_report};
-use crate::error::{Result, SandboxError, io, sys};
+use super::{
+    USERNS_APPARMOR, USERNS_MISSING, failed, next_stage, nothing_applied, relay_report, settle, test_denied,
+    write_report,
+};
+use crate::error::{Result, SandboxError, io, refused, sys};
 use crate::protocol::WorkerReport;
 
 /// Exits 0 when this process may create a user namespace, map its ids and mount in it. A kernel can allow the
@@ -37,20 +41,25 @@ fn create_namespaces(launcher: &str) -> Result<(Uid, Gid)> {
     set_pdeathsig(Signal::SIGKILL).map_err(sys("ask to end with the launcher"))?;
     // The launcher may have ended before the request above took effect.
     if getppid().to_string() != launcher {
-        return Err(SandboxError::Orphaned);
+        return Err(SandboxError::Orphaned("namespace stage"));
     }
     // The kernel lets an unprivileged process map exactly its effective ids.
     let (uid, gid) = (geteuid(), getegid());
-    unshare(
-        CloneFlags::CLONE_NEWUSER
-            | CloneFlags::CLONE_NEWNS
-            | CloneFlags::CLONE_NEWPID
-            | CloneFlags::CLONE_NEWNET
-            | CloneFlags::CLONE_NEWIPC
-            | CloneFlags::CLONE_NEWUTS,
-    )
-    .map_err(sys("create the namespaces"))?;
-    write_id_maps(&format!("0 {uid} 1"), &format!("0 {gid} 1"))?;
+    let created = if test_denied("userns") {
+        Err(Errno::EPERM)
+    } else {
+        unshare(
+            CloneFlags::CLONE_NEWUSER
+                | CloneFlags::CLONE_NEWNS
+                | CloneFlags::CLONE_NEWPID
+                | CloneFlags::CLONE_NEWNET
+                | CloneFlags::CLONE_NEWIPC
+                | CloneFlags::CLONE_NEWUTS,
+        )
+    };
+    created.map_err(sys("create the namespaces")).map_err(refused(USERNS_MISSING))?;
+    // A namespace that was created but whose ids cannot be mapped has no capabilities: AppArmor's restriction.
+    write_id_maps(&format!("0 {uid} 1"), &format!("0 {gid} 1")).map_err(refused(USERNS_APPARMOR))?;
     Ok((uid, gid))
 }
 

@@ -18,8 +18,12 @@ pub enum SandboxError {
     Request(#[from] serde_json::Error),
     #[error("The sandbox cannot run {0} yet; this build of the worker runs programs only.")]
     NotYet(&'static str),
-    #[error("The worker's launcher ended before the namespace stage could ask to end with it.")]
-    Orphaned,
+    #[error("The worker's launcher ended before the {0} could ask to end with it.")]
+    Orphaned(&'static str),
+    /// A namespace step the kernel refused before anything ran; the launcher runs the call without namespaces.
+    /// `phrase` names what is missing.
+    #[error("{cause}")]
+    NamespaceRefused { phrase: &'static str, cause: Box<SandboxError> },
     #[error("The worker's namespace stage ended before init could ask to end with it.")]
     InitOrphaned,
     #[error("The sandbox refuses {} because a symbolic link lies on its way; name the real path, or remove the link if a program planted it.", .0.display())]
@@ -38,6 +42,8 @@ pub enum SandboxError {
         "The sandbox could not empty the capability bounding set (CapBnd {0} remains); this kernel knows capabilities that this build cannot drop."
     )]
     BoundingSet(String),
+    #[error("The sandbox could not make a private home directory under /tmp ({0}).")]
+    Home(io::Error),
     #[error("The sandbox's {stage} ended without a report ({status}).")]
     NoReport { stage: &'static str, status: std::process::ExitStatus },
 }
@@ -47,6 +53,11 @@ pub type Result<T> = std::result::Result<T, SandboxError>;
 pub(crate) fn sys(step: impl Into<String>) -> impl FnOnce(nix::Error) -> SandboxError {
     let step = step.into();
     move |source| SandboxError::Sys { step, source }
+}
+
+/// For a namespace step whose failure means the kernel offers no usable user namespace.
+pub(crate) fn refused(phrase: &'static str) -> impl FnOnce(SandboxError) -> SandboxError {
+    move |cause| SandboxError::NamespaceRefused { phrase, cause: Box::new(cause) }
 }
 
 pub(crate) fn io(step: impl Into<String>) -> impl FnOnce(io::Error) -> SandboxError {

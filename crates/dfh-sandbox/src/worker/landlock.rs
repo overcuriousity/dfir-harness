@@ -1,8 +1,7 @@
 //! Landlock rules that mirror the mount plan, so that the file system stays restricted where a mount alone would
-//! not hold (task 7's degraded level) and a second time where it does.
+//! not hold (the degraded level) and a second time where it does.
 
-use std::fs;
-use std::os::unix::fs::FileTypeExt;
+use std::os::fd::OwnedFd;
 use std::path::Path;
 
 use landlock::{
@@ -10,7 +9,12 @@ use landlock::{
     Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
 };
 
-use crate::error::Result;
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::{Mode, SFlag, fstat};
+
+use super::mounts::{DEVICES, existing};
+use crate::error::{Result, sys};
 use crate::protocol::NetworkRoute;
 use crate::view::{Mount, MountSource};
 
@@ -37,8 +41,10 @@ pub(crate) fn apply_landlock(mounts: &[Mount], route: Option<&NetworkRoute>, nam
         created = created.add_rule(PathBeneath::new(PathFd::new("/")?, AccessFs::ReadDir))?;
     }
     for mount in mounts {
-        let Some(access) = access(mount, abi) else { continue };
-        created = created.add_rule(PathBeneath::new(PathFd::new(&mount.target)?, access))?;
+        for fd in rule_files(mount, namespaced)? {
+            let Some(access) = access(mount, kind(&fd)?, abi) else { continue };
+            created = created.add_rule(PathBeneath::new(fd, access))?;
+        }
     }
     if let Some(route) = route {
         // Connecting only: a program that could bind the port could stand in for the proxy.
@@ -52,11 +58,54 @@ pub(crate) fn apply_landlock(mounts: &[Mount], route: Option<&NetworkRoute>, nam
     })
 }
 
+/// The files the rule of one mount is for. Inside the namespaces, its target. Without them (the flat stage), what
+/// the mount would have shown: a bind's source, opened without following a link, since a link planted in the
+/// writable working directory would otherwise widen the rule; the host's own `/tmp`, `/dev/shm` and `/proc`; and
+/// of `/dev` the device files that the full level binds, except `tty`. A flat-stage program stays in the harness's
+/// session, where `/dev/tty` is the harness's terminal. A file that does not exist needs no rule.
+fn rule_files(mount: &Mount, namespaced: bool) -> Result<Vec<OwnedFd>> {
+    if namespaced {
+        return Ok(open_host(&mount.target)?.into_iter().collect());
+    }
+    Ok(match &mount.source {
+        MountSource::Bind(source) => vec![existing(source)?],
+        MountSource::Tmpfs | MountSource::Proc => open_host(&mount.target)?.into_iter().collect(),
+        MountSource::Dev => {
+            let devices = DEVICES.iter().filter(|&&name| name != "tty");
+            devices
+                .map(|name| open_host(&mount.target.join(name)))
+                .filter_map(Result::transpose)
+                .collect::<Result<_>>()?
+        }
+        MountSource::Empty => vec![],
+    })
+}
+
+fn open_host(path: &Path) -> Result<Option<OwnedFd>> {
+    match open(path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::ENOENT) => Ok(None),
+        Err(error) => Err(sys(format!("open {} for its Landlock rule", path.display()))(error)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Kind {
+    dir: bool,
+    socket: bool,
+}
+
+fn kind(fd: &OwnedFd) -> Result<Kind> {
+    let stat = fstat(fd).map_err(sys("inspect a file for its Landlock rule"))?;
+    let format = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+    Ok(Kind { dir: format == SFlag::S_IFDIR, socket: format == SFlag::S_IFSOCK })
+}
+
 /// What a mount allows: reading everywhere, writing where it is not read-only, execution where it is executable.
 /// `/dev` is a read-only file system of device files that are written to (`/dev/null`), so writing to its files
 /// stays allowed there; creating anything in it does not. An `Empty` mask needs no rule: it lies inside another
 /// mount, and what it covers is gone.
-fn access(mount: &Mount, abi: ABI) -> Option<BitFlags<AccessFs>> {
+fn access(mount: &Mount, kind: Kind, abi: ABI) -> Option<BitFlags<AccessFs>> {
     let read = AccessFs::ReadFile | AccessFs::ReadDir;
     let mut access = match mount.source {
         MountSource::Empty => return None,
@@ -67,21 +116,13 @@ fn access(mount: &Mount, abi: ABI) -> Option<BitFlags<AccessFs>> {
     if mount.exec {
         access |= AccessFs::Execute;
     }
-    if is_socket(&mount.target) {
+    if kind.socket {
         access |= AccessFs::ResolveUnix;
     }
-    if !is_dir(&mount.target) {
+    if !kind.dir {
         access &= AccessFs::from_file(abi);
     }
     Some(access)
-}
-
-fn is_dir(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.is_dir())
-}
-
-fn is_socket(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 #[cfg(test)]
@@ -97,36 +138,40 @@ mod tests {
         Mount { source, target: PathBuf::from(target), read_only, exec }
     }
 
+    const DIR: Kind = Kind { dir: true, socket: false };
+    const FILE: Kind = Kind { dir: false, socket: false };
+
     #[test]
     fn a_read_only_mount_allows_reading_only_and_execution_only_where_exec_is_set() {
-        let usr = access(&mount(MountSource::Bind("/usr".into()), "/usr", true, true), ABI::V5).unwrap();
+        let usr = access(&mount(MountSource::Bind("/usr".into()), "/usr", true, true), DIR, ABI::V5).unwrap();
         assert_eq!(usr, AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute);
-        let ro = access(&mount(MountSource::Bind("/usr".into()), "/usr", true, false), ABI::V5).unwrap();
+        let ro = access(&mount(MountSource::Bind("/usr".into()), "/usr", true, false), DIR, ABI::V5).unwrap();
         assert_eq!(ro, AccessFs::ReadFile | AccessFs::ReadDir);
     }
 
     #[test]
     fn a_writable_mount_allows_writing_but_not_execution() {
-        let tmp = access(&mount(MountSource::Tmpfs, "/tmp", false, false), ABI::V5).unwrap();
+        let tmp = access(&mount(MountSource::Tmpfs, "/tmp", false, false), DIR, ABI::V5).unwrap();
         assert!(tmp.contains(AccessFs::WriteFile | AccessFs::MakeReg | AccessFs::RemoveFile | AccessFs::Truncate));
         assert!(!tmp.contains(AccessFs::Execute));
     }
 
     #[test]
     fn dev_allows_writing_to_its_devices_but_creating_nothing() {
-        let dev = access(&mount(MountSource::Dev, "/dev", true, false), ABI::V5).unwrap();
+        let dev = access(&mount(MountSource::Dev, "/dev", true, false), DIR, ABI::V5).unwrap();
         assert!(dev.contains(AccessFs::WriteFile));
         assert!(!dev.contains(AccessFs::MakeReg) && !dev.contains(AccessFs::MakeChar));
     }
 
     #[test]
     fn a_mask_needs_no_rule() {
-        assert_eq!(access(&mount(MountSource::Empty, "/etc/shadow", true, false), ABI::V5), None);
+        assert_eq!(access(&mount(MountSource::Empty, "/etc/shadow", true, false), FILE, ABI::V5), None);
     }
 
     #[test]
     fn a_file_target_gets_only_the_rights_that_apply_to_a_file() {
-        let file = access(&mount(MountSource::Bind("/etc/hostname".into()), "/etc/hostname", false, false), ABI::V5);
+        let file =
+            access(&mount(MountSource::Bind("/etc/hostname".into()), "/etc/hostname", false, false), FILE, ABI::V5);
         assert_eq!(file.unwrap() & !AccessFs::from_file(ABI::V5), BitFlags::EMPTY);
     }
 

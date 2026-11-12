@@ -32,7 +32,7 @@ const OLD_PROC: &str = "/.old/proc";
 const NEW_PROC: &str = "/proc";
 /// Bound over masked files; removed again before the root turns read-only.
 const EMPTY_FILE: &str = "/.empty";
-const DEVICES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
+pub(super) const DEVICES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
 const DEVICE_LINKS: [(&str, &str); 4] = [
     ("fd", "/proc/self/fd"),
     ("stdin", "/proc/self/fd/0"),
@@ -205,7 +205,8 @@ fn remount(point: &Path, flags: MsFlags, proc: &str) -> Result<()> {
         .map_err(sys(format!("set the mount flags of {}", point.display())))
 }
 
-fn existing(path: &Path) -> Result<OwnedFd> {
+/// Opens a path that must exist, refusing a link on the way.
+pub(super) fn existing(path: &Path) -> Result<OwnedFd> {
     open_path(path, Missing::Skip)?
         .ok_or_else(|| io(format!("find {}", path.display()))(io::Error::from(ErrorKind::NotFound)))
 }

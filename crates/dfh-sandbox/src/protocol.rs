@@ -110,6 +110,18 @@ pub struct Applied {
     pub missing: Vec<String>,
 }
 
+impl Applied {
+    /// The level in a few words for the user: "full", "off", or "degraded: no " and what is missing. A degraded
+    /// report that names nothing missing comes from a call that ended before its sandbox said what it applied.
+    pub fn summary(&self) -> String {
+        match (self.level.as_str(), self.missing.as_slice()) {
+            ("degraded", []) => "degraded: the call ended before the sandbox was set up".to_owned(),
+            ("degraded", missing) => format!("degraded: no {}", missing.join(", ")),
+            (level, _) => level.to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UidMode {

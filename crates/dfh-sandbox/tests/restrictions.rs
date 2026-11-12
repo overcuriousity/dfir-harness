@@ -10,7 +10,10 @@ use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{Dirs, host_python3, run, run_command, sandbox_dirs, sh, skip, userns_available};
+use common::{
+    Dirs, host_python3, landlock_enforced, marked_sleep, processes_running, run, run_command, sandbox_dirs, sh, skip,
+    userns_available, wait_until,
+};
 use dfh_sandbox::{WorkerReport, WorkerRequest, cgroup, worker_command};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -335,17 +338,6 @@ fn a_32_bit_program_is_killed_by_the_filter_and_the_report_says_why() {
     );
 }
 
-/// True when this kernel enforces Landlock: a throwaway thread restricts itself, which leaves the others alone.
-fn landlock_enforced() -> bool {
-    use landlock::{ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetStatus};
-    thread::spawn(|| {
-        let status = Ruleset::default().handle_access(AccessFs::from_all(ABI::V1))?.create()?.restrict_self()?;
-        Ok::<_, landlock::RulesetError>(status.ruleset != RulesetStatus::NotEnforced)
-    })
-    .join()
-    .is_ok_and(|enforced| enforced.unwrap_or(false))
-}
-
 #[test]
 fn landlock_is_applied_at_the_full_level_too() {
     const NAME: &str = "landlock_is_applied_at_the_full_level_too";
@@ -357,29 +349,6 @@ fn landlock_is_applied_at_the_full_level_too() {
     assert_eq!(out, "x\nok\n", "{report:?}");
     assert!(report.applied.landlock_abi.is_some(), "{report:?}");
     assert_eq!((report.applied.level.as_str(), &report.applied.missing), ("full", &vec![]), "{report:?}");
-}
-
-/// A `sleep 300` whose duration carries this test's marker, so that the check below finds only its own.
-fn marked_sleep(marker: &str) -> String {
-    format!("sleep 300.{}{marker}", std::process::id())
-}
-
-/// Processes on the host whose command line is exactly `command`.
-fn processes_running(command: &str) -> Vec<u32> {
-    let wanted: Vec<u8> = command.split(' ').flat_map(|arg| arg.bytes().chain([0])).collect();
-    let Ok(entries) = fs::read_dir("/proc") else { return vec![] };
-    entries
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| cmdline == wanted))
-        .collect()
-}
-
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !done() {
-        assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting until {what}");
-        thread::sleep(Duration::from_millis(20));
-    }
 }
 
 fn tree(dirs: &Dirs, sleep: &str) -> WorkerRequest {
