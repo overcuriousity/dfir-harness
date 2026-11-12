@@ -2,6 +2,7 @@ use crate::canonical::{compact_utc, utc_now};
 use crate::entry::{Entry, EntryType, TreeHead};
 use crate::merkle::{self, MerkleAccumulator};
 use crate::paths::workdir_key;
+use crate::seal::{self, SealOutcome, SealReason, Signing};
 use crate::{FORMAT, Hash, Result, SessionError};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -184,9 +185,19 @@ impl Session {
         TreeHead { size: self.accumulator.size as u64, root: self.accumulator.root() }
     }
 
-    pub fn close(mut self) -> Result<()> {
+    /// Seals the session as it is now; appends nothing.
+    pub fn seal(&self, reason: SealReason, signing: &Signing) -> Result<Option<SealOutcome>> {
+        let head = self.head();
+        seal::write_seal(&self.dir, head.size, &head.root, reason, signing)
+    }
+
+    /// Appends `close`, then seals over it when `signing` is given.
+    pub fn close(mut self, signing: Option<&Signing>) -> Result<Option<SealOutcome>> {
         self.append(EntryType::Close, json!({}))?;
-        Ok(())
+        match signing {
+            Some(signing) => self.seal(SealReason::Close, signing),
+            None => Ok(None),
+        }
     }
 }
 
@@ -255,7 +266,7 @@ fn session_dirs(sessions_root: &Path, workdir: Option<&Path>) -> Vec<PathBuf> {
     keys.iter().flat_map(|key| subdirs(key)).filter(|dir| dir.join(LOG).is_file()).collect()
 }
 
-fn id_of(dir: &Path) -> Option<String> {
+pub(crate) fn id_of(dir: &Path) -> Option<String> {
     dir.file_name()?.to_str()?.split_once('_').map(|(_, id)| id.to_string())
 }
 

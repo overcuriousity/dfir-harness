@@ -8,6 +8,7 @@ mod gpg;
 mod log;
 pub mod merkle;
 mod paths;
+mod seal;
 
 #[cfg(feature = "testkit")]
 pub mod testkit;
@@ -18,6 +19,7 @@ pub use error::SessionError;
 pub use gpg::{Gpg, SignatureCheck};
 pub use log::{Session, SessionInfo, list_sessions, read_entries, resolve_session};
 pub use paths::workdir_key;
+pub use seal::{SealOutcome, SealReason, Signing, seal, seal_payload, sign_unsigned};
 
 pub const FORMAT: u32 = 1;
 

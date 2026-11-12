@@ -1,10 +1,12 @@
 //! Helpers for tests that need a real `gpg` with a throwaway keyring.
+#![allow(clippy::expect_used)] // test helpers: a failure here is a failed test
 
+use serde_json::json;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::Gpg;
+use crate::{EntryType, Gpg, SealReason, Session, Signing};
 
 pub fn skip(test: &str, missing: &str) {
     eprintln!("SKIPPED {test}: {missing}");
@@ -95,4 +97,29 @@ impl Drop for GpgHome {
             .stderr(Stdio::null())
             .status();
     }
+}
+
+/// An open session with exactly `entries` log lines: `session`, then alternating user and assistant messages.
+/// Drop it before using the folder from another process.
+pub fn sample_session(sessions_root: &Path, workdir: &Path, entries: usize) -> Session {
+    let mut session = Session::create(sessions_root, workdir, json!({"sample": true})).expect("a new sample session");
+    for n in 1..entries {
+        let (role, text) = if n % 2 == 1 { ("user", "question") } else { ("assistant", "answer") };
+        session
+            .append(
+                EntryType::Message,
+                json!({"role": role, "content": [{"type": "text", "text": format!("{text} {n}")}]}),
+            )
+            .expect("a sample message");
+    }
+    session
+}
+
+/// Writes an unsigned seal over the log as it is now, dated `created_utc`, and returns its path.
+pub fn write_unsigned_seal(session_dir: &Path, created_utc: &str) -> PathBuf {
+    let (size, root) = crate::seal::log_state(session_dir).expect("a readable log");
+    let none = Signing { gpg: None, key: None, seal_dir: None };
+    crate::seal::write_seal_at(session_dir, size, &root, SealReason::Manual, created_utc, &none)
+        .expect("an unsigned seal")
+        .file
 }

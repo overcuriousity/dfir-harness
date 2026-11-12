@@ -129,7 +129,7 @@ fn attaching_appends_a_resume_entry_and_continues_the_sequence() {
     session.append(EntryType::Label, json!({"n": "x"})).unwrap();
     session.append(EntryType::Label, json!({"n": "y"})).unwrap();
     let dir = session.dir().to_path_buf();
-    session.close().unwrap();
+    session.close(None).unwrap();
     let attached = Session::attach(&dir, json!({"why": "again"})).unwrap();
     let types: Vec<EntryType> = attached.entries().iter().map(|e| e.ty).collect();
     assert_eq!(types, [EntryType::Session, EntryType::Label, EntryType::Label, EntryType::Close, EntryType::Resume]);
@@ -165,7 +165,7 @@ fn a_trailing_fragment_is_set_aside_and_recorded_on_attach() {
     let (root, work) = dirs();
     let session = Session::create(root.path(), work.path(), json!({})).unwrap();
     let dir = session.dir().to_path_buf();
-    session.close().unwrap();
+    session.close(None).unwrap();
     let fragment = b"{\"seq\":9,\"da";
     assert_eq!(fragment.len(), 12);
     std::fs::OpenOptions::new().append(true).open(dir.join("log.jsonl")).unwrap().write_all(fragment).unwrap();
@@ -200,7 +200,7 @@ fn a_complete_line_that_does_not_parse_refuses_the_attach() {
     let (root, work) = dirs();
     let session = Session::create(root.path(), work.path(), json!({})).unwrap();
     let dir = session.dir().to_path_buf();
-    session.close().unwrap();
+    session.close(None).unwrap();
     // line 2 is the close entry
     let text = std::fs::read_to_string(dir.join("log.jsonl")).unwrap();
     let mut lines: Vec<&str> = text.lines().collect();
