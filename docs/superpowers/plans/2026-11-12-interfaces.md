@@ -38,6 +38,9 @@ The spec leaves these open. They are decided here so the plans agree; each is th
 | D19 | Diagnostics: `DFIR_HARNESS_LOG` (level, default `warn`) and `DFIR_HARNESS_LOG_FILE`. In the TUI, diagnostics go to the file or nowhere. | The spec names no config key; stderr would corrupt the TUI. |
 | D20 | `verify.py` uses the caller's keyring by default. `--bundled-keys` imports `keys/` into a temporary home and reports `key_bundled` as a warning with the fingerprints. | Keys shipped with the export cannot vouch for themselves. |
 | D21 | `time` handling uses `chrono` (clock, std), `uuid` v4 for ids. | Same as factum, whose code is copied. |
+| D23 | Anthropic requests send `anthropic-version: 2026-10-21` and `x-api-key`. The `[models.x.sampling]` table is merged into the body as given, so `thinking`, `output_config` and the like are set there; a key the server rejects is the server's 400, shown as it is. No beta header is sent. | The current API version. On it, and on current Claude models on any version, `temperature`, `top_p` and `top_k` are rejected; the harness does not second-guess the table. |
+| D24 | Thinking blocks are replayed only to an Anthropic endpoint, only for the model that wrote them, only when they carry a signature, and only from assistant messages logged after the newest `compaction`, `resume` or `model_change` entry on the branch. If the server still answers 400 with "`signature` in `thinking` block", the request is sent once more with no thinking blocks. | Current Claude models bind a thinking block to the unedited history before it; keep-tail compaction and a changed system prompt break that binding (see "preserved thinking" in Anthropic's migration guide). Dropping a leading run of blocks is allowed. |
+| D25 | A tool call that never runs (unknown tool, invalid arguments, cut off by `length`) is still logged as a `tool_call` and a `tool_result` entry, with `policy.by` saying why. Tool results are not `message` entries; the context builder turns `tool_result` entries into tool-result messages. | One record per call, whatever happened to it. |
 | D22 | `reqwest` 0.13 with `default-features = false, features = ["rustls-no-provider"]`, and `rustls` with `ring` installed as the process default provider. No HTTP/2, no system proxy. | `reqwest`'s `rustls` feature selects aws-lc-rs, which the manifest's licence list and the musl cross build do not want. |
 
 ## I1. Workspace
@@ -221,7 +224,7 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 |---|---|---|
 | `session`, `resume` | agent, 3 | `{"harness":{"version","binary_sha256"},"host","user","workdir","ro_paths":[…],"profile","sandbox":{"requested","available":Applied},"network","model":ModelIdentity,"system_prompt","builder":1}` |
 | `message` | provider, 3 | `Message` (I5) |
-| `model_request` | agent, 3 | `{"body_sha256","model","sampling":{…},"builder":1}` |
+| `model_request` | agent, 3 | `{"body_sha256","model","sampling":{…},"builder":1,"purpose":"turn"\|"compaction","thinking_replayed":bool}` |
 | `tool_call` | agent, 2 | `{"call":"t12","tool","arguments":{…},"provider_id","program":{"path","sha256"}\|null,"network":bool,"sandbox":Applied\|null,"limits":{"memory_mb","pids","timeout_s"},"policy":{"outcome":"allow"\|"deny","by","reason"}}` |
 | `tool_result` | agent, 2 | `{"call","exit","signal","timed_out","duration_ms","output":BlobRef\|null,"output_capped":bool,"truncated":bool,"applied":Applied\|null,"is_error":bool,"text","image":{"mime","data"}\|null}` |
 | `approval` | agent, 2 | `{"id":"a3","kind":"exec"\|"connect","call","subject","detail":{…},"answer":"once"\|"directory"\|"always"\|"deny"\|"timeout","note"}` |
@@ -234,8 +237,9 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 | `close` | session, 1 | `{}` |
 
 - `policy.by`: `builtin`, `rule_always`, `rule_dir`, `approval_once`, `approval_directory`, `approval_always`,
-  `default`, `profile`, `mode_off`, `denied`, `timeout`, `no_approver`.
-- `ModelIdentity`: `{"name","api","base_url","model","max_tokens","sampling":{…},"file_sha256","verified":bool,"server":{…}|null}`.
+  `default`, `profile`, `mode_off`, `denied`, `timeout`, `no_approver`, `unknown_tool`, `invalid`, `length`,
+  `not_found`.
+- `ModelIdentity`: `{"name","api","base_url","model","context_window","max_tokens","images":bool,"sampling":{…},"file_sha256","verified":bool,"server":{…}|null}`.
 
 ## I4. `dfh-sandbox`
 
@@ -330,7 +334,7 @@ Protocol of one worker process:
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
     Text { text: String },
-    Thinking { text: String, signature: Option<String> },
+    Thinking { text: String, signature: Option<String>, redacted: Option<String> },   // redacted: a `redacted_thinking` payload
     Image { mime: String, data: String },                            // base64
     ToolCall { id: String, name: String, arguments: serde_json::Value, recovered: bool },
 }
@@ -356,13 +360,16 @@ pub enum StreamEvent { Text(String), Thinking(String), ToolCallStarted { name: S
 pub struct Client { /* private */ }
 impl Client {
     pub fn new(model: &ModelConfig) -> Result<Client>;
-    pub fn body(&self, request: &Request) -> serde_json::Value;      // deterministic; this is what gets hashed
+    pub fn body(&self, request: &Request) -> serde_json::Value;      // = request_body(model, request)
     pub async fn send(&self, body: &serde_json::Value, cancel: &CancellationToken,
                       on_event: &mut (dyn FnMut(StreamEvent) + Send)) -> Result<Message>;   // Message::Assistant
     pub async fn server_info(&self) -> Option<serde_json::Value>;
 }
 pub enum ProviderError { Overflow(String), Status { code: u16, body: String }, Connect(String),
                          Protocol(String), Config(String) }
+
+pub fn request_body(model: &ModelConfig, request: &Request) -> serde_json::Value;   // deterministic, no client needed
+pub fn body_bytes(body: &serde_json::Value) -> Vec<u8>;             // the bytes sent and hashed
 
 pub fn repair_json(text: &str) -> std::result::Result<serde_json::Value, String>;
 pub fn validate(schema: &serde_json::Value, arguments: serde_json::Value)
@@ -439,6 +446,9 @@ impl ToolRunner {
     pub fn available(&self) -> &dfh_sandbox::Applied;                // from the startup probe
     pub async fn run(&self, call: ToolCall, provider_id: Option<String>, cancel: &CancellationToken,
                      on_output: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ToolOutcome>;
+    /// Logs a call that does not run (D25) and returns its error result.
+    pub fn reject(&self, tool: &str, arguments: serde_json::Value, provider_id: Option<String>,
+                  by: &'static str, message: String) -> Result<ToolOutcome>;
 }
 pub struct ToolOutcome { pub call: String, pub text: String, pub image: Option<(String, String)>,
     pub is_error: bool, pub exit: Option<i32>, pub duration_ms: u64, pub truncated: bool }
@@ -458,7 +468,9 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
 pub const CONTEXT_BUILDER_VERSION: u32 = 1;
 pub fn tool_defs(profile: Profile) -> Vec<dfh_provider::ToolDef>;
 pub fn system_prompt(env: &PromptEnv, context_file: Option<&str>) -> String;
-pub fn build_request(entries: &[&Entry], system_prompt: &str, profile: Profile, images: bool) -> dfh_provider::Request;
+pub struct BuildOptions<'a> { pub system_prompt: &'a str, pub profile: Profile, pub model: &'a ModelConfig,
+                              pub replay_thinking: bool }
+pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> dfh_provider::Request;   // branch: root first
 pub struct Rebuilder;                                                // impl dfh_session::RequestRebuilder
 
 pub struct AgentConfig { pub runner: RunnerConfig, pub models: BTreeMap<String, ModelConfig>, pub model: String,
