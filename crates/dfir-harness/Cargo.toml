@@ -32,3 +32,4 @@ crossterm.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 insta.workspace = true
+dfh-session = { path = "../dfh-session", features = ["testkit"] }

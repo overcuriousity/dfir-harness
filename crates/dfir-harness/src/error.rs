@@ -4,6 +4,11 @@ use std::path::PathBuf;
 pub enum CliError {
     #[error("{0}")]
     Config(String),
+    #[error("{0}")]
+    Session(#[from] dfh_session::SessionError),
+    /// one complete sentence, shown as it is
+    #[error("{0}")]
+    Message(String),
     #[error("cannot read {}: {source}.", path.display())]
     Io { path: PathBuf, source: std::io::Error },
 }
