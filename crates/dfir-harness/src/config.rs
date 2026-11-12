@@ -253,7 +253,7 @@ fn resolve_path(table: &toml::Table, rest: &str) -> Vec<String> {
                         .get("models")
                         .and_then(toml::Value::as_table)
                         .and_then(|m| m.keys().find(|k| k.to_lowercase() == lower));
-                    out.push(existing.cloned().unwrap_or_else(|| (*part).to_string()));
+                    out.push(existing.cloned().unwrap_or_else(|| lower.clone()));
                     continue;
                 }
                 _ => out.get(2).map(String::as_str) == Some("sampling") && i >= 3,
@@ -434,14 +434,14 @@ context_window = 65536
     fn an_environment_variable_can_define_a_whole_model() {
         let empty = tempfile::tempdir().unwrap();
         let e = env(&[
-            ("DFIR_HARNESS__DEFAULT_MODEL", "M"),
+            ("DFIR_HARNESS__DEFAULT_MODEL", "m"),
             ("DFIR_HARNESS__MODELS__M__API", "anthropic"),
             ("DFIR_HARNESS__MODELS__M__BASE_URL", "http://h/v1"),
             ("DFIR_HARNESS__MODELS__M__NAME", "n"),
             ("DFIR_HARNESS__MODELS__M__CONTEXT_WINDOW", "1000"),
         ]);
         let c = load(empty.path(), &e).unwrap();
-        assert_eq!(c.models["M"].api.as_str(), "anthropic");
+        assert_eq!(c.models["m"].api.as_str(), "anthropic");
     }
 
     #[test]
