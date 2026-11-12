@@ -326,8 +326,8 @@ pub struct Applied {
     pub landlock_abi: Option<u8>, pub seccomp: bool, pub cgroup: bool, pub rlimits: bool,
     pub uid: UidMode,                  // Invoking | RootNoCaps | Unchanged
     pub net: NetEnforcement,           // None_ | Namespace | LandlockPort | ProxyEnvOnly
-    pub missing: Vec<String>,          // one phrase per layer not applied, for the user
-}
+    pub missing: Vec<String>,          // one phrase per layer not applied, for the user: the constants of
+}                                      // `dfh_sandbox::missing`, listed below
 impl Applied {
     pub fn summary(&self) -> String;                                 // e.g. "full", "degraded: no user namespace"
     pub fn grade(&mut self);                                         // "full" only with every layer and nothing
@@ -336,8 +336,10 @@ impl Applied {
 
 pub struct WorkerReport {              // the last line of the worker's stderr
     pub applied: Applied, pub exit: Option<i32>, pub signal: Option<i32>, pub timed_out: bool,
-    pub duration_ms: u64, pub error: Option<String>,                 // error: the sandbox could not be set up
-}
+    pub duration_ms: u64, pub error: Option<String>,                 // error: the sandbox could not be set up (no
+}                                                                    // exit then); also the message of a filter kill
+                                                                     // (with the signal) and of a stage that ended
+                                                                     // without a report (on its last report)
 
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BuiltinResult {               // stdout of read / write / edit / hash_tree
@@ -346,7 +348,9 @@ pub enum BuiltinResult {               // stdout of read / write / edit / hash_t
     Binary { size: u64, detected: String, offset: u64, hexdump: String },
     Written { bytes: u64, created: bool },
     Edited { replacements: u32 },
-    Hashed { files: u64, bytes: u64, listing: String },              // lines "<sha256>  <size>  <path>", sorted
+    Hashed { files: u64, bytes: u64, listing: String },              // lines "<sha256>  <size>  <path>", sorted;
+                                                                     // a link "link  0  <path> -> <target>", any
+                                                                     // other non-regular file "special  0  <path>"
     Error { message: String },
 }
 
@@ -372,6 +376,28 @@ pub mod cgroup {                                                     // cgroup v
     pub struct CallGroup;                                            // path() -> &Path; kill(); removed on drop
 }
 ```
+
+The fixed phrases of `Applied::missing` (`pub mod missing` in `dfh-sandbox`; stage 5 shows them):
+
+| Constant | Phrase |
+|---|---|
+| `USER_NAMESPACE` | `user namespace` |
+| `USER_NAMESPACE_APPARMOR` | `user namespace (AppArmor: sysctl kernel.apparmor_restrict_unprivileged_userns)` |
+| `NETWORK_NAMESPACE` | `network namespace` |
+| `FRESH_TMP` | `fresh /tmp` |
+| `FRESH_PROC` | `fresh /proc` |
+| `CREDENTIAL_MASKING` | `credential masking` |
+| `HIDDEN_HARNESS_FILES` | `hiding the harness's files inside the view` |
+| `RO_INSIDE` | `read-only inputs inside the working directory` |
+| `INPUTS_HIDDEN` | `inputs hidden from network calls` |
+| `PROCESS_ISOLATION` | `process isolation` |
+| `DESTINATION_ADDRESS` | `destination address (Landlock limits the port only)` |
+| `INVOKING_UID` | `invoking user id (uid 0 without capabilities instead)` |
+| `RESOURCE_LIMITS` | `resource limits` |
+| `PROCESS_COUNT_LIMIT` | `process count limit` (no user namespace and no call group: no `RLIMIT_NPROC`) |
+| `LANDLOCK` | `landlock` |
+| `SECCOMP` | `seccomp` |
+| `CGROUP_LIMITS` | `cgroup limits` |
 
 Protocol of one worker process:
 
@@ -500,8 +526,10 @@ pub enum ToolCall {
 pub struct RunnerConfig { pub exe: PathBuf, pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>,
     pub profile: Profile, pub network: NetworkMode, pub sandbox: SandboxSettings, pub allow_file: PathBuf,
     pub max_stored_output: u64,                                      // MAX_STORED_OUTPUT unless a test lowers it
-    pub hidden: Vec<PathBuf> }                                       // config and data dirs; the session's own dir
-                                                                     // and allow_file are hidden without being listed
+    pub hidden: Vec<PathBuf> }                                       // config dir, sessions root, seal dir, model and
+                                                                     // key files; a missing one is created as a
+                                                                     // directory; the session's own dir and
+                                                                     // allow_file are hidden without being listed
 pub struct SandboxSettings { pub level: dfh_sandbox::LevelRequest, pub memory_mb: u64, pub pids: u64,
     pub timeout_s: u64, pub max_timeout_s: u64, pub tmp_exec: bool, pub tools_dir: PathBuf,
     pub system_paths: Vec<PathBuf>, pub env: BTreeMap<String, String> }
@@ -528,8 +556,8 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
   `[t12 signal=9 0.3s]`, a timed-out one `[t12 timeout 600.0s]`; then ` truncated` and ` capped` as they apply. A
   truncated result ends with `[showing the last 2000 of 5000 lines; full output: <blobs>/<sha256>]`. Built-ins:
   `[t12 ok]` or `[t12 error]`; a `read` that stops early ends with `[lines 1-2000; continue with offset=2001]`. A
-  denied call: `[t12 denied]`; a call that cannot run (no such program, `reject`): `[t12 error]`; an aborted one:
-  `[t12 aborted]`.
+  denied call: `[t12 denied]`; a call that cannot run (no such program, `reject`, a sandbox that was not set up,
+  an `exec` whose worker reports neither exit, signal nor timeout): `[t12 error]`; an aborted one: `[t12 aborted]`.
 - `new` canonicalises the working directory, the `--ro` paths and the tools directory (created if absent); a missing
   one is an error naming it. It refuses, in one sentence naming the path, a working directory, `--ro` path, tools
   directory or stored outputs directory that is `/` or lies at or under `/tmp`, `/dev/shm`, `/dev` or `/proc` (the
@@ -648,10 +676,13 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
   (`api_key_file`). Later stages convert sections into `RunnerConfig`, `ModelConfig` and `AgentConfig`.
 - `Config::runner_config(&self, flags: &RunFlags, exe: PathBuf, workdir: PathBuf) -> RunnerConfig` (stage 2):
   `RunFlags` is `--ro`, `--profile`, `--network`, `--sandbox`, shared by the agent and `run-tool`, and overrides the
-  file; `hidden` is the config directory and the sessions root (not the data directory, which holds the default tools
-  directory); `allow_file` is `<config dir>/allow.toml`. `load` records both directories on the `Config`.
+  file; `hidden` is the config directory, the sessions root (not the data directory, which holds the default tools
+  directory), `log.seal_dir`, and each `models.*.file` and `models.*.api_key_file` that exists (a missing file is
+  left out: the runner would create it as a directory); `allow_file` is `<config dir>/allow.toml`. `load` records both directories on the `Config`.
 - `run-tool`: one `ToolCall` as JSON on stdin; stderr `session: <dir>`, then `sandbox: <summary>` (`sandbox: off`
-  and a sentence at the level `off`); the result text on stdout; exit 1 when the result is an error. Questions go
+  and a sentence at the level `off`); below the full level a warning names the session and config directories a call
+  can reach: those inside the working directory or an input, or all of them when neither Landlock nor a mount
+  namespace confines the call (the level `off` included) (R40); the result text on stdout; exit 1 when the result is an error. Questions go
   to `/dev/tty` when it opens, else `DenyAll`. The `session` entry has `model`, `system_prompt` and `builder` null.
 - `verify SESSION [--verbose] [--seal-dir DIR | --no-seal-dir]`: the seal copies are checked in `DIR`, else in
   `log.seal_dir`; `--no-seal-dir` skips the copy check (a colleague's session). `export` prints

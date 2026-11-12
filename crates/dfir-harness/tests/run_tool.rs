@@ -240,11 +240,48 @@ fn a_harness_directory_the_sandbox_cannot_hide_is_warned_about() {
 }
 
 #[test]
-fn a_harness_directory_outside_the_workdir_is_not_warned_about() {
+fn a_harness_directory_outside_the_workdir_is_not_warned_about_while_landlock_holds() {
     let env = Env::new();
     std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
-    let ran = env.run_tool(&["--sandbox", "off"], r#"{"tool":"read","path":"note.txt"}"#);
+    let ran = env.run_tool(&[], r#"{"tool":"read","path":"note.txt"}"#);
+    let sandbox = ran.stderr.lines().find(|line| line.starts_with("sandbox: ")).unwrap_or_default();
+    if sandbox.contains("landlock") {
+        let line =
+            "SKIPPED a_harness_directory_outside_the_workdir_is_not_warned_about_while_landlock_holds: landlock\n";
+        return eprint!("{line}");
+    }
     assert!(!ran.stderr.contains("cannot hide"), "{}", ran.stderr);
+}
+
+#[test]
+fn without_landlock_or_namespaces_every_harness_directory_is_warned_about() {
+    let env = Env::new();
+    std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
+    let mut runs = vec![env.run_tool(&["--sandbox", "off"], r#"{"tool":"read","path":"note.txt"}"#)];
+    if cfg!(debug_assertions) {
+        let args = [OsStr::new("run-tool")];
+        let mut command = env.command(&args);
+        command
+            .env("DFH_TEST_DENY", "userns,landlock")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(br#"{"tool":"read","path":"note.txt"}"#).unwrap();
+        let output = child.wait_with_output().unwrap();
+        let (stdout, stderr) = (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap());
+        runs.push(Ran { stdout, stderr, code: output.status.code().unwrap() });
+    }
+    let config = env.harness_config_dir().canonicalize().unwrap();
+    for ran in runs {
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        let warnings: Vec<&str> = ran.stderr.lines().filter(|line| line.contains("cannot hide")).collect();
+        assert_eq!(warnings.len(), 1, "{}", ran.stderr);
+        let session = ran.session_dir().canonicalize().unwrap();
+        for dir in [&config, &session] {
+            assert!(warnings[0].contains(dir.to_str().unwrap()), "{}: {}", dir.display(), ran.stderr);
+        }
+    }
 }
 
 #[test]

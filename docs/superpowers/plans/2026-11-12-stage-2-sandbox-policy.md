@@ -1062,7 +1062,8 @@ Expected: green. List the `SKIPPED` lines; in the development container only the
 - [ ] **Step 5: Try it by hand**
 
 ```bash
-mkdir -p /tmp/w && cd /tmp/w && echo hello > note.txt
+# Not under /tmp, where the sandbox mounts its own and run-tool refuses a working directory, nor under $HOME or /root.
+mkdir -p /var/tmp/dfh-w && cd /var/tmp/dfh-w && echo hello > note.txt
 echo '{"tool":"exec","argv":["cat","note.txt"]}' | dfir-harness run-tool
 echo '{"tool":"exec","argv":["ls","/root","/home"]}' | dfir-harness run-tool
 ```
@@ -1083,7 +1084,7 @@ and report anything that differs.
 
 | Check | Command | Expected |
 |---|---|---|
-| Full level unprivileged | `echo '{"tool":"exec","argv":["id"]}' \| dfir-harness run-tool` | stderr `sandbox: full`; stdout shows your own uid |
+| Full level unprivileged | `echo '{"tool":"exec","argv":["stat","-c","%u","/proc/self"]}' \| dfir-harness run-tool` | stderr `sandbox: full`; stdout shows your own uid, with no question (`stat` is built in) |
 | Home is absent | `echo '{"tool":"exec","argv":["ls","'"$HOME"'"]}' \| dfir-harness run-tool` | "No such file or directory" |
 | Inputs are read-only | `… run-tool --ro ~/evidence` with `{"tool":"write","path":"<that path>/x","content":"x"}` | denied |
 | Ubuntu 24.04 default | the first command, without changing sysctls | `sandbox: degraded: no user namespace (AppArmor: …)` and the call still runs |

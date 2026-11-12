@@ -18,9 +18,9 @@ use super::{
     read_stdin, relay_report, settle, write_report,
 };
 use crate::error::{Result, SandboxError, io, sys};
+use crate::protocol::missing::CGROUP_LIMITS;
 use crate::protocol::{Applied, LevelRequest, WorkerReport, WorkerRequest};
 
-const CGROUP_MISSING: &str = "cgroup limits";
 /// Where a call without the namespaces' fresh `/tmp` gets its private directory.
 const HOME_PARENT: &str = "/tmp";
 /// How long the launcher keeps killing what is left of a flat call before it reports all the same; a process in
@@ -71,7 +71,7 @@ fn launch(start: Instant) -> Result<WorkerReport> {
     };
     match joined {
         Some(true) => report.applied.cgroup = true,
-        Some(false) => report.applied.missing.push(CGROUP_MISSING.into()),
+        Some(false) => report.applied.missing.push(CGROUP_LIMITS.into()),
         None => {}
     }
     grade(&mut report.applied);

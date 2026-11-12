@@ -28,11 +28,11 @@ use super::{
     test_denied, test_init_pause, write_report,
 };
 use crate::error::{Result, SandboxError, io, refused, refused_if_denied, sys};
+use crate::protocol::missing::{FRESH_PROC, INVOKING_UID, LANDLOCK, PROCESS_COUNT_LIMIT, RESOURCE_LIMITS, SECCOMP};
 use crate::protocol::{Applied, CallKind, NetEnforcement, ToolRequest, UidMode, WorkerReport, WorkerRequest};
 use crate::view::{Mount, MountSource, PROXY_SOCKET, fixed_path, plan_mounts};
 
 const HOST_NAME: &str = "dfh";
-const FRESH_PROC: &str = "fresh /proc";
 const HOME: &str = "/tmp/home";
 /// Enough of a program's file for its ELF class byte.
 const ELF_HEAD: u64 = 5;
@@ -109,7 +109,7 @@ fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> 
     };
     report.applied.uid = enter_invoking_uid(uid, gid)?;
     if report.applied.uid == UidMode::RootNoCaps {
-        report.applied.missing.push("invoking user id (uid 0 without capabilities instead)".into());
+        report.applied.missing.push(INVOKING_UID.into());
     }
     drop_capabilities()?;
     // The program runs with init's credentials; without this it could open init's /proc entries, its report
@@ -157,8 +157,13 @@ pub(super) fn run_tool(
 /// in the flat stage.
 pub(super) fn restrict(request: &WorkerRequest, plan: &[Mount], applied: &mut Applied, namespaced: bool) -> Result<()> {
     match apply_rlimits(&request.limits) {
-        Ok(()) => applied.rlimits = true,
-        Err(error) => lacking(applied, "resource limits", &error),
+        Ok(counted) => {
+            applied.rlimits = true;
+            if !counted {
+                applied.missing.push(PROCESS_COUNT_LIMIT.into());
+            }
+        }
+        Err(error) => lacking(applied, RESOURCE_LIMITS, &error),
     }
     let route = match &request.call {
         CallKind::Network(route) => Some(route),
@@ -167,19 +172,17 @@ pub(super) fn restrict(request: &WorkerRequest, plan: &[Mount], applied: &mut Ap
     let landlock = if test_denied("landlock") { Ok(None) } else { apply_landlock(plan, route, namespaced) };
     match landlock {
         Ok(Some(abi)) => applied.landlock_abi = Some(abi),
-        Ok(None) => applied.missing.push("landlock".into()),
-        Err(error @ (SandboxError::Landlock(_) | SandboxError::LandlockPath(_))) => {
-            lacking(applied, "landlock", &error)
-        }
+        Ok(None) => applied.missing.push(LANDLOCK.into()),
+        Err(error @ (SandboxError::Landlock(_) | SandboxError::LandlockPath(_))) => lacking(applied, LANDLOCK, &error),
         Err(error) => return Err(error),
     }
     if test_denied("seccomp") {
-        applied.missing.push("seccomp".into());
+        applied.missing.push(SECCOMP.into());
         return Ok(());
     }
     match apply_seccomp(&request.call, namespaced) {
         Ok(()) => applied.seccomp = true,
-        Err(error) => lacking(applied, "seccomp", &error),
+        Err(error) => lacking(applied, SECCOMP, &error),
     }
     Ok(())
 }

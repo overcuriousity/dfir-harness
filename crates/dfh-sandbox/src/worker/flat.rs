@@ -25,15 +25,10 @@ use crate::error::{Result, SandboxError, sys};
 use crate::protocol::{Applied, CallKind, FsView, LevelRequest, NetEnforcement, NetworkRoute, UidMode, WorkerReport};
 use crate::view::{Mount, MountSource, plan_mounts};
 
-const FRESH_TMP: &str = "fresh /tmp";
-const FRESH_PROC: &str = "fresh /proc";
-const CREDENTIAL_MASKING: &str = "credential masking";
-const HIDDEN_HARNESS_FILES: &str = "hiding the harness's files inside the view";
-const RO_INSIDE: &str = "read-only inputs inside the working directory";
-const INPUTS_HIDDEN: &str = "inputs hidden from network calls";
-const NETWORK_NAMESPACE: &str = "network namespace";
-const PROCESS_ISOLATION: &str = "process isolation";
-const DESTINATION_ADDRESS: &str = "destination address (Landlock limits the port only)";
+use crate::protocol::missing::{
+    CREDENTIAL_MASKING, DESTINATION_ADDRESS, FRESH_PROC, FRESH_TMP, HIDDEN_HARNESS_FILES, INPUTS_HIDDEN,
+    NETWORK_NAMESPACE, PROCESS_ISOLATION, RO_INSIDE,
+};
 /// The first Landlock ABI that restricts TCP connections.
 const LANDLOCK_TCP_ABI: u8 = 4;
 /// The first that scopes signals and abstract Unix sockets to the call.

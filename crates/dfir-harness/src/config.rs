@@ -202,13 +202,25 @@ impl Config {
             },
             allow_file: self.config_dir.join(ALLOW_FILE),
             max_stored_output: MAX_STORED_OUTPUT,
-            // The sessions root rather than the whole data directory, which holds the default tools directory.
-            hidden: [&self.config_dir, &self.sessions_root]
-                .into_iter()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .cloned()
-                .collect(),
+            hidden: self.hidden(),
         }
+    }
+
+    /// What no tool call may see: the config directory, the sessions root rather than the whole data directory
+    /// (which holds the default tools directory) and the seal directory, each created where it is missing; and
+    /// every model's weights and key file that exists, a file the runner must not turn into a directory.
+    fn hidden(&self) -> Vec<PathBuf> {
+        let dirs = [self.config_dir.clone(), self.sessions_root.clone(), PathBuf::from(&self.log.seal_dir)]
+            .into_iter()
+            .filter(|dir| !dir.as_os_str().is_empty());
+        let files = self
+            .models
+            .values()
+            .flat_map(|model| [&model.file, &model.api_key_file])
+            .filter(|file| !file.is_empty())
+            .map(PathBuf::from)
+            .filter(|file| file.exists());
+        dirs.chain(files).collect()
     }
 }
 
@@ -693,6 +705,31 @@ context_window = 65536
         assert_eq!((r.profile, r.network), (Profile::Triage, dfh_agent::NetworkMode::Public));
         assert!(matches!(r.sandbox.level, LevelRequest::Auto));
         assert_eq!((r.ro_paths, r.workdir, r.exe), (vec![PathBuf::from("/e")], "/w".into(), "/bin/h".into()));
+    }
+
+    #[test]
+    fn the_runner_config_also_hides_the_seal_directory_and_each_model_file_and_key_file() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let (seals, key, weights) = (base.join("seals"), base.join("key"), base.join("w.gguf"));
+        std::fs::write(&key, "secret\n").unwrap();
+        std::fs::write(&weights, "gguf").unwrap();
+        let toml = format!(
+            "{MINIMUM}file = \"{}\"\napi_key_file = \"{}\"\n[models.other]\napi = \"openai\"\nbase_url = \"x\"\n\
+             name = \"o\"\ncontext_window = 1\nfile = \"{}\"\n[log]\nseal_dir = \"{}\"\n",
+            weights.display(),
+            key.display(),
+            base.join("missing.gguf").display(),
+            seals.display()
+        );
+        std::fs::write(base.join(FILE_NAME), toml).unwrap();
+        let c = load(&base, &env(&[("XDG_DATA_HOME", "/data")])).unwrap();
+        let none = RunFlags { ro: vec![], profile: None, network: None, sandbox: None };
+        let r = c.runner_config(&none, "/bin/h".into(), "/w".into());
+        for hidden in [&seals, &key, &weights] {
+            assert!(r.hidden.contains(hidden), "{} not in {:?}", hidden.display(), r.hidden);
+        }
+        assert!(!r.hidden.contains(&base.join("missing.gguf")), "{:?}", r.hidden);
     }
 
     #[test]

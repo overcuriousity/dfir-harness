@@ -39,10 +39,7 @@ const DEGRADED: &str = "degraded";
 const OFF: &str = "off";
 /// The home and the temporary directory of a flat call, inside the private directory the launcher makes for it.
 const PRIVATE_DIRS: [&str; 2] = ["home", "tmp"];
-/// The missing phrase when the kernel refuses to create a user namespace.
-const USERNS_MISSING: &str = "user namespace";
-/// The missing phrase when it creates one but gives it no capabilities: Ubuntu's AppArmor restriction.
-const USERNS_APPARMOR: &str = "user namespace (AppArmor: sysctl kernel.apparmor_restrict_unprivileged_userns)";
+use crate::protocol::missing::{USER_NAMESPACE as USERNS_MISSING, USER_NAMESPACE_APPARMOR as USERNS_APPARMOR};
 
 /// Runs the worker; `args` are the arguments after [`WORKER_ARG`].
 ///

@@ -900,3 +900,40 @@ async fn cancelling_while_the_program_is_hashed_aborts_the_call() {
     assert_eq!((call["policy"]["outcome"].as_str(), call["program"].clone()), (Some("deny"), Value::Null));
     assert_eq!(case.only(EntryType::ToolResult)["text"], "[t1 aborted]");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_file_stays_a_file_and_a_call_inside_the_working_directory_sees_it_empty() {
+    let case = case_with(Arc::new(DenyAll), |config| {
+        fs::write(config.workdir.join("api.key"), "secret\n").unwrap();
+        config.hidden.push(config.workdir.join("api.key"));
+    })
+    .await;
+    assert_eq!(fs::read_to_string(case.work.join("api.key")).unwrap(), "secret\n");
+    let outcome = case.run(exec(&["cat", "api.key"])).await;
+    if case.runner.available().level == "full" {
+        assert!(outcome.text.starts_with("[t1 exit=0 ") && !outcome.text.contains("secret"), "{}", outcome.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_whose_worker_reports_no_end_is_an_error_result() {
+    let layout = layout();
+    let script = layout.base.join("worker.sh");
+    let report = r#"{"applied":{"level":"full","userns":true,"mountns":true,"pidns":true,"netns":true,"ipcns":true,"utsns":true,"landlock_abi":6,"seccomp":true,"cgroup":false,"rlimits":true,"uid":"invoking","net":"none","missing":[]},"exit":null,"signal":null,"timed_out":false,"duration_ms":1,"error":null}"#;
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$2\" = probe ]; then exec '{WORKER}' \"$@\"; fi\ncat >/dev/null\necho '{report}' >&2\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = config(&layout);
+    config.exe = script;
+    let session = session_in(&layout.base.join("sessions"), &layout.work);
+    let runner = ToolRunner::new(config, session, Arc::new(DenyAll)).await.unwrap();
+    let mut sink = |_: &[u8]| {};
+    let outcome = runner.run(exec(&["cat", "note.txt"]), None, &CancellationToken::new(), &mut sink).await.unwrap();
+    assert_eq!(outcome.text, "[t1 error]\nThe program did not run.");
+    assert!(outcome.is_error);
+}

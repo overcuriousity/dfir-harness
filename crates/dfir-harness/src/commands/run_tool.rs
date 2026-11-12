@@ -60,15 +60,18 @@ fn execute(config: RunnerConfig, call: ToolCall, session: SharedSession) -> Resu
     let session_dir = session.lock().unwrap_or_else(PoisonError::into_inner).dir().to_path_buf();
     runtime.block_on(async move {
         let runner = ToolRunner::new(config, session, approver).await?;
+        let available = runner.available();
         let level = if off {
             eprintln!("sandbox: off");
             eprintln!("Tool calls run as plain child processes, with no sandbox.");
             "off".to_string()
         } else {
-            eprintln!("sandbox: {}", runner.available().summary());
-            runner.available().level.clone()
+            eprintln!("sandbox: {}", available.summary());
+            available.level.clone()
         };
-        let exposed = exposed(&[Some(session_dir), config_dir], &workdir, &ro_paths);
+        // With neither Landlock nor a mount namespace a call reaches every file the user can, wherever it lies.
+        let unconfined = off || (available.landlock_abi.is_none() && !available.mountns);
+        let exposed = exposed(&[Some(session_dir), config_dir], &workdir, &ro_paths, unconfined);
         if level != "full" && !exposed.is_empty() {
             let list: Vec<String> = exposed.iter().map(|path| path.display().to_string()).collect();
             eprintln!(
@@ -91,13 +94,17 @@ fn execute(config: RunnerConfig, call: ToolCall, session: SharedSession) -> Resu
     })
 }
 
-/// The harness directories that lie inside what a call can see: the working directory or an input.
-fn exposed(dirs: &[Option<PathBuf>], workdir: &Path, ro_paths: &[PathBuf]) -> Vec<PathBuf> {
+/// The harness directories that lie inside what a call can see, the working directory or an input; all of them
+/// when nothing confines the call to its view.
+fn exposed(dirs: &[Option<PathBuf>], workdir: &Path, ro_paths: &[PathBuf], unconfined: bool) -> Vec<PathBuf> {
     dirs.iter()
         .flatten()
         .filter_map(|dir| dir.canonicalize().ok())
         .filter(|dir| {
-            std::iter::once(workdir).chain(ro_paths.iter().map(PathBuf::as_path)).any(|seen| dir.starts_with(seen))
+            unconfined
+                || std::iter::once(workdir)
+                    .chain(ro_paths.iter().map(PathBuf::as_path))
+                    .any(|seen| dir.starts_with(seen))
         })
         .collect()
 }

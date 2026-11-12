@@ -102,8 +102,9 @@ pub struct RunnerConfig {
     pub allow_file: PathBuf,
     /// [`MAX_STORED_OUTPUT`] unless a test lowers it.
     pub max_stored_output: u64,
-    /// The harness's own files that no call may see: the configuration and data directories. The running session's
-    /// directory and `allow_file` are hidden as well without being listed.
+    /// The harness's own files that no call may see: the configuration directory, the sessions root, the seal
+    /// directory, the model files and key files. One that does not exist is created as a directory. The running
+    /// session's directory and `allow_file` are hidden as well without being listed.
     pub hidden: Vec<PathBuf>,
 }
 
@@ -614,8 +615,9 @@ impl ToolRunner {
             Waited::Reported(report) => {
                 finished.duration_ms = report.duration_ms;
                 // An error without an exit is a sandbox that was not set up; with one it is a message on the end.
-                let ran =
-                    report.error.is_none() || report.exit.is_some() || report.signal.is_some() || report.timed_out;
+                // A program that neither exited, nor was killed, nor timed out did not run, error or not.
+                let ended = report.exit.is_some() || report.signal.is_some() || report.timed_out;
+                let ran = ended || (!exec && report.error.is_none());
                 finished.exit = report.exit;
                 finished.signal = report.signal;
                 finished.timed_out = report.timed_out;
@@ -851,7 +853,7 @@ impl ToolRunner {
 /// A delegation without a group for this call: the call ran under rlimits, and the record says so (R4), at the
 /// level that now applies.
 fn note_missing_group(applied: &mut Applied, delegated: bool, grouped: bool) {
-    const CGROUP_MISSING: &str = "cgroup limits";
+    const CGROUP_MISSING: &str = dfh_sandbox::missing::CGROUP_LIMITS;
     if delegated && !grouped && applied.level != "off" && !applied.missing.iter().any(|m| m == CGROUP_MISSING) {
         applied.missing.push(CGROUP_MISSING.into());
         applied.grade();
@@ -864,9 +866,11 @@ fn note_missing_group(applied: &mut Applied, delegated: bool, grouped: bool) {
 /// allow file of its own).
 fn harness_files(config: &RunnerConfig, session_dir: PathBuf) -> Result<(Vec<PathBuf>, PathBuf)> {
     let mut masked = vec![real(&session_dir, "session directory")?];
-    for dir in &config.hidden {
-        private_dir(dir, "hidden directory")?;
-        masked.push(real(dir, "hidden directory")?);
+    for path in &config.hidden {
+        if fs::symlink_metadata(path).is_err() {
+            private_dir(path, "hidden directory")?;
+        }
+        masked.push(real(path, "hidden path")?);
     }
     let allow = &config.allow_file;
     if let Some(parent) = allow.parent().filter(|parent| !parent.as_os_str().is_empty()) {
@@ -1011,7 +1015,8 @@ fn exec_text(finished: &mut Finished, id: &str, tail: Tail, blob_path: &Path, er
         (true, _, _) => "timeout".to_string(),
         (_, Some(signal), _) => format!("signal={signal}"),
         (_, _, Some(exit)) => format!("exit={exit}"),
-        _ => "ended".to_string(),
+        // Not reached: a call without an end is an error result before it gets here.
+        (_, _, None) => "error".to_string(),
     };
     let mut header = format!("[{id} {status} {:.1}s", finished.duration_ms as f64 / 1000.0);
     if tail.truncated {

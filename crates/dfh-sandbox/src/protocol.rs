@@ -92,6 +92,31 @@ pub struct Limits {
     pub cgroup: Option<PathBuf>,
 }
 
+/// The fixed phrases of [`Applied::missing`], one per layer or part of the view that a call ran without.
+pub mod missing {
+    /// The kernel refuses to create a user namespace.
+    pub const USER_NAMESPACE: &str = "user namespace";
+    /// It creates one but gives it no capabilities: Ubuntu's AppArmor restriction.
+    pub const USER_NAMESPACE_APPARMOR: &str =
+        "user namespace (AppArmor: sysctl kernel.apparmor_restrict_unprivileged_userns)";
+    pub const NETWORK_NAMESPACE: &str = "network namespace";
+    pub const FRESH_TMP: &str = "fresh /tmp";
+    pub const FRESH_PROC: &str = "fresh /proc";
+    pub const CREDENTIAL_MASKING: &str = "credential masking";
+    pub const HIDDEN_HARNESS_FILES: &str = "hiding the harness's files inside the view";
+    pub const RO_INSIDE: &str = "read-only inputs inside the working directory";
+    pub const INPUTS_HIDDEN: &str = "inputs hidden from network calls";
+    pub const PROCESS_ISOLATION: &str = "process isolation";
+    pub const DESTINATION_ADDRESS: &str = "destination address (Landlock limits the port only)";
+    pub const INVOKING_UID: &str = "invoking user id (uid 0 without capabilities instead)";
+    pub const RESOURCE_LIMITS: &str = "resource limits";
+    /// `RLIMIT_NPROC` is set only inside a user namespace, and a call group counts processes instead.
+    pub const PROCESS_COUNT_LIMIT: &str = "process count limit";
+    pub const LANDLOCK: &str = "landlock";
+    pub const SECCOMP: &str = "seccomp";
+    pub const CGROUP_LIMITS: &str = "cgroup limits";
+}
+
 /// The sandbox layers one call ran under.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Applied {
@@ -170,7 +195,9 @@ pub struct WorkerReport {
     pub signal: Option<i32>,
     pub timed_out: bool,
     pub duration_ms: u64,
-    /// Set when the sandbox could not be set up; the program did not run then.
+    /// Set when the sandbox could not be set up, and the program did not run then; when the system-call filter
+    /// killed the program, as a message on the end of its output; and when a stage ended without a report, from
+    /// the last report it passed on.
     pub error: Option<String>,
 }
 

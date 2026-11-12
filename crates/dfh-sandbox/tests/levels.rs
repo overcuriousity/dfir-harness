@@ -133,6 +133,20 @@ fn the_degraded_level_says_what_is_missing() {
 }
 
 #[test]
+fn without_a_user_namespace_or_a_call_group_the_missing_process_count_limit_is_named() {
+    const NAME: &str = "without_a_user_namespace_or_a_call_group_the_missing_process_count_limit_is_named";
+    let Some(command) = denying(NAME, "userns") else { return };
+    let dirs = sandbox_dirs();
+    let (_, report) = run_denying(command, &sh_request(&dirs, "true"));
+    assert!(report.applied.rlimits, "{report:?}");
+    assert!(report.applied.missing.iter().any(|m| m == "process count limit"), "{report:?}");
+    if userns_available() {
+        let (_, report) = run(&sh_request(&dirs, "true"));
+        assert!(!report.applied.missing.iter().any(|m| m == "process count limit"), "{report:?}");
+    }
+}
+
+#[test]
 fn without_landlock_the_mount_namespace_alone_restricts() {
     const NAME: &str = "without_landlock_the_mount_namespace_alone_restricts";
     if !userns_available() {

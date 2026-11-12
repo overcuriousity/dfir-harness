@@ -13,18 +13,19 @@ const INITIAL_UID_MAP: &str = "0 0 4294967295";
 
 /// No core dumps, ever. Address space and process count only when the request carries no cgroup, which bounds
 /// them better. `RLIMIT_NPROC` counts the processes of a uid in its user namespace; outside one it would count
-/// the user's other processes as well, so it is set only inside one.
-pub(crate) fn apply_rlimits(limits: &Limits) -> Result<()> {
+/// the user's other processes as well, so it is set only inside one. Returns whether the process count is limited.
+pub(crate) fn apply_rlimits(limits: &Limits) -> Result<bool> {
     setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(sys("disable core dumps"))?;
     if limits.cgroup.is_some() {
-        return Ok(());
+        return Ok(true);
     }
     let bytes = limits.memory_mb.saturating_mul(1 << 20);
     setrlimit(Resource::RLIMIT_AS, bytes, bytes).map_err(sys("limit the address space"))?;
-    if in_user_namespace() {
-        setrlimit(Resource::RLIMIT_NPROC, limits.pids, limits.pids).map_err(sys("limit the number of processes"))?;
+    if !in_user_namespace() {
+        return Ok(false);
     }
-    Ok(())
+    setrlimit(Resource::RLIMIT_NPROC, limits.pids, limits.pids).map_err(sys("limit the number of processes"))?;
+    Ok(true)
 }
 
 fn in_user_namespace() -> bool {
