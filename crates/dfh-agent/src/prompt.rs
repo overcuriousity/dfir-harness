@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::policy::{NetworkMode, Profile};
-use crate::tools::TOOLS;
+use crate::tools::offered;
 
 /// The facts the `<environment>` block states.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,9 +17,10 @@ pub struct PromptEnv {
     pub profile: Profile,
 }
 
-/// The prompt of spec section 10 with the environment filled in; a context file follows after one blank line.
+/// The prompt of spec section 10 with the environment filled in and only the profile's tools listed; a context
+/// file follows after one blank line.
 pub fn system_prompt(env: &PromptEnv, context_file: Option<&str>) -> String {
-    let tools: String = TOOLS.iter().map(|(name, description)| format!("- {name}: {description}\n")).collect();
+    let tools: String = offered(env.profile).map(|(name, description)| format!("- {name}: {description}\n")).collect();
     let inputs = if env.ro_paths.is_empty() {
         "none".to_owned()
     } else {
@@ -141,5 +142,15 @@ sandbox: full   network: public   profile: analysis
     fn a_context_file_is_appended_after_a_blank_line() {
         let prompt = system_prompt(&env(&["/e1", "/e2"]), Some("Case 42: report in German.\n"));
         assert_eq!(prompt, format!("{EXPECTED}\n\nCase 42: report in German.\n"));
+    }
+
+    #[test]
+    fn the_triage_prompt_lists_only_read_and_exec() {
+        let triage = PromptEnv { network: NetworkMode::Off, profile: Profile::Triage, ..env(&["/e1", "/e2"]) };
+        let expected = EXPECTED
+            .replace("- write: create or overwrite a file in the working directory\n", "")
+            .replace("- edit: replace exact text in a file\n", "")
+            .replace("network: public   profile: analysis", "network: off   profile: triage");
+        assert_eq!(system_prompt(&triage, None), expected);
     }
 }

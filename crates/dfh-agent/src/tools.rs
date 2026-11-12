@@ -8,18 +8,22 @@ use crate::policy::Profile;
 use crate::runner::ToolCall;
 
 /// Each tool's name and description: the lines of the system prompt's `<tools>` block (spec 10).
-pub(crate) const TOOLS: [(&str, &str); 4] = [
+const TOOLS: [(&str, &str); 4] = [
     ("read", "read a text file, an image, or a hexdump of a binary file"),
     ("write", "create or overwrite a file in the working directory"),
     ("edit", "replace exact text in a file"),
     ("exec", "run a program given as an argument list; set network=true only to download or look something up"),
 ];
 
-/// The tools a profile offers, in the order of the system prompt; `triage` has `read` and `exec` only.
+/// The names and descriptions of the tools a profile offers, in the order of the system prompt; `triage` has
+/// `read` and `exec` only (spec 6).
+pub(crate) fn offered(profile: Profile) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    TOOLS.iter().filter(move |(name, _)| profile == Profile::Analysis || matches!(*name, "read" | "exec"))
+}
+
+/// The tools a profile offers, in the order of the system prompt.
 pub fn tool_defs(profile: Profile) -> Vec<ToolDef> {
-    TOOLS
-        .iter()
-        .filter(|(name, _)| profile == Profile::Analysis || matches!(*name, "read" | "exec"))
+    offered(profile)
         .map(|(name, description)| ToolDef {
             name: (*name).to_owned(),
             description: (*description).to_owned(),

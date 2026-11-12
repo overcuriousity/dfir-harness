@@ -485,7 +485,8 @@ pub fn body_bytes(body: &serde_json::Value) -> Vec<u8>;             // the bytes
 
 pub fn repair_json(text: &str) -> std::result::Result<serde_json::Value, String>;
 pub fn validate(schema: &serde_json::Value, arguments: serde_json::Value)
-    -> std::result::Result<serde_json::Value, String>;               // coerced arguments, or one sentence
+    -> std::result::Result<serde_json::Value, String>;               // coerced arguments, or one sentence;
+                                                                     // a named argument that is null is absent
 pub fn estimate_tokens(text_chars: usize, images: usize) -> u64;     // chars / 3.5 rounded up + 1200 per image
 
 #[cfg(feature = "testkit")]
@@ -651,7 +652,8 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
 ```rust
 pub const CONTEXT_BUILDER_VERSION: u32 = 1;
 pub fn tool_defs(profile: Profile) -> Vec<dfh_provider::ToolDef>;
-pub fn system_prompt(env: &PromptEnv, context_file: Option<&str>) -> String;   // context file after a blank line
+pub fn system_prompt(env: &PromptEnv, context_file: Option<&str>) -> String;   // context file after a blank line;
+                                                                     // `<tools>` lists only the profile's tools
 pub struct PromptEnv { pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>, pub tools_dir: PathBuf,
                        pub sandbox: String,                                // Applied::summary() of the probe
                        pub network: NetworkMode, pub profile: Profile }
@@ -661,7 +663,7 @@ pub fn parse_tool_call(name: &str, arguments: serde_json::Value, profile: Profil
 pub struct BuildOptions<'a> { pub system_prompt: &'a str, pub profile: Profile, pub model: &'a ModelConfig,
                               pub replay_thinking: bool }
 pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> dfh_provider::Request;   // branch: root first
-pub fn context_tokens(branch: &[&Entry]) -> u64;                     // last usage + estimate of what follows it
+pub fn context_tokens(branch: &[&Entry]) -> u64;                     // last reported usage + estimate of the rest
 pub struct Rebuilder;                                                // impl dfh_session::RequestRebuilder
 
 pub struct AgentConfig { pub runner: RunnerConfig, pub models: BTreeMap<String, ModelConfig>, pub model: String,
@@ -723,6 +725,12 @@ pub enum Event {
 }
 ```
 
+- `build_request` (builder version 1): a tool call without a `tool_result` on the branch gets the result
+  "Aborted before this call ran." (`is_error`); a call id repeated within one assistant message is sent as `<id>~2`,
+  `<id>~3` … in the call and its result (the log keeps the model's id); for a model without image input an image
+  becomes `[<mime>, <n> bytes: this model does not accept images]`, a line of the tool result's text or a Text
+  block of a user message; after a compaction the context starts with "Summary of the earlier conversation:\n" and
+  the summary.
 - Every event is emitted after the log entry it reports is durable.
 - A run ends with exactly one `RunEnd`. `RunOutcome` maps to print mode's exit code: `Done` 0, the others 1.
 - With `interactive_approvals: false` the agent uses `DenyAll` and emits no `ApprovalRequest`.

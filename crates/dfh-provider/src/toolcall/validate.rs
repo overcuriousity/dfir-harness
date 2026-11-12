@@ -78,12 +78,17 @@ fn check_object(schema: &Value, value: Value, loc: &str) -> Result<Value, String
         return Err(wrong_type(loc, "an object"));
     };
     let properties = schema.get("properties").and_then(Value::as_object);
-    if let Some(Value::Array(required)) = schema.get("required") {
-        for name in required.iter().filter_map(Value::as_str) {
-            if !object.contains_key(name) {
-                return Err(format!("Missing required argument `{}`.", join(loc, name)));
-            }
-        }
+    let required: Vec<&str> = match schema.get("required") {
+        Some(Value::Array(required)) => required.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    // Models often send an argument they leave unset as null: a named argument that is null is absent.
+    object.retain(|name, value| {
+        !value.is_null()
+            || !(properties.is_some_and(|known| known.contains_key(name)) || required.contains(&name.as_str()))
+    });
+    if let Some(name) = required.iter().find(|name| !object.contains_key(**name)) {
+        return Err(format!("Missing required argument `{}`.", join(loc, name)));
     }
     if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
         for name in object.keys() {
@@ -249,5 +254,27 @@ mod tests {
     fn arguments_that_are_not_an_object_are_refused() {
         assert_eq!(err(Value::String("garbage".into())), "The arguments were not valid JSON: garbage");
         assert_eq!(err(json!([1])), "The arguments must be a JSON object.");
+    }
+
+    #[test]
+    fn null_for_an_optional_argument_counts_as_absent() {
+        assert_eq!(validate(&schema(), json!({"path":"a","offset":null,"network":null})).unwrap(), json!({"path":"a"}));
+        // A key the schema does not name is still unknown, null or not.
+        assert_eq!(
+            err(json!({"path":"a","pth":null})),
+            "Unknown argument `pth`. Known arguments: argv, edits, mode, network, offset, path."
+        );
+        let nested = json!({"type":"object","required":["o"],"properties":{"o":{"type":"object","properties":{
+            "n":{"type":"integer"}}}}});
+        assert_eq!(validate(&nested, json!({"o":{"n":null}})).unwrap(), json!({"o":{}}));
+    }
+
+    #[test]
+    fn null_for_a_required_argument_is_missing() {
+        assert_eq!(err(json!({"path":null})), "Missing required argument `path`.");
+        assert_eq!(
+            err(json!({"path":"a","edits":[{"oldText":"x","newText":null}]})),
+            "Missing required argument `edits[0].newText`."
+        );
     }
 }

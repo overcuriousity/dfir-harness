@@ -4,6 +4,8 @@
 //! rebuild every logged request body from the log (D17). The texts it adds are part of builder version
 //! [`CONTEXT_BUILDER_VERSION`]; changing any of them, or what is kept and dropped, means raising it.
 
+use std::collections::BTreeMap;
+
 use dfh_provider::{Api, Block, Message, ModelConfig, Request, StopReason, estimate_tokens};
 use dfh_session::{Entry, EntryType};
 use serde::Deserialize;
@@ -48,6 +50,16 @@ pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> Request {
             Message::ToolResult { call_id, tool, content, is_error } if !options.model.images => {
                 Message::ToolResult { call_id, tool, content: image_placeholders(content), is_error }
             }
+            Message::User { content } if !options.model.images => {
+                let content = content
+                    .into_iter()
+                    .map(|block| match block {
+                        Block::Image { mime, data } => Block::Text { text: placeholder(&mime, &data) },
+                        other => other,
+                    })
+                    .collect();
+                Message::User { content }
+            }
             other => other,
         })
         .collect();
@@ -58,11 +70,12 @@ pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> Request {
 pub fn context_tokens(branch: &[&Entry]) -> u64 {
     let compaction = branch.iter().rposition(|entry| entry.ty == EntryType::Compaction);
     let messages = context(branch);
-    // A reply's usage counts only when it describes this context: not from before the newest compaction, and
-    // not from a reply that failed or was aborted.
+    // A reply's usage counts only when the server reported it and it describes this context: not from before
+    // the newest compaction, and not from a reply that failed or was aborted.
     let last = messages.iter().enumerate().rev().find_map(|(position, (index, message))| match message {
         Message::Assistant { usage, stop, .. }
-            if total(usage) > 0
+            if usage.reported
+                && total(usage) > 0
                 && !matches!(stop, StopReason::Error | StopReason::Aborted)
                 && compaction.is_none_or(|compaction| *index > compaction) =>
         {
@@ -121,7 +134,10 @@ struct CompactionData {
 
 /// A tool call of the newest assistant message that has no result yet.
 struct Open {
+    /// The id the model gave it, which its `tool_call` entry records as `provider_id`.
     id: String,
+    /// The id in the request: `id`, or `id~2`, `id~3` … for a repeat within the message.
+    sent: String,
     name: String,
 }
 
@@ -137,24 +153,23 @@ fn context(branch: &[&Entry]) -> Vec<(usize, Message)> {
         out.push((index, Message::User { content: vec![Block::Text { text: summary }] }));
         start = branch[..index].iter().position(|entry| entry.id == compaction.first_kept).unwrap_or(index + 1);
     }
-    let calls: Vec<CallData> = branch
+    // An entry that does not parse is left out here and below. That is safe: `verify` compares the hash of the
+    // body rebuilt from the log with the logged one, so any difference from what was sent shows there.
+    let calls: BTreeMap<String, CallData> = branch
         .iter()
         .filter(|entry| entry.ty == EntryType::ToolCall)
         .filter_map(|entry| CallData::deserialize(&entry.data).ok())
+        .map(|call| (call.call.clone(), call))
         .collect();
     // The index of the newest assistant message, and its calls without a result.
     let mut open: (usize, Vec<Open>) = (0, Vec::new());
     for (index, entry) in branch.iter().enumerate().skip(start) {
         match entry.ty {
             EntryType::Message => {
-                let Ok(message) = Message::deserialize(&entry.data) else { continue };
+                let Ok(mut message) = Message::deserialize(&entry.data) else { continue };
                 close(&mut open, &mut out);
-                if let Message::Assistant { content, .. } = &message {
-                    let calls = content.iter().filter_map(|block| match block {
-                        Block::ToolCall { id, name, .. } => Some(Open { id: id.clone(), name: name.clone() }),
-                        _ => None,
-                    });
-                    open = (index, calls.collect());
+                if let Message::Assistant { content, .. } = &mut message {
+                    open = (index, open_calls(content));
                 }
                 out.push((index, message));
             }
@@ -162,16 +177,16 @@ fn context(branch: &[&Entry]) -> Vec<(usize, Message)> {
                 let Ok(result) = ResultData::deserialize(&entry.data) else { continue };
                 // The model's id of the call, through the `tool_call` entry; a call no model made (run-tool)
                 // or one the newest assistant message does not hold has nothing to answer.
-                let Some(call) = calls.iter().find(|call| call.call == result.call) else { continue };
+                let Some(call) = calls.get(&result.call) else { continue };
                 let Some(provider_id) = &call.provider_id else { continue };
                 let Some(position) = open.1.iter().position(|open| &open.id == provider_id) else { continue };
-                open.1.remove(position);
+                let answered = open.1.remove(position);
                 let mut content = vec![Block::Text { text: result.text }];
                 if let Some(image) = result.image {
                     content.push(Block::Image { mime: image.mime, data: image.data });
                 }
                 let message = Message::ToolResult {
-                    call_id: provider_id.clone(),
+                    call_id: answered.sent,
                     tool: call.tool.clone(),
                     content,
                     is_error: result.is_error,
@@ -185,13 +200,32 @@ fn context(branch: &[&Entry]) -> Vec<(usize, Message)> {
     out
 }
 
+/// The calls of an assistant message. A repeated id is renamed in the request (the log keeps it), so that no
+/// endpoint sees two calls with one id.
+fn open_calls(content: &mut [Block]) -> Vec<Open> {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut calls = Vec::new();
+    for block in content {
+        if let Block::ToolCall { id, name, .. } = block {
+            let original = id.clone();
+            let count = seen.entry(original.clone()).or_insert(0);
+            *count += 1;
+            if *count > 1 {
+                *id = format!("{original}~{count}");
+            }
+            calls.push(Open { id: original, sent: id.clone(), name: name.clone() });
+        }
+    }
+    calls
+}
+
 /// A synthetic result for each call of the newest assistant message that has none (an abort, a crash, a reply
 /// that ended in an error), so that every call is answered.
 fn close(open: &mut (usize, Vec<Open>), out: &mut Vec<(usize, Message)>) {
     let index = open.0;
     for call in open.1.drain(..) {
         let message = Message::ToolResult {
-            call_id: call.id,
+            call_id: call.sent,
             tool: call.name,
             content: vec![Block::Text { text: ABORTED.to_owned() }],
             is_error: true,
@@ -208,7 +242,7 @@ fn image_placeholders(content: Vec<Block>) -> Vec<Block> {
             out.push(block);
             continue;
         };
-        let line = format!("[{mime}, {} bytes: this model does not accept images]", decoded_len(&data));
+        let line = placeholder(&mime, &data);
         match out.last_mut() {
             Some(Block::Text { text }) => {
                 if !text.is_empty() && !text.ends_with('\n') {
@@ -220,6 +254,10 @@ fn image_placeholders(content: Vec<Block>) -> Vec<Block> {
         }
     }
     out
+}
+
+fn placeholder(mime: &str, data: &str) -> String {
+    format!("[{mime}, {} bytes: this model does not accept images]", decoded_len(data))
 }
 
 /// The number of bytes base64 `data` decodes to.
@@ -571,5 +609,89 @@ mod tests {
         let mut fresh = Log::new();
         fresh.message(user(&"y".repeat(35)));
         assert_eq!(context_tokens(&fresh.branch()), 10);
+    }
+
+    #[test]
+    fn without_a_reported_usage_the_whole_context_is_estimated() {
+        let mut log = Log::new();
+        log.message(user(&"y".repeat(35)));
+        // A Chat Completions server that reports no usage: the client fills in an estimate of the output only.
+        let unreported = Usage { input: 0, output: 5, cache_read: 0, cache_write: 0, reported: false };
+        log.message(assistant_with(vec![text_block("abcdefg")], StopReason::Stop, unreported));
+        assert_eq!(context_tokens(&log.branch()), 10 + 2);
+    }
+
+    #[test]
+    fn a_call_id_repeated_in_one_message_is_renamed_in_the_request() {
+        let mut log = Log::new();
+        log.message(user("q"));
+        let read = |path: &str| Block::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: json!({"path": path}),
+            recovered: false,
+        };
+        let logged = assistant_with(vec![read("a"), read("b"), read("c")], StopReason::ToolUse, Usage::default());
+        log.message(logged.clone());
+        log.call("t1", "c1", "read");
+        log.result("t1", "[t1 ok]\na", None);
+        log.call("t2", "c1", "read");
+        log.result("t2", "[t2 error]\nThe call id c1 was already answered.", None);
+        let request = build(&log, &model(Api::Anthropic, true), true);
+        let renamed = |id: &str, path: &str| Block::ToolCall {
+            id: id.into(),
+            name: "read".into(),
+            arguments: json!({"path": path}),
+            recovered: false,
+        };
+        assert_eq!(
+            request.messages,
+            [
+                user("q"),
+                assistant_with(
+                    vec![renamed("c1", "a"), renamed("c1~2", "b"), renamed("c1~3", "c")],
+                    StopReason::ToolUse,
+                    Usage::default()
+                ),
+                result_message("c1", vec![text_block("[t1 ok]\na")], false),
+                result_message("c1~2", vec![text_block("[t2 error]\nThe call id c1 was already answered.")], false),
+                result_message("c1~3", vec![text_block("Aborted before this call ran.")], true),
+            ]
+        );
+        assert_eq!(Message::deserialize(&log.0[2].data).unwrap(), logged);
+    }
+
+    #[test]
+    fn for_a_model_without_image_input_an_image_in_a_user_message_becomes_a_placeholder() {
+        let data = png(48213);
+        let mut log = Log::new();
+        let content = vec![text_block("what is this?"), Block::Image { mime: "image/png".into(), data }];
+        log.message(Message::User { content: content.clone() });
+        let request = build(&log, &model(Api::Openai, false), true);
+        assert_eq!(
+            request.messages,
+            [Message::User {
+                content: vec![
+                    text_block("what is this?"),
+                    text_block("[image/png, 48213 bytes: this model does not accept images]")
+                ]
+            }]
+        );
+        let request = build(&log, &model(Api::Openai, true), true);
+        assert_eq!(request.messages, [Message::User { content }]);
+    }
+
+    #[test]
+    fn a_header_only_result_gets_the_placeholder_on_the_next_line() {
+        for text in ["[t1 ok]\n", "[t1 ok]"] {
+            let mut log = Log::new();
+            log.message(user("look at a.png"));
+            log.message(assistant_with(vec![tool_call("c1")], StopReason::ToolUse, Usage::default()));
+            log.call("t1", "c1", "read");
+            log.result("t1", text, Some(("image/png", &png(48213))));
+            let request = build(&log, &model(Api::Openai, false), true);
+            let expected = "[t1 ok]\n[image/png, 48213 bytes: this model does not accept images]";
+            assert_eq!(request.messages[2], result_message("c1", vec![text_block(expected)], false), "{text:?}");
+        }
     }
 }
