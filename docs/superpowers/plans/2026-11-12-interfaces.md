@@ -348,11 +348,21 @@ pub enum BuiltinResult {               // stdout of read / write / edit / hash_t
     Binary { size: u64, detected: String, offset: u64, hexdump: String },
     Written { bytes: u64, created: bool },
     Edited { replacements: u32 },
-    Hashed { files: u64, bytes: u64, listing: String },              // lines "<sha256>  <size>  <path>", sorted;
-                                                                     // a link "link  0  <path> -> <target>", any
-                                                                     // other non-regular file "special  0  <path>"
+    Hashed { files: u64, bytes: u64, errors: u64, listing: String }, // see the line kinds below
     Error { message: String },
 }
+
+// Hashed: one line per entry, sorted by path, the path last (a link: then " -> <target>"):
+//   "<sha256>  <size>  <path>"     a regular file; counted in `files` and `bytes`
+//   "link  0  <path> -> <target>"  a symbolic link, not followed
+//   "special  0  <path>"           any other non-regular file (fifo, socket, device)
+//   "mount  0  <path>"             a directory on another st_dev than its root, not entered (a root that is
+//                                  a mount point itself is walked)
+//   "error  <errno name>  <path>"  an entry that could not be read (e.g. "error  EACCES  /e/x"), counted in
+//                                  `errors` only (serde default 0); the walk goes on
+// A path (and a link target) is escaped: `\` as `\\`, each control byte (0x00-0x1f, 0x7f) and each byte that is
+// not part of valid UTF-8 as `\xHH` (lowercase hex); other UTF-8 is kept. Roots are taken at their real paths, and
+// one that equals or lies under another is dropped, so each file is listed once.
 
 pub fn fixed_path(view: &FsView) -> Vec<PathBuf>;                    // tools dir, then system bin dirs
 pub fn resolve_program(argv0: &str, view: &FsView) -> Result<Program, Unresolved>;
