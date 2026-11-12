@@ -7,13 +7,16 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProviderError, Result};
-use crate::retry::{self, Failure};
+use crate::retry::{self, Cause, Failure};
 use crate::sse::{SseEvent, SseParser};
 use crate::types::{Api, Message, ModelConfig, Request, StreamEvent};
 use crate::{anthropic, openai};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const INFO_TIMEOUT: Duration = Duration::from_secs(5);
+/// The slowest upload the wait for the response headers allows for: reqwest's `send` resolves only at the
+/// headers, so the whole request body goes out inside that wait.
+const UPLOAD_BYTES_PER_S: usize = 32 * 1024;
 /// The API version of every Anthropic request (D23).
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 
@@ -203,12 +206,19 @@ impl Client {
         Some(Duration::from_secs(self.model.idle_timeout_s)).filter(|idle| !idle.is_zero())
     }
 
-    fn idle_failure(&self) -> Failure {
-        let seconds = self.model.idle_timeout_s;
-        Failure::idle(ProviderError::Connect(format!("{}: no data for {seconds} s", self.shown_url())), seconds)
+    fn timeout_failure(&self, cause: Cause) -> Failure {
+        Failure::timeout(ProviderError::Connect(format!("{}: {}", self.shown_url(), cause.reason())), cause)
     }
 
-    /// One request and one stream read. The idle timeout also covers the wait for the response headers.
+    /// How long the response headers may take: the idle timeout plus a second per started 32 KiB of body,
+    /// `None` for no limit.
+    fn answer_deadline(&self, body_len: usize) -> Option<u64> {
+        let idle = self.model.idle_timeout_s;
+        let upload = u64::try_from(body_len.div_ceil(UPLOAD_BYTES_PER_S)).unwrap_or(u64::MAX);
+        (idle > 0).then(|| idle.saturating_add(upload))
+    }
+
+    /// One request and one stream read.
     async fn attempt(
         &self,
         bytes: Vec<u8>,
@@ -217,11 +227,11 @@ impl Client {
     ) -> std::result::Result<Message, Failure> {
         let mut wire = Wire::new(&self.model);
         let request = async {
-            match self.idle() {
+            match self.answer_deadline(bytes.len()) {
                 None => self.request(bytes).await,
-                Some(idle) => {
-                    tokio::time::timeout(idle, self.request(bytes)).await.unwrap_or_else(|_| Err(self.idle_failure()))
-                }
+                Some(seconds) => tokio::time::timeout(Duration::from_secs(seconds), self.request(bytes))
+                    .await
+                    .unwrap_or_else(|_| Err(self.timeout_failure(Cause::NoAnswer(seconds)))),
             }
         };
         let response = tokio::select! {
@@ -258,8 +268,7 @@ impl Client {
     }
 
     /// Reads the response body into `wire` until it says stop, the server closes, `cancel` fires, or no
-    /// data comes for `idle_timeout_s` seconds (0: no limit) — which ends the stream normally once the
-    /// stop reason has arrived.
+    /// data comes for `idle_timeout_s` seconds (0: no limit).
     async fn read_stream(
         &self,
         mut response: reqwest::Response,
@@ -282,8 +291,10 @@ impl Client {
                 chunk = next => chunk,
             };
             let chunk = match chunk {
-                Err(_) if wire.stopped() => return Ok(Ended::Eof),
-                Err(_) => return Err(self.idle_failure()),
+                // Once the stop reason is in, the reply is whole: a quiet or broken connection after it is
+                // the server's way of ending the stream.
+                Err(_) | Ok(Err(_)) if wire.stopped() => return Ok(Ended::Eof),
+                Err(_) => return Err(self.timeout_failure(Cause::Idle(self.model.idle_timeout_s))),
                 Ok(Err(e)) => return Err(self.connect_error(e)),
                 Ok(Ok(None)) => return Ok(Ended::Eof),
                 Ok(Ok(Some(chunk))) => chunk,

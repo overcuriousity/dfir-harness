@@ -495,10 +495,12 @@ pub mod testkit { pub struct FakeServer; /* I5 testkit below */ }
 - Retry: three attempts; connection errors, the idle timeout, 408, 429 and 5xx (also as an in-stream error) are
   retried after 2 s, then 4 s, or after `Retry-After` whole seconds (at most 60 s; an HTTP date is ignored). Each
   retry first emits `Retry { attempt, delay_ms, reason }`, `reason` one phrase: "HTTP 503", "connection failed",
-  "no data for 30 s". Nothing is retried once a content event was emitted. An overflow answer (`is_overflow`) is
-  `Overflow`, not retried. The idle timeout also covers the wait for the response headers; once the stop reason has
-  arrived, a stream that goes quiet is complete. A `Connect` message names the endpoint URL (no user name or
-  password) and the error's source chain.
+  "no data for 30 s", "no answer within 37 s". Nothing is retried once a content event was emitted. An overflow
+  answer (`is_overflow`) is `Overflow`, not retried; a Chat Completions in-stream error without a numeric code counts
+  as 400 when its text is an overflow, 429 for a rate limit, else 500. The response headers may take
+  `idle_timeout_s + ceil(body_len / 32 KiB)` seconds (the body upload happens inside that wait); body reads get
+  `idle_timeout_s`. Once the stop reason has arrived, a stream that goes quiet or breaks is complete. A `Connect`
+  message names the endpoint URL (no user name or password) and the error's source chain.
 - A tool call whose arguments cannot be repaired carries `arguments: Value::String(<raw text>)`.
 - `testkit::FakeServer::start(script: Vec<Reply>) -> FakeServer` (async); `url() -> String` (base URL);
   `requests() -> Vec<serde_json::Value>` (bodies received, in order, `GET /models` excluded);

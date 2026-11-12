@@ -4,6 +4,7 @@ use serde_json::{Map, Value, json};
 
 use crate::client::Ended;
 use crate::error::{ProviderError, Result};
+use crate::overflow::is_overflow;
 use crate::sse::SseEvent;
 use crate::toolcall::{repair_json, text_tool_calls};
 use crate::types::{
@@ -186,10 +187,11 @@ impl Stream {
             return Err(ProviderError::Protocol(format!("a stream event is not JSON: {}", clip(data, 200))));
         };
         if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
+            let text = error.to_string();
             let code = error["code"].as_u64().or(error["status"].as_u64()).and_then(|c| u16::try_from(c).ok());
             return Err(ProviderError::Status {
-                code: code.unwrap_or(500),
-                body: clip(&error.to_string(), ERROR_TEXT_MAX),
+                code: code.unwrap_or_else(|| stream_error_code(&text)),
+                body: clip(&text, ERROR_TEXT_MAX),
             });
         }
         if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
@@ -352,6 +354,19 @@ fn recover_calls(content: &mut Vec<Block>) -> bool {
     }
     *content = kept;
     any
+}
+
+/// The status for an in-stream error without a numeric code, so retry and overflow detection treat it as
+/// they would the same error as a status: 400 for an overflow, 429 for a rate limit, else 500.
+fn stream_error_code(text: &str) -> u16 {
+    let lower = text.to_lowercase();
+    if is_overflow(400, text) {
+        400
+    } else if ["rate_limit", "rate limit", "too many requests"].iter().any(|p| lower.contains(p)) {
+        429
+    } else {
+        500
+    }
 }
 
 fn read_usage(usage: &Value) -> Usage {

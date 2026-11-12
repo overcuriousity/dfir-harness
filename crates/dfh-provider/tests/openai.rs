@@ -560,3 +560,36 @@ async fn an_empty_data_keep_alive_is_skipped() {
     let message = outcome.unwrap();
     assert_eq!(parts(&message).0, [text("x")]);
 }
+
+#[tokio::test]
+async fn an_in_stream_error_with_a_text_code_is_an_overflow_when_its_text_says_so() {
+    let error = r#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 8192 tokens"}}"#;
+    let (server, outcome, _) = run(vec![Reply::Sse(vec![error.into()])]).await;
+    assert!(matches!(outcome, Err(ProviderError::Overflow(_))), "{outcome:?}");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_in_stream_error_with_a_text_code_is_a_429_for_a_rate_limit_and_a_500_otherwise() {
+    let cases = [
+        (r#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#, 429),
+        (r#"{"error":{"code":"server_busy","message":"Rate limit reached for requests"}}"#, 429),
+        (r#"{"error":{"code":"boom","message":"something broke"}}"#, 500),
+    ];
+    for (error, expected) in cases {
+        // Both are retried: the script answers all three attempts. No idle timer under paused time.
+        let server = FakeServer::start(vec![Reply::Sse(vec![error.into()]); 3]).await;
+        let mut model = config(&server.url());
+        model.idle_timeout_s = 0;
+        let client = Client::new(&model).unwrap();
+        let body = client.body(&request(vec![user("hi")], vec![]));
+        let mut events = Vec::new();
+        let outcome = client.send(&body, &CancellationToken::new(), &mut |e| events.push(e)).await;
+        match outcome {
+            Err(ProviderError::Status { code, .. }) => assert_eq!(code, expected, "{error}"),
+            other => panic!("{error}: {other:?}"),
+        }
+        assert!(matches!(&events[0], StreamEvent::Retry { reason, .. } if *reason == format!("HTTP {expected}")));
+        assert_eq!(server.requests().len(), 3);
+    }
+}

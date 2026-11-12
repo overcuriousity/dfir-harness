@@ -19,6 +19,8 @@ pub(crate) enum Cause {
     Connect,
     /// No data for this many seconds.
     Idle(u64),
+    /// No response headers within this many seconds.
+    NoAnswer(u64),
 }
 
 impl Cause {
@@ -28,6 +30,7 @@ impl Cause {
             Cause::Status(code) => format!("HTTP {code}"),
             Cause::Connect => "connection failed".to_string(),
             Cause::Idle(seconds) => format!("no data for {seconds} s"),
+            Cause::NoAnswer(seconds) => format!("no answer within {seconds} s"),
         }
     }
 }
@@ -41,9 +44,9 @@ pub(crate) struct Failure {
 }
 
 impl Failure {
-    /// The failure for an idle timeout.
-    pub fn idle(error: ProviderError, seconds: u64) -> Failure {
-        Failure { error, cause: Some(Cause::Idle(seconds)), retry_after: None }
+    /// The failure for a timeout; `cause` is `Idle` or `NoAnswer`.
+    pub fn timeout(error: ProviderError, cause: Cause) -> Failure {
+        Failure { error, cause: Some(cause), retry_after: None }
     }
 }
 

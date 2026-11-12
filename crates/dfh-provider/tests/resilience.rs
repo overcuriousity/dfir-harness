@@ -300,33 +300,106 @@ async fn a_stalled_stream_times_out_after_the_idle_timeout_and_is_retried() {
     for (api, (elapsed, (server, outcome, events))) in outcomes {
         let message = outcome.unwrap();
         assert_eq!(assistant(&message).0, [text("late")], "{api:?}");
-        assert_eq!(retries(&events), [retry(1, 2000, "no data for 1 s")]);
+        // The wait for the headers gets the idle timeout plus one second per started 32 KiB of body.
+        assert_eq!(retries(&events), [retry(1, 2000, "no answer within 2 s")]);
         assert_eq!(server.requests().len(), 2);
-        assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
+        assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
     }
 }
 
 #[tokio::test]
 async fn an_idle_timeout_after_the_stop_reason_is_not_an_error() {
-    let openai = vec![
-        r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"done"},"finish_reason":null}]}"#.to_string(),
-        r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#.to_string(),
-    ];
-    let anthropic = vec![
-        r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#.to_string(),
-        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"done"}}"#.to_string(),
-        r#"{"type":"content_block_stop","index":0}"#.to_string(),
-        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#.to_string(),
-    ];
-    for (api, frames) in [(Api::Openai, openai), (Api::Anthropic, anthropic)] {
-        // The frames, then the connection stays open: an Sse reply followed by nothing would close it.
-        let server = held_open(frames).await;
+    for api in APIS {
+        // An Sse reply would close the connection: this server keeps it open after the stop reason.
+        let server = one_shot(stopped_frames(api, "done"), Duration::ZERO, Then::Hold).await;
         let mut model = config(api, &server);
         model.idle_timeout_s = 1;
         let (outcome, events) = send_with(model, &CancellationToken::new()).await;
         let message = outcome.unwrap();
         assert_eq!(assistant(&message), ([text("done")].as_slice(), StopReason::Stop), "{api:?}");
         assert!(retries(&events).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_broken_connection_after_the_stop_reason_is_not_an_error() {
+    for api in APIS {
+        let server = one_shot(stopped_frames(api, "done"), Duration::ZERO, Then::Cut).await;
+        let (outcome, events) = send_with(config(api, &server), &CancellationToken::new()).await;
+        let message = outcome.unwrap();
+        assert_eq!(assistant(&message), ([text("done")].as_slice(), StopReason::Stop), "{api:?}");
+        assert!(retries(&events).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_stream_that_goes_quiet_before_its_stop_reason_times_out_after_the_plain_idle_timeout() {
+    for api in APIS {
+        // Frames that emit no content event, so the timeout is retried.
+        let frames = vec![
+            match api {
+                Api::Openai => r#"{"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#,
+                Api::Anthropic => r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#,
+            }
+            .to_string(),
+        ];
+        let server = one_shot(frames, Duration::ZERO, Then::Hold).await;
+        let mut model = config(api, &server);
+        model.idle_timeout_s = 1;
+        let client = Client::new(&model).unwrap();
+        let body = client.body(&big_request());
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let mut events = Vec::new();
+        let begin = Instant::now();
+        let message = client
+            .send(&body, &cancel, &mut |e| {
+                trigger.cancel();
+                events.push(e);
+            })
+            .await
+            .unwrap();
+        assert_eq!(assistant(&message).1, StopReason::Aborted);
+        assert_eq!(retries(&events), [retry(1, 2000, "no data for 1 s")], "{api:?}");
+        assert!(begin.elapsed() < Duration::from_secs(5), "the body's allowance is for the headers only");
+    }
+}
+
+#[tokio::test]
+async fn a_large_body_gets_longer_to_be_answered_than_the_idle_timeout() {
+    let outcomes = both(|api| async move {
+        let server = one_shot(complete_frames(api, "late"), Duration::from_secs(2), Then::Hold).await;
+        let mut model = config(api, &server);
+        model.idle_timeout_s = 1;
+        let begin = Instant::now();
+        let outcome = send_big(model).await;
+        (begin.elapsed(), outcome)
+    })
+    .await;
+    for (api, (elapsed, (outcome, events))) in outcomes {
+        let message = outcome.unwrap();
+        assert_eq!(assistant(&message).0, [text("late")], "{api:?}");
+        assert!(retries(&events).is_empty(), "{events:?}");
+        assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_stall_with_a_large_body_times_out_at_the_extended_deadline() {
+    let outcomes = both(|api| async move {
+        let server = FakeServer::start(vec![Reply::Stall, Reply::Text("late".into())]).await;
+        let mut model = config(api, &server.url());
+        model.idle_timeout_s = 1;
+        let begin = Instant::now();
+        let outcome = send_big(model).await;
+        (begin.elapsed(), server, outcome)
+    })
+    .await;
+    for (api, (elapsed, server, (outcome, events))) in outcomes {
+        assert_eq!(assistant(&outcome.unwrap()).0, [text("late")], "{api:?}");
+        assert_eq!(retries(&events), [retry(1, 2000, "no answer within 8 s")]);
+        assert_eq!(server.requests().len(), 2);
+        assert!(elapsed >= Duration::from_secs(10), "8 s, then the 2 s wait: {elapsed:?}");
     }
 }
 
@@ -429,21 +502,101 @@ async fn both<F: std::future::Future>(f: impl Fn(Api) -> F) -> [(Api, F::Output)
     [(Api::Openai, openai), (Api::Anthropic, anthropic)]
 }
 
-/// A one-shot server that answers 200 with `frames` as server-sent events and keeps the socket open.
-async fn held_open(frames: Vec<String>) -> String {
+/// What a one-shot server does after its frames.
+#[derive(Clone, Copy)]
+enum Then {
+    /// Keeps the socket open.
+    Hold,
+    /// Closes the socket short of the announced content length, so the body read fails.
+    Cut,
+}
+
+/// A one-shot server: it reads the whole request, waits `delay`, answers 200 with `frames` as server-sent
+/// events, then does as `then` says.
+async fn one_shot(frames: Vec<String>, delay: Duration, then: Then) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
         let mut buf = vec![0u8; 65536];
-        let _ = stream.read(&mut buf).await;
-        let mut answer = String::from("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n");
-        for frame in frames {
-            answer.push_str(&format!("data: {frame}\n\n"));
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            request.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&request).to_lowercase();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            assert!(n > 0, "the request was cut off");
         }
-        stream.write_all(answer.as_bytes()).await.unwrap();
-        std::future::pending::<()>().await;
+        tokio::time::sleep(delay).await;
+        let mut head = String::from("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n");
+        if let Then::Cut = then {
+            head.push_str("content-length: 1000000\r\n");
+        }
+        head.push_str("\r\n");
+        for frame in frames {
+            head.push_str(&format!("data: {frame}\n\n"));
+        }
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        match then {
+            Then::Hold => std::future::pending::<()>().await,
+            Then::Cut => drop(stream),
+        }
     });
     url
+}
+
+/// The frames of a reply that ends with its stop reason, before `[DONE]` or `message_stop`.
+fn stopped_frames(api: Api, text: &str) -> Vec<String> {
+    let quoted = serde_json::to_string(text).unwrap();
+    match api {
+        Api::Openai => vec![
+            format!(
+                r#"{{"choices":[{{"index":0,"delta":{{"role":"assistant","content":{quoted}}},"finish_reason":null}}]}}"#
+            ),
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#.to_string(),
+        ],
+        Api::Anthropic => vec![
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#.to_string(),
+            format!(r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":{quoted}}}}}"#),
+            r#"{"type":"content_block_stop","index":0}"#.to_string(),
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#.to_string(),
+        ],
+    }
+}
+
+/// The frames of a whole reply, with `[DONE]` or `message_stop`.
+fn complete_frames(api: Api, text: &str) -> Vec<String> {
+    let mut frames = stopped_frames(api, text);
+    frames.push(match api {
+        Api::Openai => "[DONE]".to_string(),
+        Api::Anthropic => r#"{"type":"message_stop"}"#.to_string(),
+    });
+    frames
+}
+
+/// A request whose body is about 200 KiB: with `idle_timeout_s = 1` the wait for the headers may last
+/// 1 + ceil(len / 32 KiB) = 8 s.
+fn big_request() -> Request {
+    let mut request = request();
+    request.messages = vec![Message::User { content: vec![Block::Text { text: "x".repeat(200 * 1024) }] }];
+    request
+}
+
+async fn send_big(model: ModelConfig) -> (Result<Message, ProviderError>, Vec<StreamEvent>) {
+    let client = Client::new(&model).unwrap();
+    let body = client.body(&big_request());
+    let mut events = Vec::new();
+    let outcome = client.send(&body, &CancellationToken::new(), &mut |e| events.push(e)).await;
+    (outcome, events)
 }
