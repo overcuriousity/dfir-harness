@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{
@@ -535,4 +536,52 @@ fn a_kernel_that_refuses_a_fresh_proc_gets_the_hosts_read_only_and_says_so() {
     let a = &report.applied;
     assert_eq!((a.level.as_str(), &a.missing), ("degraded", &vec!["fresh /proc".to_owned()]), "{report:?}");
     assert!(a.userns && a.pidns && a.seccomp, "{report:?}");
+}
+
+/// The worker as uid 65534, for a test run as root; `None` when that cannot be arranged here.
+fn worker_as_nobody() -> Option<Command> {
+    if !nix::unistd::geteuid().is_root() || !Path::new("/usr/bin/setpriv").exists() {
+        return None;
+    }
+    let as_nobody = |args: &[&str]| {
+        let mut command = Command::new("/usr/bin/setpriv");
+        command.args(["--reuid", "65534", "--regid", "65534", "--clear-groups", path(exe()), dfh_sandbox::WORKER_ARG]);
+        command.args(args);
+        command
+    };
+    let userns = as_nobody(&["probe-userns"]).stdin(Stdio::null()).stderr(Stdio::null()).status();
+    if !userns.is_ok_and(|status| status.success()) {
+        return None;
+    }
+    let mut command = as_nobody(&[]);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    Some(command)
+}
+
+#[test]
+fn an_input_the_user_cannot_reach_fails_the_call_instead_of_falling_back() {
+    const NAME: &str = "an_input_the_user_cannot_reach_fails_the_call_instead_of_falling_back";
+    if worker_as_nobody().is_none() {
+        return skip(NAME, "root and setpriv, to run the worker as another user, with user namespaces for it");
+    }
+    let dirs = sandbox_dirs();
+    // The directories are root's; uid 65534 may pass through them but not into `locked`.
+    fs::set_permissions(dirs.root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let locked = dirs.work.join("locked");
+    fs::create_dir_all(locked.join("ev")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dirs.root.path().canonicalize().unwrap().join("proxy.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let view = FsView { ro_paths: vec![locked.join("ev")], outputs_dir: None, ..dirs.view() };
+    let analysis = request(view, &["sh", "-c", "echo program ran"]);
+    let route = dfh_sandbox::NetworkRoute { proxy_socket: socket, port: 3128 };
+    let network = WorkerRequest { call: dfh_sandbox::CallKind::Network(route), ..analysis.clone() };
+    for request in [network, analysis] {
+        let (out, report) = run_command(worker_as_nobody().unwrap(), &request);
+        let out = String::from_utf8_lossy(&out);
+        let error = report.error.clone().unwrap_or_default();
+        assert!(!out.contains("program ran") && report.exit.is_none(), "{out} {report:?}");
+        assert!(error.contains(path(&locked.join("ev"))) && error.contains("EACCES"), "{report:?}");
+        assert!(!report.applied.missing.iter().any(|m| m.starts_with(USERNS_MISSING)), "{report:?}");
+    }
 }

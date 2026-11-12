@@ -21,7 +21,7 @@ use nix::sys::stat::{Mode, SFlag, fstat, mkdirat};
 use nix::sys::statvfs::{FsFlags, fstatvfs};
 use nix::unistd::{chdir, pivot_root};
 
-use crate::error::{Result, SandboxError, io, sys};
+use crate::error::{Result, SandboxError, io, sys, view_path};
 use crate::view::{Mount, MountSource};
 
 /// Mounted over in this mount namespace only; it becomes the new root.
@@ -238,7 +238,7 @@ fn create(path: &Path, missing: Missing) -> Result<OwnedFd> {
 }
 
 fn is_dir(fd: &OwnedFd, path: &Path) -> Result<bool> {
-    let stat = fstat(fd).map_err(sys(format!("inspect {}", path.display())))?;
+    let stat = fstat(fd).map_err(view_path(format!("inspect {}", path.display())))?;
     Ok(SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFDIR)
 }
 
@@ -246,7 +246,7 @@ fn is_dir(fd: &OwnedFd, path: &Path) -> Result<bool> {
 /// components as `missing` says. Refuses a symbolic link anywhere on the way, and `.` or `..` in the path.
 fn open_path(path: &Path, missing: Missing) -> Result<Option<OwnedFd>> {
     let flags = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let mut fd = open("/", flags | OFlag::O_DIRECTORY, Mode::empty()).map_err(sys("open /"))?;
+    let mut fd = open("/", flags | OFlag::O_DIRECTORY, Mode::empty()).map_err(view_path("open /"))?;
     let mut names = Vec::new();
     for component in path.components() {
         match component {
@@ -265,8 +265,8 @@ fn open_path(path: &Path, missing: Missing) -> Result<Option<OwnedFd>> {
             }
             other => other,
         }
-        .map_err(sys(format!("open {}", path.display())))?;
-        let stat = fstat(&next).map_err(sys(format!("inspect {}", path.display())))?;
+        .map_err(view_path(format!("open {}", path.display())))?;
+        let stat = fstat(&next).map_err(view_path(format!("inspect {}", path.display())))?;
         if SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFLNK {
             return Err(SandboxError::LinkInPath(path.to_path_buf()));
         }
@@ -285,7 +285,7 @@ fn make(dir: &OwnedFd, name: &OsStr, file: bool, path: &Path) -> Result<()> {
     };
     match made {
         Ok(()) | Err(Errno::EEXIST) => Ok(()),
-        Err(error) => Err(sys(format!("create {}", path.display()))(error)),
+        Err(error) => Err(view_path(format!("create {}", path.display()))(error)),
     }
 }
 

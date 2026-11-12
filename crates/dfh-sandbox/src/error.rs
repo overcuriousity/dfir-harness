@@ -6,6 +6,9 @@ pub enum SandboxError {
     Sys { step: String, source: nix::Error },
     #[error("The sandbox could not {step} ({source}).")]
     Io { step: String, source: io::Error },
+    /// Opening a path of the view or of the new root failed: the view is wrong, whatever the kernel offers.
+    #[error("The sandbox could not {step} ({source}).")]
+    ViewPath { step: String, source: nix::Error },
     #[error("The sandbox could not drop its capabilities ({0}).")]
     Caps(#[from] caps::errors::CapsError),
     #[error("The call group name {0:?} is not a single file name; use letters, digits, '-' or '_'.")]
@@ -55,6 +58,12 @@ pub(crate) fn sys(step: impl Into<String>) -> impl FnOnce(nix::Error) -> Sandbox
     move |source| SandboxError::Sys { step, source }
 }
 
+/// For opening a path, as opposed to a system call that the kernel may refuse to a namespace.
+pub(crate) fn view_path(step: impl Into<String>) -> impl FnOnce(nix::Error) -> SandboxError {
+    let step = step.into();
+    move |source| SandboxError::ViewPath { step, source }
+}
+
 /// For a namespace step whose failure means the kernel offers no usable user namespace.
 pub(crate) fn refused(phrase: &'static str) -> impl FnOnce(SandboxError) -> SandboxError {
     move |cause| SandboxError::NamespaceRefused { phrase, cause: Box::new(cause) }
@@ -91,6 +100,7 @@ mod tests {
         assert_eq!(phrase(sys("set the host name")(nix::Error::EACCES)), Some("user namespace"));
         assert_eq!(phrase(sys("mount a tmpfs")(nix::Error::ENOENT)), None);
         assert_eq!(phrase(SandboxError::LinkInPath("/w/link".into())), None);
+        assert_eq!(phrase(view_path("open /w/locked/ev")(nix::Error::EACCES)), None);
         assert_eq!(phrase(io("find /w")(io::Error::from(io::ErrorKind::PermissionDenied))), None);
     }
 }
