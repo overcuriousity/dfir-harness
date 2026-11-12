@@ -3,11 +3,12 @@
 use std::fs;
 use std::path::Path;
 
-use super::write::replace;
+use super::write::{refuse_link, replace};
 use super::{BuiltinResult, failed};
 use crate::protocol::TextEdit;
 
 pub(super) fn edit(path: &Path, edits: &[TextEdit]) -> Result<BuiltinResult, String> {
+    refuse_link(path, "edit")?;
     let bytes = fs::read(path).map_err(|error| failed(path, "read", &error))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("The file {} is not valid UTF-8, so it cannot be edited as text.", path.display()))?;
@@ -18,14 +19,14 @@ pub(super) fn edit(path: &Path, edits: &[TextEdit]) -> Result<BuiltinResult, Str
         if edit.old_text.is_empty() {
             return Err(format!("Edit {number} has an empty old text; name the text to replace."));
         }
-        let mut found = text.match_indices(&edit.old_text);
-        let Some((start, _)) = found.next() else {
+        let starts = overlapping_starts(&text, &edit.old_text);
+        let Some(&start) = starts.first() else {
             return Err(format!(
                 "Edit {number}: the old text does not occur in {}; nothing was written.",
                 path.display()
             ));
         };
-        let count = 1 + found.count();
+        let count = starts.len();
         if count > 1 {
             return Err(format!("Edit {number}: the old text occurs {count} times; add context to make it unique."));
         }
@@ -48,6 +49,18 @@ pub(super) fn edit(path: &Path, edits: &[TextEdit]) -> Result<BuiltinResult, Str
     result.push_str(&text[at..]);
     replace(path, result.as_bytes())?;
     Ok(BuiltinResult::Edited { replacements: u32::try_from(regions.len()).unwrap_or(u32::MAX) })
+}
+
+/// Every offset where `needle` starts, matches that overlap each other included: `aa` is found twice in `aaa`.
+fn overlapping_starts(text: &str, needle: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut from = 0;
+    while let Some(found) = text[from..].find(needle) {
+        let start = from + found;
+        starts.push(start);
+        from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    starts
 }
 
 #[cfg(test)]
@@ -118,5 +131,26 @@ mod tests {
         let (_dir, path) = file("");
         fs::write(&path, [0xff, 0xfe, b'a']).unwrap();
         assert!(edit(&path, &[edit_of("a", "b")]).unwrap_err().contains("not valid UTF-8"));
+    }
+
+    #[test]
+    fn a_text_that_matches_itself_overlapping_is_not_unique() {
+        let (_dir, path) = file("aaa");
+        let error = edit(&path, &[edit_of("aa", "b")]).unwrap_err();
+        assert!(error.ends_with("occurs 2 times; add context to make it unique."), "{error}");
+        assert_eq!(fs::read_to_string(path).unwrap(), "aaa");
+    }
+
+    #[test]
+    fn edit_refuses_a_symbolic_link_and_names_its_target() {
+        let (dir, real) = file("keep");
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = edit(&link, &[edit_of("keep", "x")]).unwrap_err();
+        assert_eq!(
+            error,
+            format!("{} is a symbolic link to {}; edit the target instead.", link.display(), real.display())
+        );
+        assert_eq!(fs::read_to_string(real).unwrap(), "keep");
     }
 }

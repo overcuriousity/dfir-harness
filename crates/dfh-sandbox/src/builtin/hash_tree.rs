@@ -30,6 +30,8 @@ pub(super) fn hash_tree(roots: &[PathBuf]) -> Result<BuiltinResult, String> {
             files += 1;
             bytes += size;
             entries.insert(path.clone(), format!("{digest}  {size}  {}", path.display()));
+        } else {
+            entries.insert(path.clone(), format!("special  0  {}", path.display()));
         }
     }
     let mut listing = String::new();
@@ -90,6 +92,19 @@ mod tests {
         assert_eq!(files, 1);
         assert!(listing.contains(&format!("link  0  {0}/link -> {0}/real\n", base.display())), "{listing}");
         assert_eq!(listing.matches("  3  ").count(), 1, "{listing}");
+    }
+
+    #[test]
+    fn a_fifo_is_listed_as_special_and_counted_in_neither_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        nix::unistd::mkfifo(&base.join("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        fs::write(base.join("f"), "abc").unwrap();
+        let BuiltinResult::Hashed { files, bytes, listing } = hash_tree(&[base.to_path_buf()]).unwrap() else {
+            panic!("not hashed");
+        };
+        assert_eq!((files, bytes), (1, 3));
+        assert!(listing.contains(&format!("special  0  {}/pipe\n", base.display())), "{listing}");
     }
 
     #[test]

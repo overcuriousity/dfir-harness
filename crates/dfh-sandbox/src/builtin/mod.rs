@@ -52,7 +52,8 @@ pub enum BuiltinResult {
     Edited {
         replacements: u32,
     },
-    /// One line per regular file or link: `<sha256>  <size>  <path>`, sorted by path.
+    /// One line per regular file (`<sha256>  <size>  <path>`), link (`link  0  <path> -> <target>`) or other special
+    /// file such as a fifo (`special  0  <path>`), sorted by path. `files` and `bytes` count regular files only.
     Hashed {
         files: u64,
         bytes: u64,
