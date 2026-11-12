@@ -120,3 +120,69 @@ for the stage-2 changelog task, as in tasks 2-10.
 - There is no limit on concurrent connections per proxy; the call's pids/memory limits bound the client side.
 - `AllowFile::load` runs on the async thread for each connection. It is a small file read; `add` runs on a blocking
   thread.
+
+## Fix round 1 (review: smuggling through framing headers named in Connection)
+
+### Changes (`crates/dfh-agent/src/proxy.rs`)
+- **The client's framing headers are never forwarded.** `content-length` and `transfer-encoding` join the dropped
+  list (renamed `DROPPED`), next to `host` and the hop-by-hop headers. After `Host`, the proxy writes its own
+  framing from the parsed body: `Content-Length: <n>`, `Transfer-Encoding: chunked`, or nothing for no body. A token
+  in `Connection` can now only remove headers that do not frame the body.
+- **Content-Length:** each comma element must be ASCII digits only (no sign, `0x`, space or empty). Identical
+  repeats are accepted and forwarded once. Conflicting values, or Content-Length together with Transfer-Encoding,
+  get 400.
+- **Transfer-Encoding:** only exactly `chunked` (one element, any case) is accepted. `gzip, chunked`, a repeated
+  `chunked` and the like get 400. Before, I accepted any list ending in chunked; that is now refused.
+- **Chunked body:** every line is checked and rewritten.
+  - A line must end in CRLF and be at most 4 KiB; a bare CR or LF is refused.
+  - The size must be hex digits only (no sign, no white space, at most u64).
+  - Chunk extensions after `;` are tolerated but stripped: the proxy writes `<size:x>\r\n`.
+  - The two bytes after each chunk's data must be CRLF.
+  - Trailers (at most 64 lines) are read and checked but not forwarded; the body ends with `0\r\n\r\n`.
+- **A body cut off mid-upload** (malformed, or ended before its declared end) gets 400 when no byte of the response
+  has been relayed yet. The `net` record keeps `decision: "allow"` (the policy's decision on the connection) and gets
+  `by: "invalid"`, a `policy.by` value from I3. An origin that stops reading mid-body does not count as a cut-off:
+  the proxy stops uploading and keeps relaying what the origin answers.
+- Body relay is now `relay_exact` / `relay_chunked`, which keep client-side errors (`Upload::Client`) apart from
+  origin-side errors (`Upload::Origin`). The no-longer-needed `copy_counted`/`copy_chunked`/`copy_line` are folded
+  into `pump` or removed.
+
+### Covering tests (`crates/dfh-agent/tests/proxy.rs`; new `Origin::silent()` never answers, so a 400 cannot race a response)
+- `a_framing_header_named_in_connection_still_frames_the_body`: the reviewer's two cases, CL and TE named in
+  Connection. The framing header is in the forwarded head, and the smuggled request is only inside the body.
+- `a_content_length_that_is_not_plain_digits_is_refused_and_a_repeated_one_is_sent_once`: `+44` and `0x2` get 400
+  and never reach the origin; `2, 2` plus a second `2` is forwarded as a single `Content-Length: 2`.
+- `a_transfer_encoding_other_than_chunked_alone_is_refused`: `gzip, chunked` and a repeated header.
+- `a_malformed_chunked_body_is_answered_400_and_logged_as_invalid`: sign before the size, space before the size,
+  data not followed by CRLF (`3\r\nabcXX0`), bare LF on the size line, bare LF on a trailer. Each gets 400 with
+  record allow/invalid, and no byte after the fault reaches the origin.
+- `a_body_that_ends_early_is_answered_400_and_logged_as_invalid`: Content-Length 10 with 3 bytes, then a half-close.
+- `a_chunked_request_body_is_forwarded_to_its_end_and_no_further` now asserts that extensions and trailers are
+  stripped (`4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n`).
+- Unit test `ambiguous_body_framing_is_refused` extended (`+4`, `0x4`, blank, `4 4`, empty, overflow,
+  `gzip, chunked`, `2, 2`).
+
+### RED / GREEN
+RED, with the tests written before the fix: `cargo test -p dfh-agent --test proxy` ->
+`test result: FAILED. 18 passed; 6 failed` (the five new tests plus the stricter chunked test).
+GREEN:
+```
+$ cargo test -p dfh-agent
+test result: ok. 27 passed   (unit)
+test result: ok. 24 passed   (tests/proxy.rs, ~1.4 s)
+```
+Three runs in a row, all green. `cargo clippy --workspace --all-targets --all-features -- -D warnings` clean;
+`cargo clippy -p dfh-agent -- -D warnings` (no testkit) clean; `cargo fmt --all --check` clean;
+`cargo test --workspace` all ok.
+
+### Re-run of the reviewer's probes (scratchpad/probe, `cargo test -- --nocapture`)
+- `Content-Length: +44` -> `400 Bad Request`, origin saw nothing.
+- `Content-Length: 2, 2` -> origin saw a single `Content-Length: 2`, body `xy`.
+- `+3\r\nabcXX0\r\n\r\n` -> `400`, origin saw only the head; record `decision: "allow", by: "invalid"`.
+- probe2, `Connection: content-length`: the origin now sees `Content-Length: 44` in the head, and the would-be
+  smuggled request is inside that 44-byte body.
+- probe2, `Connection: transfer-encoding`: the origin sees `Transfer-Encoding: chunked`. The probe's chunk is 0x2c
+  bytes, but the request is 45 bytes, so the byte after the data is not CRLF. The proxy cuts the body there and
+  forwards nothing after it.
+- All other probe lines are unchanged. Odd IPv4 spellings resolve to 127.0.0.1 and ask; user info and an oversized
+  head get 400; an empty resolver result gets 502 `not_found`.

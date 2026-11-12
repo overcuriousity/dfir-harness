@@ -28,7 +28,9 @@ const MAX_CHUNK_LINE: u64 = 4096;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const HOP_BY_HOP: [&str; 9] = [
+/// Headers never forwarded from the client. The proxy writes its own `Host`, framing and `Connection: close`, so a
+/// header listed in `Connection` cannot remove the framing of a body that is still forwarded.
+const DROPPED: [&str; 11] = [
     "connection",
     "keep-alive",
     "proxy-connection",
@@ -37,7 +39,9 @@ const HOP_BY_HOP: [&str; 9] = [
     "te",
     "trailer",
     "upgrade",
-    "host", // replaced by the authority of the URL that was checked
+    "host",
+    "content-length",
+    "transfer-encoding",
 ];
 
 #[derive(Clone)]
@@ -338,7 +342,7 @@ fn parse_request(buffer: &[u8]) -> std::result::Result<Request, Refusal> {
         format!("{method} {origin_form} HTTP/1.{version}\r\nHost: {}\r\n", target.host_header()).into_bytes();
     for header in parsed.headers.iter() {
         let name = header.name.to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&name.as_str()) || named_by_connection.contains(&name) {
+        if DROPPED.contains(&name.as_str()) || named_by_connection.contains(&name) {
             continue;
         }
         head.extend_from_slice(header.name.as_bytes());
@@ -346,41 +350,51 @@ fn parse_request(buffer: &[u8]) -> std::result::Result<Request, Refusal> {
         head.extend_from_slice(header.value);
         head.extend_from_slice(b"\r\n");
     }
+    match body {
+        Body::Empty => {}
+        Body::Length(n) => head.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes()),
+        Body::Chunked => head.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
+    }
     head.extend_from_slice(b"Connection: close\r\n\r\n");
     Ok(Request { target, kind: Kind::Forward { head, body }, head_len })
 }
 
-/// The framing of the request body (RFC 9112 6.3); anything ambiguous is refused rather than guessed.
+/// The framing of the request body (RFC 9112 6.3). Only `Transfer-Encoding: chunked` alone or a Content-Length of
+/// plain digits (repeated identical values allowed) is accepted; anything else is refused rather than guessed.
 fn body_of(headers: &[httparse::Header]) -> std::result::Result<Body, Refusal> {
-    let values = |name: &str| -> Vec<String> {
+    let elements = |name: &str| -> Vec<String> {
         headers
             .iter()
             .filter(|h| h.name.eq_ignore_ascii_case(name))
-            .map(|h| String::from_utf8_lossy(h.value).trim().to_string())
+            .flat_map(|h| String::from_utf8_lossy(h.value).split(',').map(|e| e.trim().to_string()).collect::<Vec<_>>())
             .collect()
     };
-    let encodings = values("transfer-encoding");
-    let lengths = values("content-length");
+    let encodings = elements("transfer-encoding");
+    let lengths = elements("content-length");
     if !encodings.is_empty() {
         if !lengths.is_empty() {
             return Err(Refusal::invalid("The request has both Transfer-Encoding and Content-Length."));
         }
-        let last = encodings.join(",").rsplit(',').next().map(|c| c.trim().to_ascii_lowercase());
-        return if last.as_deref() == Some("chunked") {
-            Ok(Body::Chunked)
-        } else {
-            Err(Refusal::invalid("A request body whose last transfer coding is not chunked has no known end."))
+        return match encodings.as_slice() {
+            [only] if only.eq_ignore_ascii_case("chunked") => Ok(Body::Chunked),
+            _ => Err(Refusal::invalid("The proxy accepts a request body only with Transfer-Encoding: chunked alone.")),
         };
     }
     let mut length = None;
-    for value in lengths.iter().flat_map(|v| v.split(',')) {
-        let n: u64 = value.trim().parse().map_err(|_| Refusal::invalid("The Content-Length is not a number."))?;
+    for value in &lengths {
+        let n = digits(value, 10).ok_or_else(|| Refusal::invalid("The Content-Length is not a plain number."))?;
         if length.is_some_and(|l| l != n) {
             return Err(Refusal::invalid("The request has conflicting Content-Length values."));
         }
         length = Some(n);
     }
     Ok(length.map_or(Body::Empty, Body::Length))
+}
+
+/// A number written only in digits of `radix` (no sign, no white space), as Content-Length and chunk sizes must be.
+fn digits(text: &str, radix: u32) -> Option<u64> {
+    let all_digits = !text.is_empty() && text.chars().all(|c| c.is_digit(radix));
+    if all_digits { u64::from_str_radix(text, radix).ok() } else { None }
 }
 
 /// `http://authority/path?query` to the target and the origin-form `/path?query`.
@@ -582,34 +596,21 @@ async fn respond(client: &mut UnixStream, status: u16, reason: &str) {
     let _ = client.shutdown().await;
 }
 
-/// Copies until the reader ends, counting what was written.
-async fn copy_counted<R, W>(reader: &mut R, writer: &mut W, counter: &mut u64) -> io::Result<u64>
-where
-    R: AsyncRead + Unpin + ?Sized,
-    W: AsyncWrite + Unpin + ?Sized,
-{
-    let mut buffer = vec![0u8; 16 * 1024];
-    let mut copied = 0;
-    loop {
-        let n = reader.read(&mut buffer).await?;
-        if n == 0 {
-            writer.flush().await?;
-            return Ok(copied);
-        }
-        writer.write_all(&buffer[..n]).await?;
-        copied += n as u64;
-        *counter += n as u64;
-    }
-}
-
-/// One direction of a tunnel: copies to the end, then passes the close on.
+/// One direction of a tunnel: copies to the end, counting, then passes the close on.
 async fn pump<R, W>(mut reader: R, mut writer: W, counter: &mut u64) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    copy_counted(&mut reader, &mut writer, counter).await?;
-    writer.shutdown().await
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buffer).await?;
+        if n == 0 {
+            return writer.shutdown().await;
+        }
+        writer.write_all(&buffer[..n]).await?;
+        *counter += n as u64;
+    }
 }
 
 async fn tunnel(
@@ -638,8 +639,17 @@ async fn tunnel(
     }
 }
 
+/// Why the upload of a request stopped early.
+enum Upload {
+    /// The client's body is malformed or ended early: the request was cut off.
+    Client(&'static str),
+    /// The origin stopped reading; what it answers is still relayed.
+    Origin,
+}
+
 /// Sends the rewritten head and exactly one request body, then relays the response until the origin closes. Bytes
-/// the client sends after the body (a second request) are never read.
+/// the client sends after the body (a second request) are never read. A body cut off before any of the response was
+/// relayed is answered 400; either way the record's `by` becomes `invalid` while its decision stays the policy's.
 async fn forward(
     client: &mut UnixStream,
     mut origin: TcpStream,
@@ -649,80 +659,119 @@ async fn forward(
     stop: &CancellationToken,
     meter: &mut Meter,
 ) {
-    let (client_read, client_write) = client.split();
-    let (origin_read, mut origin_write) = origin.split();
-    let Meter { up, down, .. } = meter;
-    let upload = async {
-        origin_write.write_all(head).await?;
-        *up += head.len() as u64;
-        let mut reader = BufReader::new(io::Cursor::new(leftover).chain(client_read));
-        match body {
-            Body::Empty => {}
-            Body::Length(n) => {
-                if copy_counted(&mut (&mut reader).take(n), &mut origin_write, up).await? < n {
-                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-                }
+    let cut = {
+        let (client_read, client_write) = client.split();
+        let (origin_read, mut origin_write) = origin.split();
+        let Meter { up, down, .. } = &mut *meter;
+        let upload = async {
+            send(&mut origin_write, head, up).await?;
+            let mut reader = BufReader::new(io::Cursor::new(leftover).chain(client_read));
+            match body {
+                Body::Empty => {}
+                Body::Length(n) => relay_exact(&mut reader, &mut origin_write, n, up).await?,
+                Body::Chunked => relay_chunked(&mut reader, &mut origin_write, up).await?,
             }
-            Body::Chunked => copy_chunked(&mut reader, &mut origin_write, up).await?,
+            origin_write.flush().await.map_err(|_| Upload::Origin)
+        };
+        let download = pump(origin_read, client_write, down);
+        tokio::pin!(upload, download);
+        let mut uploaded = false;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => break None,
+                _ = &mut download => break None,
+                sent = &mut upload, if !uploaded => match sent {
+                    Err(Upload::Client(reason)) => break Some(reason),
+                    Ok(()) | Err(Upload::Origin) => uploaded = true,
+                },
+            }
         }
-        origin_write.flush().await
     };
-    let download = pump(origin_read, client_write, down);
-    tokio::pin!(upload, download);
-    let mut uploaded = false;
-    loop {
-        tokio::select! {
-            () = stop.cancelled() => break,
-            _ = &mut download => break,
-            sent = &mut upload, if !uploaded => {
-                if sent.is_err() {
-                    break;
-                }
-                uploaded = true;
-            }
+    if let Some(reason) = cut {
+        meter.by = "invalid";
+        if meter.down == 0 {
+            respond(client, 400, reason).await;
         }
     }
 }
 
-/// Copies a chunked body through its last chunk and trailers, and not a byte further.
-async fn copy_chunked<R, W>(reader: &mut R, writer: &mut W, counter: &mut u64) -> io::Result<()>
+async fn send<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    counter: &mut u64,
+) -> std::result::Result<(), Upload> {
+    writer.write_all(bytes).await.map_err(|_| Upload::Origin)?;
+    *counter += bytes.len() as u64;
+    Ok(())
+}
+
+const ENDED_EARLY: &str = "The request body ended before its declared end.";
+const BAD_CHUNK: &str = "The chunked request body is malformed.";
+
+/// Relays exactly `n` bytes of the body.
+async fn relay_exact<R, W>(reader: &mut R, writer: &mut W, n: u64, counter: &mut u64) -> std::result::Result<(), Upload>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "malformed chunked body");
+    let mut remaining = n;
+    while remaining > 0 {
+        let available = reader.fill_buf().await.map_err(|_| Upload::Client(ENDED_EARLY))?;
+        if available.is_empty() {
+            return Err(Upload::Client(ENDED_EARLY));
+        }
+        let take = available.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        send(writer, &available[..take], counter).await?;
+        reader.consume(take);
+        remaining -= take as u64;
+    }
+    Ok(())
+}
+
+/// Relays a chunked body through its last chunk, and not a byte further. Every line is checked and rewritten:
+/// sizes are hex digits only, chunk extensions are dropped, data must end in CRLF, and trailers are read but not
+/// forwarded.
+async fn relay_chunked<R, W>(reader: &mut R, writer: &mut W, counter: &mut u64) -> std::result::Result<(), Upload>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     loop {
-        let line = copy_line(reader, writer, counter).await?;
-        let size = String::from_utf8_lossy(&line);
-        let size = size.split(';').next().unwrap_or_default().trim();
-        let size = u64::from_str_radix(size, 16).map_err(|_| invalid())?;
+        let line = read_line(reader).await?;
+        let size = line.split(|&b| b == b';').next().unwrap_or_default();
+        let size = std::str::from_utf8(size).ok().and_then(|s| digits(s, 16)).ok_or(Upload::Client(BAD_CHUNK))?;
+        send(writer, format!("{size:x}\r\n").as_bytes(), counter).await?;
         if size == 0 {
-            loop {
-                if copy_line(reader, writer, counter).await?.trim_ascii().is_empty() {
-                    return Ok(());
+            for _ in 0..MAX_TRAILERS {
+                if read_line(reader).await?.is_empty() {
+                    return send(writer, b"\r\n", counter).await;
                 }
             }
+            return Err(Upload::Client(BAD_CHUNK));
         }
-        let data = size.checked_add(2).ok_or_else(invalid)?; // the data and its CRLF
-        if copy_counted(&mut (&mut *reader).take(data), writer, counter).await? < data {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        relay_exact(reader, writer, size, counter).await?;
+        let mut end = [0u8; 2];
+        reader.read_exact(&mut end).await.map_err(|_| Upload::Client(ENDED_EARLY))?;
+        if &end != b"\r\n" {
+            return Err(Upload::Client(BAD_CHUNK));
         }
+        send(writer, b"\r\n", counter).await?;
     }
 }
 
-/// Copies one line (at most 4 KiB) and returns it.
-async fn copy_line<R, W>(reader: &mut R, writer: &mut W, counter: &mut u64) -> io::Result<Vec<u8>>
-where
-    R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
+const MAX_TRAILERS: usize = 64;
+
+/// One line of at most 4 KiB ended by CRLF, without it; a bare CR or LF is refused.
+async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::result::Result<Vec<u8>, Upload> {
     let mut line = Vec::new();
-    (&mut *reader).take(MAX_CHUNK_LINE).read_until(b'\n', &mut line).await?;
+    (&mut *reader).take(MAX_CHUNK_LINE).read_until(b'\n', &mut line).await.map_err(|_| Upload::Client(ENDED_EARLY))?;
     if !line.ends_with(b"\n") {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "a chunk line is too long or cut off"));
+        return Err(Upload::Client(if line.len() as u64 >= MAX_CHUNK_LINE { BAD_CHUNK } else { ENDED_EARLY }));
     }
-    writer.write_all(&line).await?;
-    *counter += line.len() as u64;
+    line.truncate(line.len() - 1);
+    if line.pop() != Some(b'\r') || line.contains(&b'\r') {
+        return Err(Upload::Client(BAD_CHUNK));
+    }
     Ok(line)
 }
 
@@ -761,7 +810,15 @@ mod tests {
         let header = |name: &'static str, value: &'static [u8]| httparse::Header { name, value };
         assert_eq!(body_of(&[]).ok(), Some(Body::Empty));
         assert_eq!(body_of(&[header("Content-Length", b"4")]).ok(), Some(Body::Length(4)));
-        assert_eq!(body_of(&[header("Transfer-Encoding", b"gzip, chunked")]).ok(), Some(Body::Chunked));
+        assert_eq!(body_of(&[header("Transfer-Encoding", b"Chunked")]).ok(), Some(Body::Chunked));
+        assert!(body_of(&[header("Transfer-Encoding", b"gzip, chunked")]).is_err());
+        assert_eq!(
+            body_of(&[header("Content-Length", b"2, 2"), header("Content-Length", b"2")]).ok(),
+            Some(Body::Length(2))
+        );
+        for bad in [&b"+4"[..], b"0x4", b" ", b"4 4", b"", b"99999999999999999999"] {
+            assert!(body_of(&[header("Content-Length", bad)]).is_err(), "{bad:?}");
+        }
         assert!(body_of(&[header("Transfer-Encoding", b"chunked"), header("Content-Length", b"4")]).is_err());
         assert!(body_of(&[header("Transfer-Encoding", b"chunked, gzip")]).is_err());
         assert!(body_of(&[header("Content-Length", b"4"), header("Content-Length", b"5")]).is_err());

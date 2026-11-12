@@ -26,6 +26,15 @@ struct Origin {
 
 impl Origin {
     async fn start() -> Origin {
+        Origin::with(true).await
+    }
+
+    /// Records but never answers, so whatever the client gets comes from the proxy.
+    async fn silent() -> Origin {
+        Origin::with(false).await
+    }
+
+    async fn with(answers: bool) -> Origin {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
@@ -59,7 +68,7 @@ impl Origin {
                             all[index].extend_from_slice(&buf[..n]);
                             all[index].clone()
                         };
-                        if !answered && seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        if answers && !answered && seen.windows(4).any(|w| w == b"\r\n\r\n") {
                             let _ = stream.write_all(RESPONSE).await;
                             let _ = stream.shutdown().await;
                             answered = true;
@@ -81,6 +90,13 @@ impl Origin {
 
     fn request(&self, index: usize) -> String {
         String::from_utf8_lossy(&self.received.lock().unwrap()[index]).into_owned()
+    }
+
+    /// The request head (through its blank line) and what followed it.
+    fn head_and_body(&self, index: usize) -> (String, String) {
+        let request = self.request(index);
+        let (head, body) = request.split_once("\r\n\r\n").expect("a complete head");
+        (format!("{head}\r\n"), body.to_string())
     }
 }
 
@@ -577,9 +593,129 @@ async fn a_chunked_request_body_is_forwarded_to_its_end_and_no_further() {
     let response = send_raw(&harness.socket, requests.as_bytes()).await;
     assert!(response.ends_with("hello"), "{response}");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let forwarded = origin.request(0);
-    assert!(forwarded.ends_with(&format!("\r\n\r\n{body}")), "{forwarded}");
-    assert!(forwarded.contains("\r\nTransfer-Encoding: chunked\r\n"), "{forwarded}");
+    let (head, forwarded_body) = origin.head_and_body(0);
+    assert_eq!(forwarded_body, "4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n", "extensions and trailers are dropped");
+    assert!(head.contains("\r\nTransfer-Encoding: chunked\r\n"), "{head}");
+    harness.stop().await;
+}
+
+/// Plain-HTTP requests to an origin that never answers; the transcripts the client saw.
+async fn forward_to_silent(requests: &[String]) -> (Origin, Vec<String>, Vec<NetRecord>) {
+    let origin = Origin::silent().await;
+    let mut harness = Harness::start(Setup { allow_text: listed("127.0.0.1"), ..Setup::default() });
+    let mut transcripts = Vec::new();
+    for request in requests {
+        let mut stream = UnixStream::connect(&harness.socket).await.unwrap();
+        stream.write_all(request.replace("{origin}", &origin.authority()).as_bytes()).await.unwrap();
+        // A well-formed request to the silent origin stays open, so read for a while rather than to the close.
+        let mut transcript = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), stream.read_to_end(&mut transcript)).await;
+        transcripts.push(String::from_utf8_lossy(&transcript).into_owned());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    harness.stop().await; // waits for every connection's record
+    let records = harness.net.lock().unwrap().clone();
+    assert_eq!(records.len(), requests.len());
+    (origin, transcripts, records)
+}
+
+#[tokio::test]
+async fn a_framing_header_named_in_connection_still_frames_the_body() {
+    let smuggled = "GET /smuggled HTTP/1.1\r\nHost: other.vhost\r\n\r\n";
+    let length = smuggled.len();
+    let chunked = format!("{length:x}\r\n{smuggled}\r\n0\r\n\r\n");
+    let requests = [
+        format!(
+            "POST http://{{origin}}/a HTTP/1.1\r\nContent-Length: {length}\r\nConnection: content-length\r\n\r\n\
+             {smuggled}"
+        ),
+        format!(
+            "POST http://{{origin}}/a HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: transfer-encoding\r\n\r\n\
+             {chunked}"
+        ),
+    ];
+    let origin = Origin::silent().await;
+    let mut harness = Harness::start(Setup { allow_text: listed("127.0.0.1"), ..Setup::default() });
+    for request in &requests {
+        let mut stream = UnixStream::connect(&harness.socket).await.unwrap();
+        stream.write_all(request.replace("{origin}", &origin.authority()).as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    harness.stop().await;
+    let (head, body) = origin.head_and_body(0);
+    assert!(head.contains(&format!("\r\nContent-Length: {length}\r\n")) && !head.contains("smuggled"), "{head}");
+    assert_eq!(body, smuggled);
+    let (head, body) = origin.head_and_body(1);
+    assert!(head.contains("\r\nTransfer-Encoding: chunked\r\n") && !head.contains("smuggled"), "{head}");
+    assert_eq!(body, chunked);
+}
+
+#[tokio::test]
+async fn a_content_length_that_is_not_plain_digits_is_refused_and_a_repeated_one_is_sent_once() {
+    let requests = [
+        "POST http://{origin}/a HTTP/1.1\r\nContent-Length: +44\r\n\r\n".to_string(),
+        "POST http://{origin}/a HTTP/1.1\r\nContent-Length: 0x2\r\n\r\nxy".to_string(),
+        "POST http://{origin}/a HTTP/1.1\r\nContent-Length: 2, 2\r\nContent-Length: 2\r\n\r\nxy".to_string(),
+    ];
+    let (origin, transcripts, records) = forward_to_silent(&requests).await;
+    for transcript in &transcripts[..2] {
+        assert!(transcript.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{transcript}");
+    }
+    assert_eq!(origin.connections(), 1, "a refused framing never reaches the origin");
+    let (head, body) = origin.head_and_body(0);
+    assert_eq!(head.matches("Content-Length").count(), 1, "{head}");
+    assert!(head.contains("\r\nContent-Length: 2\r\n"), "{head}");
+    assert_eq!(body, "xy");
+    assert_eq!((records[0].decision, records[0].by), ("deny", "invalid"));
+}
+
+#[tokio::test]
+async fn a_transfer_encoding_other_than_chunked_alone_is_refused() {
+    let requests = [
+        "POST http://{origin}/a HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n".to_string(),
+        "POST http://{origin}/a HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+            .to_string(),
+    ];
+    let (origin, transcripts, _) = forward_to_silent(&requests).await;
+    for transcript in &transcripts {
+        assert!(transcript.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{transcript}");
+    }
+    assert_eq!(origin.connections(), 0);
+}
+
+#[tokio::test]
+async fn a_malformed_chunked_body_is_answered_400_and_logged_as_invalid() {
+    let chunked = "POST http://{origin}/a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let requests = [
+        format!("{chunked}+3\r\nabc\r\n0\r\n\r\n"),      // a sign before the size
+        format!("{chunked} 3\r\nabc\r\n0\r\n\r\n"),      // white space before the size
+        format!("{chunked}3\r\nabcXX0\r\n\r\n"),         // the data is not followed by CRLF
+        format!("{chunked}3\nabc\r\n0\r\n\r\n"),         // a bare LF ends the size line
+        format!("{chunked}3\r\nabc\r\n0\r\nX: 1\n\r\n"), // a bare LF ends a trailer line
+    ];
+    let (origin, transcripts, records) = forward_to_silent(&requests).await;
+    for (transcript, record) in transcripts.iter().zip(&records) {
+        assert!(transcript.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{transcript}");
+        assert_eq!((record.decision, record.by), ("allow", "invalid"), "{transcript}");
+    }
+    for index in 0..requests.len() {
+        let (_, body) = origin.head_and_body(index);
+        assert!(!body.contains("XX") && !body.contains("X: 1"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_body_that_ends_early_is_answered_400_and_logged_as_invalid() {
+    let origin = Origin::silent().await;
+    let mut harness = Harness::start(Setup { allow_text: listed("127.0.0.1"), ..Setup::default() });
+    let mut stream = UnixStream::connect(&harness.socket).await.unwrap();
+    let request = format!("POST http://{}/a HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc", origin.authority());
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let transcript = read_rest(&mut stream).await;
+    assert!(transcript.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{transcript}");
+    let record = &harness.net_records(1).await[0];
+    assert_eq!((record.decision, record.by), ("allow", "invalid"));
     harness.stop().await;
 }
 
