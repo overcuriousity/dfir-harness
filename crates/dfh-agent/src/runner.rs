@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use dfh_sandbox::cgroup::{self, CallGroup, Delegation};
 use dfh_sandbox::{
-    Applied, BuiltinResult, CallKind, FsView, LevelRequest, Limits, NetworkRoute, TextEdit, ToolRequest, Unresolved,
-    WorkerReport, WorkerRequest, probe_command, resolve_program, worker_command,
+    Applied, BuiltinResult, CallKind, FsView, LevelRequest, Limits, NetworkRoute, TextEdit, ToolRequest, WorkerReport,
+    WorkerRequest, probe_command, resolve_program, worker_command,
 };
 use dfh_session::{BlobWriter, EntryType, Session};
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ use crate::entries::{
 use crate::error::{AgentError, Result};
 use crate::netclass::is_private;
 use crate::policy::{Decision, NetworkMode, PolicyRequest, Profile, Rules, decide};
-use crate::proxy::{Proxy, ProxyConfig, system_resolver};
+use crate::proxy::{BoxFuture, Proxy, ProxyConfig, system_resolver};
 use crate::truncate::Tail;
 
 pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
@@ -106,6 +106,9 @@ pub struct RunnerConfig {
     /// directory, the model files and key files. One that does not exist is created as a directory. The running
     /// session's directory and `allow_file` are hidden as well without being listed.
     pub hidden: Vec<PathBuf>,
+    /// The layers a startup probe of the caller found; `None`: `new` runs the probe. The caller probes when it
+    /// writes `sandbox.available` into the `session` entry before the runner exists, so that it runs once.
+    pub probed: Option<Applied>,
 }
 
 #[derive(Debug, Clone)]
@@ -167,26 +170,14 @@ impl ToolRunner {
         let mut config = config;
         config.workdir = real(&config.workdir, "working directory")?;
         config.ro_paths = config.ro_paths.iter().map(|path| real(path, "read-only path")).collect::<Result<_>>()?;
-        let tools = &config.sandbox.tools_dir;
-        fs::create_dir_all(tools).map_err(|source| AgentError::Path {
-            what: "tools directory",
-            path: tools.clone(),
-            source,
-        })?;
-        config.sandbox.tools_dir = real(tools, "tools directory")?;
         let (session_dir, blobs) = {
             let session = lock(&session);
             (session.dir().to_path_buf(), session.blobs_dir())
         };
-        let (mut masked, allow_file) = harness_files(&config, session_dir)?;
-        let allow = AllowFile::open(&allow_file, &config.workdir);
-        masked.sort();
-        masked.dedup();
-        if let Some(path) = masked.iter().find(|path| config.workdir.starts_with(path)) {
-            return Err(AgentError::MaskedWorkdir { workdir: config.workdir.clone(), path: path.clone() });
-        }
         let outputs = real(&blobs, "stored outputs directory")?;
-        let shown = [(&config.workdir, "working directory"), (&config.sandbox.tools_dir, "tools directory")]
+        // Every refusal before anything is created, so that a refused start leaves nothing behind.
+        let tools = planned(&config.sandbox.tools_dir);
+        let shown = [(&config.workdir, "working directory"), (&tools, "tools directory")]
             .into_iter()
             .chain(config.ro_paths.iter().map(|path| (path, "read-only path")))
             .chain([(&outputs, "stored outputs directory")]);
@@ -195,6 +186,25 @@ impl ToolRunner {
         }
         if let Some(input) = config.ro_paths.iter().find(|input| config.workdir.starts_with(input)) {
             return Err(AgentError::WorkdirInInput { workdir: config.workdir.clone(), input: input.clone() });
+        }
+        let hidden = config.hidden.iter().map(|path| planned(path)).chain([session_dir.clone()]);
+        if let Some(path) = hidden.into_iter().find(|path| config.workdir.starts_with(path)) {
+            return Err(AgentError::MaskedWorkdir { workdir: config.workdir.clone(), path });
+        }
+        fs::create_dir_all(&tools).map_err(|source| AgentError::Path {
+            what: "tools directory",
+            path: tools,
+            source,
+        })?;
+        config.sandbox.tools_dir = real(&config.sandbox.tools_dir, "tools directory")?;
+        // Again at its real path, which a link created meanwhile could have moved.
+        outside_fresh_mounts(&config.sandbox.tools_dir, "tools directory")?;
+        let (mut masked, allow_file) = harness_files(&config, session_dir)?;
+        let allow = AllowFile::open(&allow_file, &config.workdir);
+        masked.sort();
+        masked.dedup();
+        if let Some(path) = masked.iter().find(|path| config.workdir.starts_with(path)) {
+            return Err(AgentError::MaskedWorkdir { workdir: config.workdir.clone(), path: path.clone() });
         }
         let view = FsView {
             workdir: config.workdir.clone(),
@@ -205,7 +215,10 @@ impl ToolRunner {
             tmp_exec: config.sandbox.tmp_exec,
             masked,
         };
-        let available = probe(&config.exe, &view).await?;
+        let available = match &config.probed {
+            Some(probed) => probed.clone(),
+            None => probe(&config.exe, &view).await?,
+        };
         let expected = match config.sandbox.level {
             LevelRequest::Off => Applied { level: "off".into(), ..Applied::default() },
             LevelRequest::Auto => available.clone(),
@@ -256,18 +269,23 @@ impl ToolRunner {
             limits: self.limits(&call),
             policy: PolicyEntry { outcome: "allow", by: "default", reason: None },
         };
+        // Before the policy and any question: the user is not asked about a call that cannot run, and an answer
+        // is not remembered for it.
+        if let Some(message) = self.guarded.iter().find_map(Guarded::changed) {
+            return self.not_run(entry, "view_changed", message, "error").await;
+        }
         let prepared = match self.prepare(call, &mut entry, cancel).await {
             Ok(prepared) => prepared,
-            Err(NotRun::Refused(by, message)) => return self.not_run(entry, by, message, "error"),
+            Err(NotRun::Refused(by, message)) => return self.not_run(entry, by, message, "error").await,
             Err(NotRun::Aborted) => {
                 entry.policy = PolicyEntry {
                     outcome: "deny",
                     by: "withdrawn",
                     reason: Some("The call was aborted before it ran.".into()),
                 };
-                self.append(EntryType::ToolCall, &entry)?;
+                self.append(EntryType::ToolCall, &entry).await?;
                 let text = format!("[{} aborted]", entry.call);
-                return self.finish(entry.call, Finished { text, is_error: true, ..Finished::default() });
+                return self.finish(entry.call, Finished { text, is_error: true, ..Finished::default() }).await;
             }
         };
         let decided = match &prepared.policy {
@@ -277,27 +295,27 @@ impl ToolRunner {
         };
         let by = match decided {
             Ok(by) => by,
-            Err((by, reason)) => return self.not_run(entry, by, reason, "denied"),
+            Err((by, reason)) => return self.not_run(entry, by, reason, "denied").await,
         };
-        let group = self.call_group(&id, &entry.limits);
         let mut expected = self.expected.clone();
         // A delegated subtree promises a call group; a call that got none differs from what was expected (R4).
         expected.cgroup = self.delegation.is_some();
         entry.policy = PolicyEntry { outcome: "allow", by, reason: None };
         entry.sandbox = Some(expected.clone());
+        self.append(EntryType::ToolCall, &entry).await?;
+        let group = self.call_group(&id, &entry.limits);
         let limits = Limits {
             memory_mb: entry.limits.memory_mb,
             pids: entry.limits.pids,
             timeout_s: entry.limits.timeout_s,
             cgroup: group.as_ref().map(|group| group.path().to_path_buf()),
         };
-        self.append(EntryType::ToolCall, &entry)?;
         let run = Run { id, request: prepared.request, limits, network: entry.network, expected, group };
         self.execute(run, cancel, on_output).await
     }
 
     /// Logs a call that does not run (D25) and returns its error result.
-    pub fn reject(
+    pub async fn reject(
         &self,
         tool: &str,
         arguments: Value,
@@ -316,7 +334,7 @@ impl ToolRunner {
             limits: self.default_limits(self.config.sandbox.timeout_s),
             policy: PolicyEntry { outcome: "deny", by, reason: None },
         };
-        self.not_run(entry, by, message, "error")
+        self.not_run(entry, by, message, "error").await
     }
 
     fn default_limits(&self, timeout_s: u64) -> LimitsEntry {
@@ -373,15 +391,13 @@ impl ToolRunner {
                     let message = "The argv list is empty; give the program as its first element.".into();
                     return Err(NotRun::Refused("invalid", message));
                 };
-                let resolved = resolve_program(&name, &self.view).map_err(|unresolved| {
-                    let message = match unresolved {
-                        Unresolved::Missing if name.contains('/') => format!("No program `{name}` in the working directory."),
-                        Unresolved::Missing => format!("No program named `{name}` on the sandbox PATH."),
-                        Unresolved::NotRunnable => format!(
-                            "`{name}` is not a program the sandbox can run; run one from the tools directory or a system \
-                             path, or a script through its interpreter."
-                        ),
-                    };
+                // One message whether the file is missing or cannot run, so that a call cannot learn which host
+                // paths exist.
+                let resolved = resolve_program(&name, &self.view).map_err(|_| {
+                    let message = format!(
+                        "`{name}` is not a program the sandbox can run; run one from the tools directory or a system \
+                         path, or a script through its interpreter."
+                    );
                     NotRun::Refused("not_found", message)
                 })?;
                 let hashed = tokio::select! {
@@ -527,12 +543,18 @@ impl ToolRunner {
     }
 
     /// Writes both entries of a call that does not run, and returns its result.
-    fn not_run(&self, mut entry: ToolCallEntry, by: &'static str, message: String, word: &str) -> Result<ToolOutcome> {
+    async fn not_run(
+        &self,
+        mut entry: ToolCallEntry,
+        by: &'static str,
+        message: String,
+        word: &str,
+    ) -> Result<ToolOutcome> {
         entry.policy = PolicyEntry { outcome: "deny", by, reason: Some(message.clone()) };
-        self.append(EntryType::ToolCall, &entry)?;
+        self.append(EntryType::ToolCall, &entry).await?;
         let text = format!("[{} {word}]\n{message}", entry.call);
         let result = Finished { text, is_error: true, ..Finished::default() };
-        self.finish(entry.call, result)
+        self.finish(entry.call, result).await
     }
 
     async fn execute(
@@ -542,11 +564,14 @@ impl ToolRunner {
         on_output: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<ToolOutcome> {
         let exec = matches!(run.request, ToolRequest::Exec { .. });
-        if let Some(message) = self.guarded.iter().find_map(Guarded::changed) {
-            let text = format!("[{} error]\n{message}", run.id);
-            return self.finish(run.id, Finished { text, is_error: true, ..Finished::default() });
-        }
-        let writer = lock(&self.session).blob_writer()?;
+        let writer = lock(&self.session).blob_writer();
+        let writer = match writer {
+            Ok(writer) => writer,
+            Err(error) => {
+                release(run.group).await;
+                return Err(error.into());
+            }
+        };
         let call_cancel = cancel.child_token();
         let failure = Failure::default();
         let mut network = None;
@@ -557,8 +582,9 @@ impl ToolRunner {
                     CallKind::Network(route)
                 }
                 Err(message) => {
+                    release(run.group).await;
                     let text = format!("[{} error]\n{message}", run.id);
-                    return self.finish(run.id, Finished { text, is_error: true, ..Finished::default() });
+                    return self.finish(run.id, Finished { text, is_error: true, ..Finished::default() }).await;
                 }
             }
         } else {
@@ -592,7 +618,7 @@ impl ToolRunner {
             drop(dir);
         }
         let grouped = run.group.is_some();
-        drop(run.group);
+        release(run.group).await;
         failure.check()?;
         let Sink { writer, stored, tail, answer, .. } = sink;
         let output = tokio::task::spawn_blocking(move || writer.finish())
@@ -637,7 +663,7 @@ impl ToolRunner {
                 finished.applied = Some(applied);
             }
         }
-        self.finish(run.id, finished)
+        self.finish(run.id, finished).await
     }
 
     /// Starts the call's proxy on a socket in a private directory; the message of an error result otherwise.
@@ -667,11 +693,14 @@ impl ToolRunner {
         let socket = dir.path().join("proxy.sock");
         let net_log = {
             let (session, failure, cancel) = (self.session.clone(), failure.clone(), cancel.clone());
-            Arc::new(move |record: NetRecord| {
-                if let Err(error) = append_to(&session, EntryType::Net, &record) {
-                    failure.set(error);
-                    cancel.cancel();
-                }
+            Arc::new(move |record: NetRecord| -> BoxFuture<'static, ()> {
+                let (session, failure, cancel) = (session.clone(), failure.clone(), cancel.clone());
+                Box::pin(async move {
+                    if let Err(error) = append_to(&session, EntryType::Net, &record).await {
+                        failure.set(error);
+                        cancel.cancel();
+                    }
+                })
             })
         };
         let ids = self.ids.clone();
@@ -694,27 +723,29 @@ impl ToolRunner {
         Ok((NetworkRoute { proxy_socket: socket, port }, proxy, dir))
     }
 
-    fn approval_log(&self, failure: &Failure) -> Arc<dyn Fn(ApprovalRecord) + Send + Sync> {
+    fn approval_log(&self, failure: &Failure) -> Log<ApprovalRecord> {
         let (session, failure) = (self.session.clone(), failure.clone());
-        Arc::new(move |record: ApprovalRecord| {
-            if let Err(error) = append_to(&session, EntryType::Approval, &record) {
-                failure.set(error);
-            }
+        Arc::new(move |record: ApprovalRecord| -> BoxFuture<'static, ()> {
+            let (session, failure) = (session.clone(), failure.clone());
+            Box::pin(async move {
+                if let Err(error) = append_to(&session, EntryType::Approval, &record).await {
+                    failure.set(error);
+                }
+            })
         })
     }
 
     /// A connection's approval that cannot be logged ends the call: its answer must not be used unlogged.
-    fn approval_log_cancelling(
-        &self,
-        failure: &Failure,
-        cancel: &CancellationToken,
-    ) -> Arc<dyn Fn(ApprovalRecord) + Send + Sync> {
+    fn approval_log_cancelling(&self, failure: &Failure, cancel: &CancellationToken) -> Log<ApprovalRecord> {
         let (log, failure, cancel) = (self.approval_log(failure), failure.clone(), cancel.clone());
-        Arc::new(move |record: ApprovalRecord| {
-            log(record);
-            if failure.is_set() {
-                cancel.cancel();
-            }
+        Arc::new(move |record: ApprovalRecord| -> BoxFuture<'static, ()> {
+            let (log, failure, cancel) = (log.clone(), failure.clone(), cancel.clone());
+            Box::pin(async move {
+                log(record).await;
+                if failure.is_set() {
+                    cancel.cancel();
+                }
+            })
         })
     }
 
@@ -817,7 +848,7 @@ impl ToolRunner {
         }
     }
 
-    fn finish(&self, id: String, finished: Finished) -> Result<ToolOutcome> {
+    async fn finish(&self, id: String, finished: Finished) -> Result<ToolOutcome> {
         let entry = ToolResultEntry {
             call: id.clone(),
             exit: finished.exit,
@@ -832,7 +863,7 @@ impl ToolRunner {
             text: finished.text.clone(),
             image: finished.image.clone().map(|(mime, data)| ImageEntry { mime, data }),
         };
-        self.append(EntryType::ToolResult, &entry)?;
+        self.append(EntryType::ToolResult, &entry).await?;
         Ok(ToolOutcome {
             call: id,
             text: finished.text,
@@ -845,8 +876,8 @@ impl ToolRunner {
         })
     }
 
-    fn append(&self, ty: EntryType, data: &impl Serialize) -> Result<()> {
-        append_to(&self.session, ty, data)
+    async fn append(&self, ty: EntryType, data: &impl Serialize) -> Result<()> {
+        append_to(&self.session, ty, data).await
     }
 }
 
@@ -1193,10 +1224,45 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn append_to(session: &SharedSession, ty: EntryType, data: &impl Serialize) -> Result<()> {
+/// Appends on a blocking thread, since an append syncs the log; awaited, so that an entry is durable before what
+/// it records is used.
+async fn append_to(session: &SharedSession, ty: EntryType, data: &impl Serialize) -> Result<()> {
     let value = serde_json::to_value(data)?;
-    lock(session).append(ty, value)?;
+    let session = session.clone();
+    tokio::task::spawn_blocking(move || lock(&session).append(ty, value).map(drop))
+        .await
+        .map_err(AgentError::LogTask)??;
     Ok(())
+}
+
+/// A log callback for the proxy and the approvals: it returns once the entry is written.
+type Log<T> = Arc<dyn Fn(T) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Drops a call group on a blocking thread: the drop kills its processes and waits for the group to empty.
+async fn release(group: Option<CallGroup>) {
+    if let Some(group) = group
+        && let Err(error) = tokio::task::spawn_blocking(move || drop(group)).await
+    {
+        tracing::warn!(%error, "the call group could not be removed");
+    }
+}
+
+/// Where `path` will be once it is created: its deepest existing ancestor at its real place, then the rest.
+fn planned(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(real) = fs::canonicalize(current) {
+            return rest.iter().rev().fold(real, |path, name| path.join(name));
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// The `t<N>` and `a<N>` counters (D10): the next number after both the session's entries of that type and the

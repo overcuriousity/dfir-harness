@@ -203,6 +203,7 @@ impl Config {
             allow_file: self.config_dir.join(ALLOW_FILE),
             max_stored_output: MAX_STORED_OUTPUT,
             hidden: self.hidden(),
+            probed: None,
         }
     }
 

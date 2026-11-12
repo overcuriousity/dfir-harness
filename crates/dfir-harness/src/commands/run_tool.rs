@@ -30,7 +30,10 @@ pub fn run(context: &Context, flags: &RunFlags) -> Result<i32> {
     config.workdir = canonical(&config.workdir, "working directory")?;
     config.ro_paths = config.ro_paths.iter().map(|path| canonical(path, "read-only path")).collect::<Result<_>>()?;
     let available = probe(&config.exe)?;
-    let session = Session::create(&context.config.sessions_root, &config.workdir, session_entry(&config, available)?)?;
+    let session =
+        Session::create(&context.config.sessions_root, &config.workdir, session_entry(&config, available.clone())?)?;
+    // The one probe: the runner takes its result instead of probing again.
+    config.probed = Some(available);
     eprintln!("session: {}", session.dir().display());
     let shared: SharedSession = Arc::new(Mutex::new(session));
     let outcome = execute(config, call, shared.clone());
@@ -128,7 +131,7 @@ fn canonical(path: &Path, what: &str) -> Result<PathBuf> {
         .map_err(|error| CliError::Message(format!("The {what} {} cannot be used: {error}.", path.display())))
 }
 
-/// The layers this machine offers, for the `session` entry, which is written before the runner's own probe.
+/// The layers this machine offers, for the `session` entry, which is written before the runner exists.
 fn probe(exe: &Path) -> Result<Applied> {
     let failed = |why: String| CliError::Message(format!("The startup probe of the sandbox failed: {why}."));
     let output = probe_command(exe).stdin(std::process::Stdio::null()).output().map_err(|e| failed(e.to_string()))?;

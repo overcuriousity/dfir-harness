@@ -27,6 +27,8 @@ pub enum AgentError {
     Probe(String),
     #[error("The session log could not be written: {}.", sentence_tail(.0.to_string()))]
     Session(#[from] dfh_session::SessionError),
+    #[error("The session log could not be written: {}.", sentence_tail(.0.to_string()))]
+    LogTask(tokio::task::JoinError),
     #[error("The output of the tool call could not be stored: {}.", sentence_tail(.0.to_string()))]
     Output(std::io::Error),
     #[error("A session entry could not be encoded: {}.", sentence_tail(.0.to_string()))]

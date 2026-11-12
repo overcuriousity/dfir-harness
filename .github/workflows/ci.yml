@@ -86,6 +86,7 @@ jobs:
             "killing_the_group_kills_every_process_in_it: delegated cgroup v2"
             "the_group_directory_is_removed_when_the_call_ends: delegated cgroup v2"
             "a_call_in_a_call_group_runs_inside_it_without_the_memory_rlimit: delegated cgroup v2"
+            "a_call_in_a_delegated_subtree_runs_in_a_call_group_that_is_gone_when_the_call_ends: delegated cgroup v2"
           )
           pattern="^SKIPPED ($(IFS='|'; echo "${allowed[*]}"))"
           if grep -oE 'SKIPPED [A-Za-z0-9_]+: .*' full.log | grep -vE "$pattern"; then
@@ -102,6 +103,8 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$uid"
           bin=$(cargo test --locked -p dfh-sandbox --test cgroup --no-run --message-format=json | jq -r 'select(.target.name == "cgroup" and .executable) | .executable')
           systemd-run --user --scope -p Delegate=yes -- "$bin" --nocapture 2>&1 | tee cgroup.log
+          runner=$(cargo test --locked -p dfh-agent --test runner --no-run --message-format=json | jq -r 'select(.target.name == "runner" and .executable) | .executable')
+          systemd-run --user --scope -p Delegate=yes -- "$runner" --nocapture --exact a_call_in_a_delegated_subtree_runs_in_a_call_group_that_is_gone_when_the_call_ends 2>&1 | tee -a cgroup.log
           ! grep -oE 'SKIPPED [A-Za-z0-9_]+: delegated cgroup v2' cgroup.log
 
   build-musl:

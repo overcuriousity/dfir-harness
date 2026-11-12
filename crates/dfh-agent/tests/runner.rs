@@ -108,6 +108,7 @@ fn config(layout: &Layout) -> RunnerConfig {
         allow_file: layout.base.join("config/allow.toml"),
         max_stored_output: dfh_agent::MAX_STORED_OUTPUT,
         hidden: vec![layout.base.join("config")],
+        probed: None,
     }
 }
 
@@ -291,12 +292,27 @@ async fn a_program_that_does_not_exist_is_an_error_result_not_a_question() {
     let approver = Answering::new(Answer::Once);
     let case = case(approver.clone()).await;
     let outcome = case.run(exec(&["nosuch"])).await;
-    assert_eq!(outcome.text, "[t1 error]\nNo program named `nosuch` on the sandbox PATH.");
+    assert_eq!(
+        outcome.text,
+        "[t1 error]\n`nosuch` is not a program the sandbox can run; run one from the tools directory or a system path, \
+         or a script through its interpreter."
+    );
     assert!(outcome.is_error);
     assert_eq!(approver.asked(), 0);
     let call = case.only(EntryType::ToolCall);
     assert_eq!((call["policy"]["by"].as_str(), call["program"].clone()), (Some("not_found"), Value::Null));
     assert_eq!(case.only(EntryType::ToolResult)["is_error"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_path_and_one_that_cannot_run_get_the_same_message() {
+    let case = case(Arc::new(DenyAll)).await;
+    fs::write(case.work.join("s.sh"), "#!/bin/sh\necho ran\n").unwrap();
+    fs::set_permissions(case.work.join("s.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let not_runnable = case.run(exec(&["./s.sh"])).await;
+    let missing = case.run(exec(&["./nosuch"])).await;
+    let body = |text: &str| text.split_once('\n').unwrap().1.replace("./s.sh", "./nosuch");
+    assert_eq!(body(&missing.text), body(&not_runnable.text), "{}\n{}", missing.text, not_runnable.text);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -631,7 +647,7 @@ async fn a_rejected_call_is_logged_with_its_reason() {
         "unknown_tool",
         "No tool named grep.".into(),
     );
-    let outcome = outcome.unwrap();
+    let outcome = outcome.await.unwrap();
     assert_eq!(outcome.text, "[t1 error]\nNo tool named grep.");
     let call = case.only(EntryType::ToolCall);
     assert_eq!((call["tool"].as_str(), call["provider_id"].as_str()), (Some("grep"), Some("toolu_1")));
@@ -723,7 +739,14 @@ async fn a_call_after_the_directories_above_a_masked_path_were_moved_aside_does_
     let outcome = case.run(exec(&["python3", "-c", "print(1)"])).await;
     assert!(outcome.text.starts_with("[t1 error]\n"), "{}", outcome.text);
     assert!(outcome.text.contains(case.work.join(".config").to_str().unwrap()), "{}", outcome.text);
-    assert_eq!(approver.asked(), 1, "the planted allow file is not the user's");
+    assert_eq!(approver.asked(), 0, "a call that is refused is not asked about");
+    assert!(case.entries(EntryType::Approval).is_empty());
+    let call = case.only(EntryType::ToolCall);
+    assert_eq!(
+        (call["policy"]["outcome"].as_str(), call["policy"]["by"].as_str()),
+        (Some("deny"), Some("view_changed"))
+    );
+    assert_eq!(call["sandbox"], Value::Null);
     let next = case.run(exec(&["cat", "note.txt"])).await;
     assert!(next.text.starts_with("[t2 error]\n"), "{}", next.text);
     assert_eq!(case.entries(EntryType::ToolResult)[1]["output"], Value::Null);
@@ -826,6 +849,65 @@ async fn a_working_directory_inside_a_read_only_input_is_refused() {
     let text = error.to_string();
     assert!(text.contains(layout.work.to_str().unwrap()) && text.contains("read-only input"), "{text}");
     assert!(text.ends_with('.') && text.matches(". ").count() == 0, "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_start_leaves_no_tools_directory_or_harness_files_behind() {
+    let inside = layout();
+    let mut workdir_refused = config(&inside);
+    workdir_refused.ro_paths = vec![inside.base.clone()];
+    let session = session_in(&inside.base.join("sessions"), &inside.work);
+    let error = ToolRunner::new(workdir_refused, session, Arc::new(DenyAll)).await.err().expect("an error");
+    assert!(error.to_string().contains("read-only input"), "{error}");
+    for left in ["tools", "config"] {
+        assert!(!inside.base.join(left).exists(), "{left} was created");
+    }
+    let in_tmp = tempfile::Builder::new().prefix("dfh-runner-").tempdir_in("/tmp").unwrap();
+    let tools = in_tmp.path().canonicalize().unwrap().join("tools");
+    let elsewhere = layout();
+    let mut tools_refused = config(&elsewhere);
+    tools_refused.sandbox.tools_dir = tools.clone();
+    let session = session_in(&elsewhere.base.join("sessions"), &elsewhere.work);
+    let error = ToolRunner::new(tools_refused, session, Arc::new(DenyAll)).await.err().expect("an error");
+    assert!(error.to_string().contains(tools.to_str().unwrap()), "{error}");
+    assert!(!tools.exists() && !elsewhere.base.join("config").exists(), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_the_caller_ran_is_used_and_no_other_is_started() {
+    let layout = layout();
+    let mut config = config(&layout);
+    // Any probe of the runner's own would fail to start this.
+    config.exe = layout.base.join("no-such-worker");
+    let probed =
+        dfh_sandbox::Applied { level: "degraded".into(), missing: vec!["marker".into()], ..Default::default() };
+    config.probed = Some(probed.clone());
+    let session = session_in(&layout.base.join("sessions"), &layout.work);
+    let runner = ToolRunner::new(config, session, Arc::new(DenyAll)).await.unwrap();
+    assert_eq!(runner.available(), &probed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_in_a_delegated_subtree_runs_in_a_call_group_that_is_gone_when_the_call_ends() {
+    const NAME: &str = "a_call_in_a_delegated_subtree_runs_in_a_call_group_that_is_gone_when_the_call_ends";
+    // Moves this process into the leaf; the runner's own detection then finds the same subtree.
+    if dfh_sandbox::cgroup::detect().is_none() {
+        let line = format!("SKIPPED {NAME}: delegated cgroup v2\n");
+        return eprint!("{line}");
+    }
+    let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+    let leaf = Path::new("/sys/fs/cgroup").join(own.trim().strip_prefix("0::/").unwrap());
+    let subtree = leaf.parent().unwrap().to_path_buf();
+    let groups = || -> Vec<String> {
+        let names = fs::read_dir(&subtree).unwrap().map(|entry| entry.unwrap().file_name());
+        names.map(|name| name.to_string_lossy().into_owned()).filter(|name| name.starts_with("call-")).collect()
+    };
+    let case = case(Arc::new(DenyAll)).await;
+    let outcome = case.run(exec(&["cat", "/proc/self/cgroup"])).await;
+    assert!(outcome.text.starts_with("[t1 exit=0 "), "{}", outcome.text);
+    assert!(outcome.text.contains(&format!("call-{}-t1", std::process::id())), "{}", outcome.text);
+    assert_eq!(case.only(EntryType::ToolResult)["applied"]["cgroup"], true);
+    assert!(groups().is_empty(), "{:?}", groups());
 }
 
 #[tokio::test(flavor = "multi_thread")]

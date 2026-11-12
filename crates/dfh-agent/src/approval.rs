@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::proxy::BoxFuture;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Question {
     pub id: String,
@@ -96,14 +98,14 @@ impl Asked {
     }
 }
 
-/// Asks, waits (up to `timeout`, or until `cancel`), writes the `approval` entry through `record`, returns the
-/// outcome (D27). A token that is already cancelled withdraws the question without showing it.
+/// Asks, waits (up to `timeout`, or until `cancel`), writes the `approval` entry through `record` and waits for it,
+/// returns the outcome (D27). A token that is already cancelled withdraws the question without showing it.
 pub async fn ask_and_log(
     approver: &dyn Approver,
     question: Question,
     timeout: Option<Duration>,
     cancel: &CancellationToken,
-    record: &(dyn Fn(ApprovalRecord) + Send + Sync),
+    record: &(dyn Fn(ApprovalRecord) -> BoxFuture<'static, ()> + Send + Sync),
 ) -> Asked {
     let asked = if cancel.is_cancelled() {
         Asked::Withdrawn
@@ -131,7 +133,7 @@ pub async fn ask_and_log(
         Asked::Withdrawn => ("withdrawn", None),
     };
     let Question { id, kind, call, subject, detail } = question;
-    record(ApprovalRecord { id, kind, call, subject, detail, answer, note });
+    record(ApprovalRecord { id, kind, call, subject, detail, answer, note }).await;
     asked
 }
 
@@ -161,7 +163,10 @@ mod tests {
 
     async fn ask(approver: &dyn Approver, cancel: &CancellationToken) -> (Asked, Vec<ApprovalRecord>) {
         let records = Mutex::new(Vec::new());
-        let record = |r| records.lock().unwrap().push(r);
+        let record = |r| -> BoxFuture<'static, ()> {
+            records.lock().unwrap().push(r);
+            Box::pin(async {})
+        };
         let asked = ask_and_log(approver, question(), Some(Duration::from_secs(5)), cancel, &record).await;
         (asked, records.into_inner().unwrap())
     }

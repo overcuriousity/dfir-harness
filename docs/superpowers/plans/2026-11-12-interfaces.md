@@ -280,7 +280,12 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 
 - `policy.by`: `builtin`, `rule_always`, `rule_dir`, `approval_once`, `approval_directory`, `approval_always`,
   `default`, `profile`, `mode_off`, `denied`, `timeout`, `withdrawn`, `no_approver`, `unknown_tool`, `invalid`, `length`,
-  `not_found`.
+  `not_found`, `view_changed` (an input, masked path or a directory above one changed since the start; I6).
+- `session`: `model`, `system_prompt` and `builder` are `null` exactly when the session has no model (`run-tool`):
+  there are no requests to rebuild. `verify` reads `builder` only from `model_request` entries.
+- `tool_result.image.data` is inline base64 on purpose, though the blob holds the same bytes: `build_request` and
+  `verify`'s rebuilder rebuild request bodies from the entries alone (D17, I7), and a `BlobRef` would make them read
+  blobs. Cost: a log line of up to ~6.7 MB per image.
 - `ModelIdentity`: `{"name","api","base_url","model","context_window","max_tokens","images":bool,"sampling":{…},"file_sha256","verified":bool,"server":{…}|null}`.
 
 ## I4. `dfh-sandbox`
@@ -536,10 +541,15 @@ pub enum ToolCall {
 pub struct RunnerConfig { pub exe: PathBuf, pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>,
     pub profile: Profile, pub network: NetworkMode, pub sandbox: SandboxSettings, pub allow_file: PathBuf,
     pub max_stored_output: u64,                                      // MAX_STORED_OUTPUT unless a test lowers it
-    pub hidden: Vec<PathBuf> }                                       // config dir, sessions root, seal dir, model and
+    pub hidden: Vec<PathBuf>,                                        // config dir, sessions root, seal dir, model and
                                                                      // key files; a missing one is created as a
                                                                      // directory; the session's own dir and
                                                                      // allow_file are hidden without being listed
+    pub probed: Option<dfh_sandbox::Applied> }                       // a startup probe the caller already ran (it
+                                                                     // wrote `sandbox.available` into the `session`
+                                                                     // entry before the runner existed): `new` takes
+                                                                     // it as `available` and probes no more; `None`:
+                                                                     // `new` probes with the session's view
 pub struct SandboxSettings { pub level: dfh_sandbox::LevelRequest, pub memory_mb: u64, pub pids: u64,
     pub timeout_s: u64, pub max_timeout_s: u64, pub tmp_exec: bool, pub tools_dir: PathBuf,
     pub system_paths: Vec<PathBuf>, pub env: BTreeMap<String, String> }
@@ -552,8 +562,8 @@ impl ToolRunner {
     pub async fn run(&self, call: ToolCall, provider_id: Option<String>, cancel: &CancellationToken,
                      on_output: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ToolOutcome>;
     /// Logs a call that does not run (D25) and returns its error result.
-    pub fn reject(&self, tool: &str, arguments: serde_json::Value, provider_id: Option<String>,
-                  by: &'static str, message: String) -> Result<ToolOutcome>;
+    pub async fn reject(&self, tool: &str, arguments: serde_json::Value, provider_id: Option<String>,
+                        by: &'static str, message: String) -> Result<ToolOutcome>;
 }
 pub struct ToolOutcome { pub call: String, pub text: String, pub image: Option<(String, String)>,
     pub is_error: bool, pub exit: Option<i32>, pub duration_ms: u64, pub truncated: bool,
@@ -571,10 +581,12 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
 - `new` canonicalises the working directory, the `--ro` paths and the tools directory (created if absent); a missing
   one is an error naming it. It refuses, in one sentence naming the path, a working directory, `--ro` path, tools
   directory or stored outputs directory that is `/` or lies at or under `/tmp`, `/dev/shm`, `/dev` or `/proc` (the
-  sandbox's own mounts would cover it), and a working directory at or inside a `--ro` path. It makes the harness process non-dumpable, runs the probe once with the session's view
-  and calls `cgroup::detect()` once. A call group that cannot be made leaves that call under rlimits, and its
-  `applied.missing` names `cgroup limits` and the report is graded again (`Applied::grade`); with a delegation the
-  expected `cgroup` is true, so the difference shows. A kernel without `memory.swap.max` (no swap accounting) gets
+  sandbox's own mounts would cover it), a working directory at or inside a `--ro` path, and one at or inside a hidden
+  path; every refusal comes before `new` creates anything (the tools directory, hidden directories, allow file), so a
+  refused start leaves nothing behind. It makes the harness process non-dumpable, runs the probe once with the
+  session's view (unless `probed` carries one) and calls `cgroup::detect()` once. A call group that cannot be made
+  leaves that call under rlimits, and its `applied.missing` names `cgroup limits` and the report is graded again
+  (`Applied::grade`); with a delegation the expected `cgroup` is true, so the difference shows. A kernel without `memory.swap.max` (no swap accounting) gets
   no swap limit and nothing more is recorded.
 - `new` creates every hidden directory (0700), the allow file's directory, the allow file and its `.lock` (0600)
   where they are missing (`create_new`; an existing one is never opened for writing), so that each mask has a real
@@ -583,19 +595,23 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
   and every directory above one of them up to the innermost path of the view that holds it. A call does not run
   (`[t12 error]` naming the path) when one of them has become a link, gone, changed kind or become another file
   (the allow file itself, which every append replaces, only by kind): the full level pins those directories, the
-  flat level cannot. `AllowFile::open` keeps the allow file's directory open, so a directory swapped in later is
-  never read or written as the user's rules.
+  flat level cannot. The check runs first in `run`, before the policy and any question, so nothing is asked or
+  remembered for such a call; its `tool_call` has `policy` deny with `by` `view_changed`. `AllowFile::open` keeps
+  the allow file's directory open, so a directory swapped in later is never read or written as the user's rules.
 - An approver whose `can_answer()` is false makes a denial `no_approver`, for programs and connections alike.
-- `exec` resolves its program with `resolve_program`; `Unresolved::NotRunnable` is an `[t12 error]` result
-  (`policy.by` `not_found`): "`<argv0>` is not a program the sandbox can run; …", with nothing read. The question,
-  the rule remembered for a path or tools-directory program, `program.path` and the worker's `program` are the
-  canonical `Program::path`. The hash races the call's cancellation: an abort while hashing is `[t12 aborted]`
+- `exec` resolves its program with `resolve_program`; either `Unresolved` is an `[t12 error]` result (`policy.by`
+  `not_found`) with the same sentence, "`<argv0>` is not a program the sandbox can run; …", so that a call cannot
+  learn whether a host path exists; nothing is read. The question, the rule remembered for a path or tools-directory
+  program, `program.path` and the worker's `program` are the canonical `Program::path`. The hash races the call's cancellation: an abort while hashing is `[t12 aborted]`
   (`policy` deny, `by` `withdrawn`) and stops the hashing.
 - The `tool_call` entry's `sandbox` is the probe's `Applied` (`cgroup` set when a subtree is delegated; at the level
   `off`, the `off` report); `null` for a call that does not run. The comparison behind `sandbox_change` ignores
   `net` and `missing`, which depend on the call.
 - `run` writes the `tool_call` entry before the worker starts and the `tool_result` entry before it returns.
   A denial still writes both. `Err` is reserved for failures of the harness itself (the log cannot be written).
+  Every append (which syncs the log), including the proxy's `net` and the `approval` entries, runs on a blocking
+  thread (`spawn_blocking`) and is awaited before what it records is used; the call group is dropped (killed,
+  waited for, removed) on a blocking thread as well.
 - The proxy is private to `dfh-agent`: one listener per network call on a Unix socket in a private runtime
   directory, removed after the call: a `0700` directory under `$XDG_RUNTIME_DIR`, else the temporary directory,
   whichever lies outside the working and tools directories. The loopback port is one free on the host's loopback.
