@@ -490,8 +490,10 @@ pub mod testkit { pub struct FakeServer; /* I5 testkit below */ }
 - `send` returns `Ok` with `stop: Aborted` and the partial content when cancelled. It returns `Err` after the retries
   are used up; the agent turns that into an assistant message with `stop: Error`.
 - A tool call whose arguments cannot be repaired carries `arguments: Value::String(<raw text>)`.
-- `testkit::FakeServer::start(script: Vec<Reply>) -> FakeServer`; `url() -> String` (base URL);
-  `requests() -> Vec<serde_json::Value>` (bodies received, in order). `Reply` variants: `Text(String)`,
+- `testkit::FakeServer::start(script: Vec<Reply>) -> FakeServer` (async); `url() -> String` (base URL);
+  `requests() -> Vec<serde_json::Value>` (bodies received, in order, `GET /models` excluded);
+  `raw_requests() -> Vec<RecordedRequest { method, path, headers: Vec<(String, String)>, body: Vec<u8> }>` (all requests,
+  exact body bytes; `header(name)` is case-insensitive). `start` is `async`. `Reply` variants: `Text(String)`,
   `ToolCalls(Vec<(String, String)>)` (name, raw argument text), `Raw { status: u16, headers, body: String }`,
   `Sse(Vec<String>)` (data payloads verbatim), `Stall` (accept and send nothing), `Slow(Vec<String>, Duration)`. It
   answers `/chat/completions`, `/messages` and `/models`, in the wire format the path implies.

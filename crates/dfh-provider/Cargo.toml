@@ -26,4 +26,6 @@ reqwest.workspace = true
 rustls.workspace = true
 
 [dev-dependencies]
+dfh-provider = { path = ".", features = ["testkit"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
