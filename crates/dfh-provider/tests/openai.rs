@@ -516,3 +516,14 @@ async fn the_api_key_is_sent_as_a_bearer_token() {
         assert_eq!(request.header("authorization"), Some(format!("Bearer {KEY}").as_str()), "{}", request.path);
     }
 }
+
+#[tokio::test]
+async fn a_tool_name_repeated_in_every_fragment_is_set_once() {
+    let start =
+        delta(json!({"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\"path\":"}}]}));
+    let more = delta(json!({"tool_calls":[{"index":0,"function":{"name":"read","arguments":"\"a\"}"}}]}));
+    let (_, outcome, events) = run(vec![sse(&[start, more, finish("tool_calls")])]).await;
+    let message = outcome.unwrap();
+    assert_eq!(parts(&message).0, [call("c1", json!({"path":"a"}))]);
+    assert_eq!(events, [StreamEvent::ToolCallStarted { name: "read".into() }]);
+}

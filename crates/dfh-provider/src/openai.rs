@@ -244,12 +244,10 @@ impl Stream {
             call.id = id.to_string();
         }
         let function = &fragment["function"];
-        if let Some(name) = function["name"].as_str().filter(|n| !n.is_empty()) {
-            let started = call.name.is_empty();
-            call.name.push_str(name);
-            if started {
-                on_event(StreamEvent::ToolCallStarted { name: call.name.clone() });
-            }
+        // Some servers repeat the name in every fragment: it is set once.
+        if let Some(name) = function["name"].as_str().filter(|n| !n.is_empty()).filter(|_| call.name.is_empty()) {
+            call.name = name.to_string();
+            on_event(StreamEvent::ToolCallStarted { name: call.name.clone() });
         }
         if let Some(arguments) = function["arguments"].as_str() {
             call.arguments.push_str(arguments);
