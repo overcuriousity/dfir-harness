@@ -69,6 +69,48 @@ fn the_report_ends_with_a_result_line() {
     assert_eq!(report.exit_code(), 0);
 }
 
+fn ok_seals(fixture: &Fixture) -> Vec<String> {
+    let report = verify(&fixture.session_dir, &fixture.options()).unwrap();
+    report.render(true).lines().filter_map(|line| line.strip_prefix("OK seal ")).map(str::to_string).collect()
+}
+
+#[test]
+fn only_signed_checked_seals_without_a_failure_are_listed_as_ok() {
+    let Some(keys) = Keys::new() else {
+        return skip("only_signed_checked_seals_without_a_failure_are_listed_as_ok", "gpg");
+    };
+    let changed_copy = Fixture::build(&keys, &case("a_changed_seal_copy"));
+    let oldest = changed_copy.local_seals()[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(ok_seals(&changed_copy), vec![oldest], "a seal whose copy differs is not OK");
+    let missing_copy = Fixture::build(&keys, &case("a_missing_seal_copy"));
+    assert_eq!(ok_seals(&missing_copy).len(), 2, "a missing copy is only a warning");
+    for name in ["an_unsigned_seal", "signed_seals_without_gpg", "an_untrusted_key"] {
+        assert_eq!(ok_seals(&Fixture::build(&keys, &case(name))), Vec::<String>::new(), "{name}");
+    }
+}
+
+#[test]
+fn a_second_reference_to_a_blob_with_another_size_is_checked_too() {
+    use sha2::Digest;
+    let dir = tempfile::TempDir::new().unwrap();
+    let session = dir.path().join("20261112T104000000Z_6f1c2a3e-0000-4000-8000-000000000003");
+    std::fs::create_dir_all(session.join("blobs")).unwrap();
+    let digest = hex::encode(sha2::Sha256::digest(common::BLOB));
+    std::fs::write(session.join("blobs").join(&digest), common::BLOB).unwrap();
+    let size = common::BLOB.len();
+    let lines = [
+        entry(0, "session", 0, json!({"listing": {"blob": digest, "size": size}})),
+        entry(1, "tool_result", 10, json!({"output": {"blob": digest, "size": size}})),
+        entry(2, "tool_result", 20, json!({"output": {"blob": digest, "size": size + 1}})),
+    ];
+    let log: String = lines.iter().map(|line| format!("{}\n", canonical_json(line))).collect();
+    std::fs::write(session.join("log.jsonl"), log).unwrap();
+    let report = verify(&session, &VerifyOptions { gpg: None, seal_dir: None, rebuilder: None }).unwrap();
+    let altered: Vec<_> = report.findings.iter().filter(|finding| finding.code == "blob_altered").collect();
+    assert_eq!(altered.len(), 1, "{}", report.render(true));
+    assert_eq!(altered[0].seq, Some(2));
+}
+
 #[test]
 fn a_malformed_line_is_reported_with_its_line_number_and_verification_finishes() {
     let Some(keys) = Keys::new() else {

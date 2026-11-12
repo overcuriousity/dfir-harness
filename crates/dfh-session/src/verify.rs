@@ -3,9 +3,9 @@
 use crate::blob::blob_refs;
 use crate::merkle::{self, MerkleAccumulator};
 use crate::seal::{SealFile, read_seals, seal_names};
-use crate::{Entry, EntryType, FORMAT, Gpg, Hash, Result, SessionError};
+use crate::{Entry, EntryType, FORMAT, Gpg, Hash, Result, SessionError, SignatureCheck};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -49,8 +49,8 @@ pub struct Report {
     pub seals: u64,
     /// fingerprints of the keys that made a valid seal signature, in the order found
     pub signers: Vec<String>,
-    /// seals without a failure, for the verbose `OK seal` lines
-    pub good_seals: Vec<String>,
+    /// the seals the verbose output lists as `OK seal`
+    good_seals: Vec<String>,
 }
 
 impl Report {
@@ -152,15 +152,41 @@ pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report> {
         Ok(seal) => (seal.tree_size, seal.name.clone()),
         Err((name, _)) => (size_in_name(name), name.clone()),
     });
-    let expected_id = crate::log::id_of(&session_dir)
-        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-        // an export's `session/`, or a renamed copy, has no id in its name; its seals must then agree with each other
-        .or_else(|| seals.iter().find_map(|seal| seal.as_ref().ok()).map(|seal| seal.session_id.clone()));
-    let mut failed: HashSet<String> = HashSet::new();
-    check_seals(&seals, &leaves, expected_id.as_deref(), &mut report, &mut failed);
-    check_signatures(&seals, options.gpg, &mut report, &mut failed);
-    if let (Some(seal_dir), Some(id)) = (options.seal_dir, expected_id.as_deref()) {
-        check_copies(&session_dir.join("seals"), &seal_dir.join(id), &mut report);
+    // each signature is checked once; the session id may depend on it
+    let checks: HashMap<String, SignatureCheck> = match options.gpg {
+        Some(gpg) => seals
+            .iter()
+            .filter_map(|seal| seal.as_ref().ok())
+            .filter(|seal| seal.signed)
+            .map(|seal| (seal.name.clone(), gpg.verify_clearsigned(&seal.raw)))
+            .collect(),
+        None => HashMap::new(),
+    };
+    // An export's `session/`, or a renamed copy, has no id in its name. Only a seal that a trusted key signed may
+    // then name it: an unsigned seal is anyone's word, and would point the copy check at a folder of its choosing.
+    let expected_id = crate::log::id_of(&session_dir).filter(|id| uuid::Uuid::parse_str(id).is_ok()).or_else(|| {
+        seals
+            .iter()
+            .filter_map(|seal| seal.as_ref().ok())
+            .find(|seal| checks.get(&seal.name).is_some_and(|check| trusted(check, seal)))
+            .map(|seal| seal.session_id.clone())
+    });
+    check_seals(&seals, &leaves, expected_id.as_deref(), &mut report);
+    check_signatures(&seals, &checks, &mut report);
+    match (options.seal_dir, expected_id.as_deref()) {
+        (Some(seal_dir), Some(id)) => check_copies(&session_dir.join("seals"), &seal_dir.join(id), &mut report),
+        (Some(seal_dir), None) => {
+            report.add(
+                Level::Fail,
+                "session_unknown",
+                format!(
+                    "the session id cannot be established from the directory name or a trusted seal, so the copies \
+                     in {} cannot be checked",
+                    seal_dir.display()
+                ),
+            );
+        }
+        (None, _) => {}
     }
 
     let newest = seals.iter().filter_map(|seal| seal.as_ref().ok()).map(|seal| seal.tree_size).max();
@@ -172,16 +198,35 @@ pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report> {
     }
 
     check_requests(&entries, options.rebuilder, &mut report);
-    report.good_seals = seals
+    // `OK seal`: a signed seal whose signature was checked and that no FAIL finding names, copy findings included;
+    // so never an unsigned seal, nor any seal when gpg is missing
+    let failed: HashSet<&str> = report
+        .findings
         .iter()
-        .map(|seal| match seal {
-            Ok(seal) => &seal.name,
-            Err((name, _)) => name,
-        })
-        .filter(|name| !failed.contains(*name))
-        .cloned()
+        .filter(|finding| finding.level == Level::Fail)
+        .filter_map(|finding| finding.seal.as_deref())
         .collect();
+    let good: Vec<String> = seals
+        .iter()
+        .filter_map(|seal| seal.as_ref().ok())
+        .filter(|seal| checks.contains_key(&seal.name) && !failed.contains(seal.name.as_str()))
+        .map(|seal| seal.name.clone())
+        .collect();
+    report.good_seals = good;
     Ok(report)
+}
+
+/// A valid signature over exactly the seal's payload, by a fully or ultimately trusted key.
+fn trusted(check: &SignatureCheck, seal: &SealFile) -> bool {
+    check.valid && signed_text_matches(check, seal) && is_trusted(check)
+}
+
+fn signed_text_matches(check: &SignatureCheck, seal: &SealFile) -> bool {
+    check.signed_text.as_deref().map(str::trim) == Some(seal.payload.trim())
+}
+
+fn is_trusted(check: &SignatureCheck) -> bool {
+    matches!(check.trust.as_deref(), Some("TRUST_FULLY" | "TRUST_ULTIMATE"))
 }
 
 /// The leading tree size of a seal file name, so that unreadable seals still sort by size.
@@ -249,10 +294,10 @@ fn check_entries(lines: &[&[u8]], report: &mut Report) -> Vec<(usize, Entry)> {
 
 /// Check 3: every blob an entry references exists with its size and SHA-256.
 fn check_blobs(session_dir: &Path, entries: &[(usize, Entry)], report: &mut Report) {
-    let mut checked: HashSet<String> = HashSet::new();
+    let mut checked: HashSet<(String, u64)> = HashSet::new();
     for (index, entry) in entries {
         for blob in blob_refs(&entry.data) {
-            if !checked.insert(blob.blob.clone()) {
+            if !checked.insert((blob.blob.clone(), blob.size)) {
                 continue;
             }
             let path = session_dir.join("blobs").join(&blob.blob);
@@ -305,13 +350,7 @@ fn file_digest(path: &Path) -> std::io::Result<(u64, String)> {
 type SealRead = std::result::Result<SealFile, (String, String)>;
 
 /// Check 4: each seal is well formed and its root is the root of the log at its tree size.
-fn check_seals(
-    seals: &[SealRead],
-    leaves: &[Hash],
-    expected_id: Option<&str>,
-    report: &mut Report,
-    failed: &mut HashSet<String>,
-) {
+fn check_seals(seals: &[SealRead], leaves: &[Hash], expected_id: Option<&str>, report: &mut Report) {
     let mut roots: BTreeMap<u64, Hash> = seals
         .iter()
         .filter_map(|seal| seal.as_ref().ok())
@@ -331,7 +370,6 @@ fn check_seals(
             Ok(seal) => seal,
             Err((name, why)) => {
                 report.at_seal(Level::Fail, "seal_malformed", name, format!("{name} cannot be read: {why}"));
-                failed.insert(name.clone());
                 continue;
             }
         };
@@ -352,13 +390,13 @@ fn check_seals(
         };
         if let Some((code, message)) = problem {
             report.at_seal(Level::Fail, code, name, message);
-            failed.insert(name.clone());
         }
     }
 }
 
 /// Check 5: signatures, their keys and their time.
-fn check_signatures(seals: &[SealRead], gpg: Option<&Gpg>, report: &mut Report, failed: &mut HashSet<String>) {
+/// `checks` holds a result for every signed seal, or none at all when gpg is missing.
+fn check_signatures(seals: &[SealRead], checks: &HashMap<String, SignatureCheck>, report: &mut Report) {
     let mut gpg_missing = false;
     for seal in seals.iter().filter_map(|seal| seal.as_ref().ok()) {
         let name = &seal.name;
@@ -366,24 +404,18 @@ fn check_signatures(seals: &[SealRead], gpg: Option<&Gpg>, report: &mut Report, 
             report.at_seal(Level::Warn, "seal_unsigned", name, format!("{name} is not signed"));
             continue;
         }
-        let Some(gpg) = gpg else {
+        let Some(check) = checks.get(name) else {
             if !gpg_missing {
-                report.at_seal(
+                report.add(
                     Level::Fail,
                     "gpg_missing",
-                    name,
                     "the seals are signed, but gpg is not installed to check them".into(),
                 );
                 gpg_missing = true;
             }
-            failed.insert(name.clone());
             continue;
         };
-        let check = gpg.verify_clearsigned(&seal.raw);
-        let mut fail = |code: &'static str, message: String| {
-            report.at_seal(Level::Fail, code, name, message);
-            failed.insert(name.clone());
-        };
+        let mut fail = |code: &'static str, message: String| report.at_seal(Level::Fail, code, name, message);
         if !check.valid {
             if check.status == "no public key" {
                 let key = check.key_id.as_deref().unwrap_or("unknown");
@@ -393,12 +425,12 @@ fn check_signatures(seals: &[SealRead], gpg: Option<&Gpg>, report: &mut Report, 
             }
             continue;
         }
-        if check.signed_text.as_deref().map(str::trim) != Some(seal.payload.trim()) {
+        if !signed_text_matches(check, seal) {
             fail("signature_invalid", format!("the signature of {name} covers other text than its seal"));
             continue;
         }
         let fingerprint = check.fingerprint.clone().unwrap_or_default();
-        if !matches!(check.trust.as_deref(), Some("TRUST_FULLY" | "TRUST_ULTIMATE")) {
+        if !is_trusted(check) {
             let trust = check.trust.as_deref().unwrap_or("no trust");
             fail("key_untrusted", format!("{name} is signed by key {fingerprint}, which is not trusted ({trust})"));
         }

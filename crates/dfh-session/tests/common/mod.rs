@@ -4,7 +4,7 @@
 
 use dfh_session::canonical::canonical_json;
 use dfh_session::testkit::{GpgHome, write_unsigned_seal};
-use dfh_session::{Gpg, SealReason, Signing, VerifyOptions, seal, seal_payload, sign_unsigned};
+use dfh_session::{Gpg, SealReason, Signing, VerifyOptions, merkle, seal, seal_payload, sign_unsigned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::OnceCell;
@@ -15,6 +15,7 @@ use tempfile::TempDir;
 pub const UID: &str = "Seal <seal@dfir-harness.invalid>";
 pub const SESSION_ID: &str = "6f1c2a3e-0000-4000-8000-000000000001";
 const SESSION_NAME: &str = "20261112T104000000Z_6f1c2a3e-0000-4000-8000-000000000001";
+pub const RENAMED: &str = "evidence_copy";
 pub const BLOB: &[u8] = b"total 0\ndrwx------ 2 analyst analyst 40 Nov 12 10:40 evidence\n";
 
 /// The GPG home used to verify a fixture.
@@ -39,6 +40,8 @@ pub struct Case {
     pub verifier: Verifier,
     /// the tampering, done after both seals are written
     pub mutate: fn(&Fixture),
+    /// after `mutate`, the session directory is renamed to a name without a session id (`RENAMED`)
+    pub renamed: bool,
     pub fails: &'static [&'static str],
     pub warns: &'static [&'static str],
 }
@@ -46,8 +49,16 @@ pub struct Case {
 fn keep(_: &mut Vec<Value>) {}
 fn nothing(_: &Fixture) {}
 
-const BASE: Case =
-    Case { name: "", prepare: keep, signed: true, verifier: Verifier::Signer, mutate: nothing, fails: &[], warns: &[] };
+const BASE: Case = Case {
+    name: "",
+    prepare: keep,
+    signed: true,
+    verifier: Verifier::Signer,
+    mutate: nothing,
+    renamed: false,
+    fails: &[],
+    warns: &[],
+};
 
 pub fn cases() -> Vec<Case> {
     vec![
@@ -206,6 +217,34 @@ pub fn cases() -> Vec<Case> {
             ..BASE
         },
         Case { name: "signed_seals_without_gpg", verifier: Verifier::NoGpg, fails: &["gpg_missing"], ..BASE },
+        Case { name: "a_renamed_session_directory", renamed: true, ..BASE },
+        Case {
+            name: "seals_removed_from_a_renamed_directory",
+            mutate: |f| {
+                for seal in f.local_seals() {
+                    std::fs::remove_file(seal).unwrap();
+                }
+            },
+            renamed: true,
+            fails: &["session_unknown"],
+            warns: &["no_seals"],
+            ..BASE
+        },
+        Case {
+            name: "unsigned_seals_naming_another_session",
+            mutate: |f| {
+                f.edit_lines(|lines| replace_in(&mut lines[2], b"answer 2", b"answer 7"));
+                for seal in f.local_seals() {
+                    std::fs::remove_file(seal).unwrap();
+                }
+                f.write_json_seal(4, "x");
+                f.write_json_seal(6, "x");
+            },
+            renamed: true,
+            fails: &["session_unknown"],
+            warns: &["seal_unsigned"],
+            ..BASE
+        },
     ]
 }
 
@@ -266,7 +305,7 @@ impl Fixture {
             Verifier::WithUntrustedKey => Some(keys.with_untrusted_key()),
             Verifier::NoGpg => None,
         };
-        let fixture = Fixture {
+        let mut fixture = Fixture {
             name: case.name,
             _root: root,
             session_dir,
@@ -294,6 +333,11 @@ impl Fixture {
             assert_eq!((outcome.signed, outcome.warning.as_deref()), (case.signed, None), "{}", case.name);
         }
         (case.mutate)(&fixture);
+        if case.renamed {
+            let renamed = fixture._root.path().join(RENAMED);
+            std::fs::rename(&fixture.session_dir, &renamed).unwrap();
+            fixture.session_dir = renamed;
+        }
         fixture
     }
 
@@ -341,6 +385,16 @@ impl Fixture {
 
     pub fn copy_of(&self, seal: &Path) -> PathBuf {
         self.copies_dir().join(seal.file_name().unwrap())
+    }
+
+    /// Writes an unsigned seal over the first `size` lines of the log as it is now, claiming `session_id`.
+    pub fn write_json_seal(&self, size: usize, session_id: &str) {
+        let bytes = std::fs::read(self.log()).unwrap();
+        let leaves: Vec<_> = bytes.split(|b| *b == b'\n').take(size).map(merkle::leaf_hash).collect();
+        let root = merkle::to_hex(&merkle::root(&leaves));
+        let payload = seal_payload(session_id, size as u64, &root, "2026-11-12T11:00:00.000Z", SealReason::Manual);
+        let name = format!("{size}_20261112T110000000Z.json");
+        std::fs::write(self.session_dir.join("seals").join(name), format!("{payload}\n")).unwrap();
     }
 
     /// Rewrites `log.jsonl` from its complete lines, split on `\n` only and each written back with `\n`.
