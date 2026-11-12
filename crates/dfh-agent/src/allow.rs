@@ -41,7 +41,7 @@ impl AllowFile {
     }
 
     pub fn load(&self) -> Result<Rules> {
-        let Some(text) = self.read()? else { return Ok(Rules::default()) };
+        let Some(text) = self.read_at(&self.inner.path)? else { return Ok(Rules::default()) };
         let doc = self.parse(&text)?;
         let path = &self.inner.path;
         let always = match doc.get("always") {
@@ -58,20 +58,24 @@ impl AllowFile {
         Ok(Rules { always, dir })
     }
 
-    /// Does nothing when the rule is already present. Two processes may call this at once.
+    /// Does nothing when the rule is already present. Two processes may call this at once. Leaves the file at mode
+    /// 0600. When the path is a symbolic link, the edit goes to the file it points to and the link stays a link.
     pub fn add(&self, scope: Scope, rule: Rule) -> Result<()> {
         let path = &self.inner.path;
         let io = |source| AllowError::io(path, source);
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(io)?;
+        let own_parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(own_parent).map_err(io)?;
+        // Directories are never created through a link: the target's parent must already exist.
+        let target = resolve_link(path).map_err(io)?;
+        let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
 
-        let mut lock_name = path.as_os_str().to_owned();
+        let mut lock_name = target.as_os_str().to_owned();
         lock_name.push(".lock");
         let lock =
             OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(lock_name).map_err(io)?;
         lock.lock().map_err(io)?; // released when `lock` drops
 
-        let text = self.read()?.unwrap_or_default();
+        let text = self.read_at(&target)?.unwrap_or_default();
         let mut doc = self.parse(&text)?;
         let (key, value) = match &rule {
             Rule::Program(name) => ("programs", name),
@@ -87,7 +91,7 @@ impl AllowFile {
             return Ok(());
         }
         array.push(value.as_str());
-        self.replace(parent, &doc.to_string())
+        self.replace(&target, parent, &doc.to_string())
     }
 
     fn scope_table<'d>(&self, doc: &'d mut DocumentMut, scope: Scope) -> Result<&'d mut Table> {
@@ -121,8 +125,8 @@ impl AllowFile {
         }
     }
 
-    fn read(&self) -> Result<Option<String>> {
-        match fs::read_to_string(&self.inner.path) {
+    fn read_at(&self, path: &Path) -> Result<Option<String>> {
+        match fs::read_to_string(path) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(AllowError::io(&self.inner.path, e)),
@@ -137,24 +141,57 @@ impl AllowFile {
         })
     }
 
-    /// Temporary file in the same directory, fsync, rename, then fsync of the directory.
-    fn replace(&self, parent: &Path, text: &str) -> Result<()> {
-        let path = &self.inner.path;
-        let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
-        tmp_name.push(format!(".{}.tmp", std::process::id()));
-        let tmp = parent.join(tmp_name);
-        let write = || -> std::io::Result<()> {
-            let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    /// Temporary file beside `target`, fsync, rename, then fsync of the directory.
+    fn replace(&self, target: &Path, parent: &Path, text: &str) -> Result<()> {
+        let io = |source| AllowError::io(&self.inner.path, source);
+        let name = target.file_name().unwrap_or_default().to_owned();
+        // create_new: a stale temp file is never reused, so its mode cannot leak into the result.
+        let (mut file, tmp) = (0u32..)
+            .find_map(|attempt| {
+                let mut tmp_name = name.clone();
+                tmp_name.push(format!(".{}.{attempt}.tmp", std::process::id()));
+                let tmp = parent.join(tmp_name);
+                match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
+                    Ok(file) => Some(Ok((file, tmp))),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
+                }
+            })
+            .unwrap_or_else(unreachable_attempts)
+            .map_err(io)?;
+        let mut write = || -> std::io::Result<()> {
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
-            fs::rename(&tmp, path)?;
+            fs::rename(&tmp, target)?;
             File::open(parent)?.sync_all()
         };
         write().map_err(|source| {
             let _ = fs::remove_file(&tmp);
-            AllowError::io(path, source)
+            io(source)
         })
     }
+}
+
+fn unreachable_attempts() -> std::io::Result<(File, PathBuf)> {
+    Err(std::io::Error::other("no free temporary file name"))
+}
+
+/// Follows symbolic links to the final path, which need not exist (a dangling link names its target).
+fn resolve_link(path: &Path) -> std::io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let next = fs::read_link(&current)?;
+                current = match current.parent() {
+                    Some(dir) => dir.join(next),
+                    None => next,
+                };
+            }
+            _ => return Ok(current),
+        }
+    }
+    Err(std::io::Error::other("too many levels of symbolic links"))
 }
 
 struct AllowError;
@@ -331,5 +368,53 @@ mod tests {
         assert!(message.contains("always.programs"), "{message}");
         fs::write(&path, "note = 1\n[other]\nx = 2\n[always]\ncolour = \"red\"\nhosts = [\"a\"]\n").unwrap();
         assert_eq!(file.load().unwrap().always.hosts, strings(&["a"]));
+    }
+
+    #[test]
+    fn adding_through_a_symbolic_link_edits_the_target_and_keeps_the_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("allow.toml");
+        fs::write(&target, "# dotfiles\n[always]\nprograms = [\"yara\"]\n").unwrap();
+        let link = tmp.path().join("allow.toml");
+        symlink(&target, &link).unwrap();
+        AllowFile::open(&link, tmp.path()).add(Scope::Always, Rule::Program("vol".into())).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "# dotfiles\n[always]\nprograms = [\"yara\", \"vol\"]\n");
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        let leftovers = fs::read_dir(tmp.path()).unwrap().count();
+        assert_eq!(leftovers, 1, "no lock or temp file beside the link");
+    }
+
+    #[test]
+    fn a_dangling_link_gets_its_target_created_but_no_directories_through_the_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("allow.toml");
+        let target = elsewhere.path().join("allow.toml");
+        symlink(&target, &link).unwrap();
+        let file = AllowFile::open(&link, tmp.path());
+        file.add(Scope::Always, Rule::Host("a.example".into())).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(file.load().unwrap().always.hosts, strings(&["a.example"]));
+
+        let missing = elsewhere.path().join("nope").join("allow.toml");
+        let link2 = tmp.path().join("second.toml");
+        symlink(&missing, &link2).unwrap();
+        assert!(AllowFile::open(&link2, tmp.path()).add(Scope::Always, Rule::Host("b".into())).is_err());
+        assert!(!elsewhere.path().join("nope").exists());
+    }
+
+    #[test]
+    fn a_stale_temporary_file_is_not_reused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("allow.toml");
+        let stale = tmp.path().join(format!("allow.toml.{}.0.tmp", std::process::id()));
+        fs::write(&stale, "stale").unwrap();
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o666)).unwrap();
+        AllowFile::open(&path, tmp.path()).add(Scope::Always, Rule::Program("yara".into())).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&stale).unwrap(), "stale");
     }
 }
