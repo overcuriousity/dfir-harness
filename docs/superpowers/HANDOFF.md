@@ -8,11 +8,16 @@ Written 2026-11-12 at the end of the stage-2 session (branch `claude/vigilant-fe
   `plans/2026-11-12-stage-2-sandbox-policy.md` built, each with a task review and fix rounds; CI green on all 9 jobs at
   `144ddc8` (run 43293974459), including the unprivileged and cgroup v2 steps.
 - The final whole-branch review found one Critical and five Important issues. They are written up, with binding
-  rulings F1-F14, in `plans/2026-11-12-stage-2-final-findings.md`. A fix wave for them was started at the end of the
-  session. **Check `git log` after `144ddc8`**: commits whose subjects name these fixes are that wave. Whatever of
-  F1-F14 is not in git is the first work of the next session. The most serious, C1/F1: a tool call can rename a
-  directory above a `--ro` path or a masked harness file between calls, and the next call binds what was planted at
-  the old path (verified: planted `allow.toml` granting python3; forged evidence returned as the read-only input).
+  rulings F1-F14, in `plans/2026-11-12-stage-2-final-findings.md`. All fourteen were fixed in one wave (`a3f1318`,
+  `215de25`, `5dd1e52`, `b3cdab9`), each with a regression test; CI green on all 9 jobs (run 43304501520). The
+  scoped re-review of that wave did **not** run: it is the first work of the next session. Residuals the fix
+  implementer named:
+  - F3: run-tool leaves an empty, closed session behind when it refuses a working directory.
+  - F4: programs run and are logged at their real path, so existing `allow.toml` path rules written for a link stop
+    matching and ask again; `./script` in the working directory is refused before the worker (`sh ./script` works).
+  - F1: `allow.toml` is checked by kind only (every append replaces it). Below the full level a call can still rename
+    a file over it, or plant a `config.toml` that persists into the next session; the next call is refused instead.
+  - F11: a model or key file that is missing at start is not hidden.
 - Proof results (spec 15): all intended routes, no fallback. See the plan's *Proof results* table.
 - Stage 3 plan: `plans/2026-11-12-stage-3-first-agent.md`. Its task 1 checks `interfaces.md` against the code; I3, I4,
   I6 and I8 were amended during stage 2 (see "Interface changes" below).
