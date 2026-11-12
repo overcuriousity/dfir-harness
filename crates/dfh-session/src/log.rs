@@ -1,0 +1,296 @@
+use crate::canonical::{compact_utc, utc_now};
+use crate::entry::{Entry, EntryType, TreeHead};
+use crate::merkle::{self, MerkleAccumulator};
+use crate::paths::workdir_key;
+use crate::{FORMAT, Hash, Result, SessionError};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const LOG: &str = "log.jsonl";
+
+fn io(path: &Path) -> impl FnOnce(std::io::Error) -> SessionError + '_ {
+    move |source| SessionError::Io { path: path.to_path_buf(), source }
+}
+
+#[derive(Debug)]
+pub struct Session {
+    id: String,
+    dir: PathBuf,
+    file: File,
+    entries: Vec<Entry>,
+    index: HashMap<String, usize>,
+    accumulator: MerkleAccumulator,
+    leaf: Option<String>,
+    started: Instant,
+}
+
+impl Session {
+    pub fn create(sessions_root: &Path, workdir: &Path, data: Value) -> Result<Session> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let name = format!("{}_{id}", compact_utc(&utc_now()));
+        let parent = sessions_root.join(workdir_key(workdir));
+        let dir = parent.join(name);
+        std::fs::create_dir_all(&parent).map_err(io(&parent))?;
+        make_private_dir(&dir)?;
+        for sub in ["blobs", "seals"] {
+            let path = dir.join(sub);
+            std::fs::create_dir(&path).map_err(io(&path))?;
+        }
+        let log_path = dir.join(LOG);
+        let file =
+            OpenOptions::new().read(true).append(true).create_new(true).open(&log_path).map_err(io(&log_path))?;
+        lock(&file, &dir)?;
+        File::open(&dir).and_then(|handle| handle.sync_all()).map_err(io(&dir))?;
+        let mut session = Session::new(id, dir, file, Vec::new());
+        session.append(EntryType::Session, data)?;
+        Ok(session)
+    }
+
+    pub fn attach(session_dir: &Path, data: Value) -> Result<Session> {
+        let log_path = session_dir.join(LOG);
+        let file = OpenOptions::new().read(true).append(true).open(&log_path).map_err(io(&log_path))?;
+        lock(&file, session_dir)?;
+        let mut bytes = Vec::new();
+        (&file).read_to_end(&mut bytes).map_err(io(&log_path))?;
+        let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |pos| pos + 1);
+        let fragment = bytes.split_off(complete);
+        let stored = parse_lines(&bytes, &log_path)?;
+        let fragment_info = if fragment.is_empty() {
+            None
+        } else {
+            let sha = hex::encode(Sha256::digest(&fragment));
+            let dir = session_dir.join("fragments");
+            std::fs::create_dir_all(&dir).map_err(io(&dir))?;
+            let target = dir.join(&sha);
+            std::fs::write(&target, &fragment).map_err(io(&target))?;
+            File::open(&target).and_then(|f| f.sync_all()).map_err(io(&target))?;
+            file.set_len(complete as u64).map_err(io(&log_path))?;
+            file.sync_all().map_err(io(&log_path))?;
+            Some((fragment.len(), sha))
+        };
+        let id = session_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.split_once('_'))
+            .map(|(_, id)| id.to_string())
+            .ok_or_else(|| SessionError::Malformed(format!("{} is not a session directory", session_dir.display())))?;
+        let mut session = Session::new(id, session_dir.to_path_buf(), file, stored);
+        if let Some((size, sha256)) = fragment_info {
+            session.append(EntryType::Recovered, json!({"size": size, "sha256": sha256}))?;
+        }
+        session.append(EntryType::Resume, data)?;
+        Ok(session)
+    }
+
+    fn new(id: String, dir: PathBuf, file: File, stored: Vec<(Entry, Hash)>) -> Session {
+        let mut accumulator = MerkleAccumulator::new();
+        let mut index = HashMap::new();
+        for (position, (entry, leaf)) in stored.iter().enumerate() {
+            accumulator.add(*leaf);
+            index.insert(entry.id.clone(), position);
+        }
+        let entries: Vec<Entry> = stored.into_iter().map(|(entry, _)| entry).collect();
+        let leaf = entries.last().map(|entry| entry.id.clone());
+        Session { id, dir, file, entries, index, accumulator, leaf, started: Instant::now() }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn leaf(&self) -> Option<&str> {
+        self.leaf.as_deref()
+    }
+
+    pub fn set_leaf(&mut self, id: &str) -> Result<()> {
+        if !self.index.contains_key(id) {
+            return Err(SessionError::NotFound(id.to_string()));
+        }
+        self.leaf = Some(id.to_string());
+        Ok(())
+    }
+
+    pub fn append(&mut self, ty: EntryType, data: Value) -> Result<Entry> {
+        let mut id = new_id();
+        while self.index.contains_key(&id) {
+            id = new_id();
+        }
+        let entry = Entry {
+            v: FORMAT,
+            seq: self.entries.len() as u64,
+            id,
+            parent: self.leaf.clone(),
+            t: utc_now(),
+            mono_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ty,
+            data,
+        };
+        let line = entry.to_line();
+        let mut record = line.clone().into_bytes();
+        record.push(b'\n');
+        let path = self.dir.join(LOG);
+        self.file.write_all(&record).map_err(io(&path))?;
+        self.file.sync_data().map_err(io(&path))?;
+        self.accumulator.add(merkle::leaf_hash(line.as_bytes()));
+        self.index.insert(entry.id.clone(), self.entries.len());
+        self.leaf = Some(entry.id.clone());
+        self.entries.push(entry.clone());
+        Ok(entry)
+    }
+
+    /// The path from the first entry to the current leaf.
+    pub fn branch(&self) -> Vec<&Entry> {
+        let mut path = Vec::new();
+        let mut next = self.leaf.as_deref();
+        while let Some(entry) = next.and_then(|id| self.index.get(id)).map(|&at| &self.entries[at]) {
+            path.push(entry);
+            next = entry.parent.as_deref();
+        }
+        path.reverse();
+        path
+    }
+
+    pub fn head(&self) -> TreeHead {
+        TreeHead { size: self.accumulator.size as u64, root: self.accumulator.root() }
+    }
+
+    pub fn close(mut self) -> Result<()> {
+        self.append(EntryType::Close, json!({}))?;
+        Ok(())
+    }
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
+}
+
+fn lock(file: &File, dir: &Path) -> Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(SessionError::Locked(dir.to_path_buf())),
+        Err(TryLockError::Error(source)) => Err(SessionError::Io { path: dir.join(LOG), source }),
+    }
+}
+
+fn make_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(io(dir))
+}
+
+fn parse_lines(complete: &[u8], path: &Path) -> Result<Vec<(Entry, Hash)>> {
+    let text = std::str::from_utf8(complete)
+        .map_err(|error| SessionError::Malformed(format!("{} is not UTF-8: {error}", path.display())))?;
+    text.lines()
+        .enumerate()
+        .map(|(number, line)| {
+            let entry = Entry::from_line(line)
+                .map_err(|error| SessionError::Malformed(format!("{} line {}: {error}", path.display(), number + 1)))?;
+            Ok((entry, merkle::leaf_hash(line.as_bytes())))
+        })
+        .collect()
+}
+
+/// Reads a session's entries without locking or writing; an unterminated last line is ignored.
+pub fn read_entries(session_dir: &Path) -> Result<Vec<Entry>> {
+    let path = session_dir.join(LOG);
+    let bytes = std::fs::read(&path).map_err(io(&path))?;
+    let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |pos| pos + 1);
+    Ok(parse_lines(&bytes[..complete], &path)?.into_iter().map(|(entry, _)| entry).collect())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionInfo {
+    pub id: String,
+    pub dir: PathBuf,
+    pub created_utc: String,
+    pub workdir: String,
+    pub entries: u64,
+    pub first_prompt: Option<String>,
+}
+
+fn subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = read.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    found.sort();
+    found
+}
+
+fn session_dirs(sessions_root: &Path, workdir: Option<&Path>) -> Vec<PathBuf> {
+    let keys = match workdir {
+        Some(workdir) => vec![sessions_root.join(workdir_key(workdir))],
+        None => subdirs(sessions_root),
+    };
+    keys.iter().flat_map(|key| subdirs(key)).filter(|dir| dir.join(LOG).is_file()).collect()
+}
+
+fn id_of(dir: &Path) -> Option<String> {
+    dir.file_name()?.to_str()?.split_once('_').map(|(_, id)| id.to_string())
+}
+
+pub fn list_sessions(sessions_root: &Path, workdir: Option<&Path>) -> Result<Vec<SessionInfo>> {
+    let mut sessions = Vec::new();
+    for dir in session_dirs(sessions_root, workdir) {
+        let Some(id) = id_of(&dir) else { continue };
+        let entries = read_entries(&dir)?;
+        let first_prompt = entries
+            .iter()
+            .filter(|entry| entry.ty == EntryType::Message && entry.data["role"] == "user")
+            .find_map(|entry| entry.data["content"][0]["text"].as_str().map(str::to_string));
+        sessions.push(SessionInfo {
+            id,
+            created_utc: entries.first().map(|entry| entry.t.clone()).unwrap_or_default(),
+            workdir: dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            entries: entries.len() as u64,
+            first_prompt,
+            dir,
+        });
+    }
+    sessions.sort_by(|a, b| b.created_utc.cmp(&a.created_utc).then_with(|| b.dir.cmp(&a.dir)));
+    Ok(sessions)
+}
+
+/// A session directory or export folder given as a path, else a unique id prefix under `sessions_root`.
+pub fn resolve_session(sessions_root: &Path, arg: &str) -> Result<PathBuf> {
+    let as_path = Path::new(arg);
+    if as_path.join(LOG).is_file() {
+        return Ok(as_path.to_path_buf());
+    }
+    if as_path.join("session").join(LOG).is_file() {
+        return Ok(as_path.join("session"));
+    }
+    let matches: Vec<PathBuf> = if arg.is_empty() {
+        Vec::new()
+    } else {
+        session_dirs(sessions_root, None)
+            .into_iter()
+            .filter(|dir| id_of(dir).is_some_and(|id| id.starts_with(arg)))
+            .collect()
+    };
+    match matches.as_slice() {
+        [] => Err(SessionError::NotFound(arg.to_string())),
+        [one] => Ok(one.clone()),
+        many => {
+            let ids: Vec<String> = many.iter().filter_map(|dir| id_of(dir)).collect();
+            Err(SessionError::Ambiguous(format!("{arg} ({})", ids.join(", "))))
+        }
+    }
+}
