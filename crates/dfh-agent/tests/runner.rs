@@ -182,8 +182,10 @@ async fn a_built_in_program_runs_without_a_question_and_is_logged() {
     let call = case.only(EntryType::ToolCall);
     assert_eq!((call["call"].as_str(), call["tool"].as_str()), (Some("t1"), Some("exec")));
     assert_eq!(call["arguments"]["argv"], json!(["cat", "note.txt"]));
-    assert_eq!(call["program"]["path"], "/usr/bin/cat");
-    assert_eq!(call["program"]["sha256"], sha256_of(Path::new("/usr/bin/cat")));
+    // The real file: on some systems /usr/bin/cat is a link into a multi-call binary, which goes by argv[0].
+    let cat = Path::new("/usr/bin/cat").canonicalize().unwrap();
+    assert_eq!(call["program"]["path"], cat.to_str().unwrap());
+    assert_eq!(call["program"]["sha256"], sha256_of(&cat));
     assert_eq!(call["policy"], json!({"outcome": "allow", "by": "builtin", "reason": null}));
     assert_eq!(call["network"], false);
     assert_eq!(call["limits"], json!({"memory_mb": 4096, "pids": 256, "timeout_s": 600}));

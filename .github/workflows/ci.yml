@@ -78,6 +78,7 @@ jobs:
             "an_input_the_user_cannot_reach_fails_the_call_instead_of_falling_back: root"
             "a_nested_mount_keeps_its_access_time_flags_and_turns_read_only: root"
             "a_read_only_input_cannot_be_written_through_a_nested_mount: root"
+            "an_allow_file_and_lock_the_user_cannot_write_do_not_stop_the_harness: root"
             "without_user_namespaces_on_this_kernel_the_call_falls_back_by_itself: a kernel that refuses user namespaces"
             "a_call_group_limits_memory_and_processes: delegated cgroup v2"
             "a_process_in_the_group_that_allocates_past_the_limit_is_killed: delegated cgroup v2"
