@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
     runs-on: ubuntu-latest
@@ -71,20 +71,22 @@ jobs:
           sysctl kernel.apparmor_restrict_unprivileged_userns || true
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           cargo test --workspace --locked -- --nocapture 2>&1 | tee full.log
+          # name: the start of its expected reason. A skip line can follow libtest's unfinished `test X ... `
+          # on the same line, so the lines are found anywhere, not only at a line start.
           allowed=(
-            a_kernel_that_refuses_a_fresh_proc_gets_the_hosts_read_only_and_says_so
-            an_input_the_user_cannot_reach_fails_the_call_instead_of_falling_back
-            a_nested_mount_keeps_its_access_time_flags_and_turns_read_only
-            a_read_only_input_cannot_be_written_through_a_nested_mount
-            without_user_namespaces_on_this_kernel_the_call_falls_back_by_itself
-            a_call_group_limits_memory_and_processes
-            a_process_in_the_group_that_allocates_past_the_limit_is_killed
-            killing_the_group_kills_every_process_in_it
-            the_group_directory_is_removed_when_the_call_ends
-            a_call_in_a_call_group_runs_inside_it_without_the_memory_rlimit
+            "a_kernel_that_refuses_a_fresh_proc_gets_the_hosts_read_only_and_says_so: root"
+            "an_input_the_user_cannot_reach_fails_the_call_instead_of_falling_back: root"
+            "a_nested_mount_keeps_its_access_time_flags_and_turns_read_only: root"
+            "a_read_only_input_cannot_be_written_through_a_nested_mount: root"
+            "without_user_namespaces_on_this_kernel_the_call_falls_back_by_itself: a kernel that refuses user namespaces"
+            "a_call_group_limits_memory_and_processes: delegated cgroup v2"
+            "a_process_in_the_group_that_allocates_past_the_limit_is_killed: delegated cgroup v2"
+            "killing_the_group_kills_every_process_in_it: delegated cgroup v2"
+            "the_group_directory_is_removed_when_the_call_ends: delegated cgroup v2"
+            "a_call_in_a_call_group_runs_inside_it_without_the_memory_rlimit: delegated cgroup v2"
           )
-          pattern="^SKIPPED ($(IFS='|'; echo "${allowed[*]}")): "
-          if grep -E '^SKIPPED ' full.log | grep -vE "$pattern"; then
+          pattern="^SKIPPED ($(IFS='|'; echo "${allowed[*]}"))"
+          if grep -oE 'SKIPPED [A-Za-z0-9_]+: .*' full.log | grep -vE "$pattern"; then
             echo "The tests above were skipped although user namespaces are allowed."
             exit 1
           fi
@@ -98,7 +100,7 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$uid"
           bin=$(cargo test --locked -p dfh-sandbox --test cgroup --no-run --message-format=json | jq -r 'select(.target.name == "cgroup" and .executable) | .executable')
           systemd-run --user --scope -p Delegate=yes -- "$bin" --nocapture 2>&1 | tee cgroup.log
-          ! grep -E '^SKIPPED .*: delegated cgroup v2' cgroup.log
+          ! grep -oE 'SKIPPED [A-Za-z0-9_]+: delegated cgroup v2' cgroup.log
 
   build-musl:
     runs-on: ubuntu-latest
