@@ -352,6 +352,7 @@ fn the_probe_prints_the_layers_this_machine_offers() {
     let applied: Applied = serde_json::from_slice(&out.stdout).unwrap();
     let summary = applied.summary();
     assert!(summary == "full" || summary.starts_with("degraded: "), "{summary}");
+    eprintln!("the_probe_prints_the_layers_this_machine_offers: {summary} (landlock {:?})", applied.landlock_abi);
     assert_eq!(applied.userns, userns_available(), "{applied:?}");
     if applied.userns && landlock_enforced() {
         assert_eq!(summary, "full", "{applied:?}");
