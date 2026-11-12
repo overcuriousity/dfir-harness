@@ -8,7 +8,7 @@ use nix::sys::signal::Signal;
 use nix::unistd::{Gid, Uid, getegid, geteuid, getppid};
 
 use super::init::namespaced;
-use super::{failed, next_stage, nothing_applied, relay_report, write_report};
+use super::{failed, next_stage, nothing_applied, relay_report, settle, write_report};
 use crate::error::{Result, SandboxError, io, sys};
 use crate::protocol::WorkerReport;
 
@@ -54,16 +54,16 @@ fn create_namespaces(launcher: &str) -> Result<(Uid, Gid)> {
     Ok((uid, gid))
 }
 
-/// Init reads the request from the stdin it inherits from this stage.
+/// Init reads the request from the stdin it inherits from this stage. Its lines go to the launcher as they arrive.
 fn start_init(uid: Uid, gid: Gid) -> WorkerReport {
     let run = || -> Result<WorkerReport> {
         let mut child = next_stage(&["init", &uid.to_string(), &gid.to_string()])
             .stdin(Stdio::inherit())
             .spawn()
             .map_err(io("start init in the new PID namespace"))?;
-        let report = relay_report(&mut child)?;
+        let report = relay_report(&mut child, true)?;
         let status = child.wait().map_err(io("wait for init"))?;
-        report.ok_or(SandboxError::NoReport { stage: "init", status })
+        Ok(settle(report, status, "init", namespaced()))
     };
     run().unwrap_or_else(|error| failed(namespaced(), &error))
 }

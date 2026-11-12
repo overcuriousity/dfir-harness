@@ -3,9 +3,11 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::os::unix::net::UnixListener;
 use std::path::Component;
 
 use common::{SYSTEM_PATHS, host_python3, run, sandbox_dirs, skip, userns_available};
+use dfh_sandbox::{CallKind, NetworkRoute};
 
 /// Binds 127.0.0.1, connects to itself, sends one byte and prints what arrives.
 const LOOPBACK_SCRIPT: &str = "import socket\n\
@@ -72,7 +74,15 @@ fn loopback_is_up_inside_the_network_namespace() {
         return skip(NAME, "user namespaces");
     }
     let Some(python3) = host_python3() else { return skip(NAME, "python3") };
-    assert_eq!(output(&[python3.to_str().unwrap(), "-c", LOOPBACK_SCRIPT]), "x\n");
+    // A network call: an analysis call may open no internet socket at all.
+    let dirs = sandbox_dirs();
+    let socket = dirs.root.path().canonicalize().unwrap().join("proxy.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let mut request = dirs.exec(&[python3.to_str().unwrap(), "-c", LOOPBACK_SCRIPT]);
+    request.call = CallKind::Network(NetworkRoute { proxy_socket: socket, port: 3128 });
+    let (out, report) = run(&request);
+    assert_eq!((report.exit, &report.error), (Some(0), &None), "{}", String::from_utf8_lossy(&out));
+    assert_eq!(String::from_utf8(out).unwrap(), "x\n");
 }
 
 #[test]

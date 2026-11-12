@@ -26,6 +26,16 @@ pub enum SandboxError {
     NotAPlainPath(std::path::PathBuf),
     #[error("The sandbox could not find the mount it made on {}, so it cannot set its flags.", .0.display())]
     MountMissing(std::path::PathBuf),
+    #[error("The sandbox could not build its system-call filter ({0}).")]
+    Seccomp(#[from] seccompiler::Error),
+    #[error("The sandbox could not restrict the file system with Landlock ({0}).")]
+    Landlock(#[from] landlock::RulesetError),
+    #[error("The sandbox could not open a path for its Landlock rules ({0}).")]
+    LandlockPath(#[from] landlock::PathFdError),
+    #[error(
+        "The sandbox could not empty the capability bounding set (CapBnd {0} remains); this kernel knows capabilities that this build cannot drop."
+    )]
+    BoundingSet(String),
     #[error("The sandbox's {stage} ended without a report ({status}).")]
     NoReport { stage: &'static str, status: std::process::ExitStatus },
 }

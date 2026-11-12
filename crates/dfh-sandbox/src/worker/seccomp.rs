@@ -1,0 +1,181 @@
+//! The system-call deny list (spec 5.4).
+//!
+//! Two filters, since a seccompiler filter has one action for every match: `clone3` answers `ENOSYS`, so that libc
+//! falls back to `clone`, whose flags a filter can read; everything else on the list answers `EPERM`. Each filter
+//! first checks the architecture and kills a process of any other one, which is what stops 32-bit system calls.
+
+use std::collections::BTreeMap;
+
+use libc::c_long;
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule, TargetArch,
+};
+
+use crate::error::Result;
+use crate::protocol::CallKind;
+
+/// Always denied, whatever the arguments.
+const DENIED: [c_long; 39] = [
+    libc::SYS_ptrace,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_bpf,
+    libc::SYS_perf_event_open,
+    libc::SYS_mount,
+    libc::SYS_umount2,
+    libc::SYS_move_mount,
+    libc::SYS_open_tree,
+    libc::SYS_fsopen,
+    libc::SYS_fsmount,
+    libc::SYS_fsconfig,
+    libc::SYS_fspick,
+    libc::SYS_mount_setattr,
+    libc::SYS_pivot_root,
+    libc::SYS_chroot,
+    libc::SYS_setns,
+    libc::SYS_unshare,
+    libc::SYS_keyctl,
+    libc::SYS_add_key,
+    libc::SYS_request_key,
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
+    libc::SYS_kexec_load,
+    libc::SYS_kexec_file_load,
+    libc::SYS_reboot,
+    libc::SYS_swapon,
+    libc::SYS_swapoff,
+    libc::SYS_settimeofday,
+    libc::SYS_clock_settime,
+    libc::SYS_clock_adjtime,
+    libc::SYS_adjtimex,
+    libc::SYS_userfaultfd,
+    libc::SYS_io_uring_setup,
+    libc::SYS_io_uring_enter,
+    libc::SYS_io_uring_register,
+    libc::SYS_open_by_handle_at,
+    libc::SYS_personality,
+];
+
+const NAMESPACE_FLAGS: [c_long; 8] = [
+    libc::CLONE_NEWNS as c_long,
+    libc::CLONE_NEWUTS as c_long,
+    libc::CLONE_NEWIPC as c_long,
+    libc::CLONE_NEWUSER as c_long,
+    libc::CLONE_NEWPID as c_long,
+    libc::CLONE_NEWNET as c_long,
+    libc::CLONE_NEWCGROUP as c_long,
+    libc::CLONE_NEWTIME as c_long,
+];
+
+/// On x86_64 the kernel also dispatches x32 system calls, numbered with this bit. A kernel built without the x32
+/// ABI answers `ENOSYS` to them, but the filter sees the number before that and denies them all the same.
+#[cfg(target_arch = "x86_64")]
+const X32_BIT: c_long = 0x4000_0000;
+/// The x32 numbers, before the bit, of `ptrace`, `kexec_load`, `process_vm_readv` and `process_vm_writev`, which differ from x86_64's.
+#[cfg(target_arch = "x86_64")]
+const X32_ONLY: [c_long; 4] = [521, 528, 539, 540];
+
+const SIGSYS: i32 = libc::SIGSYS;
+const KILLED: &str = "killed by the system-call filter";
+const KILLED_32_BIT: &str = "killed by the system-call filter; 32-bit programs are not supported";
+
+type Rules = BTreeMap<i64, Vec<SeccompRule>>;
+
+/// Installs both filters on the calling thread; `no_new_privs` must be set first. Every process started from it
+/// afterwards inherits them.
+pub(crate) fn apply_seccomp(call: &CallKind) -> Result<()> {
+    let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(seccompiler::Error::from)?;
+    let enosys = with_x32(BTreeMap::from([(libc::SYS_clone3, vec![])]));
+    let eperm = with_x32(denied(call)?);
+    for (rules, errno) in [(enosys, libc::ENOSYS), (eperm, libc::EPERM)] {
+        let action = SeccompAction::Errno(errno.unsigned_abs());
+        let filter = SeccompFilter::new(rules, SeccompAction::Allow, action, arch).map_err(seccompiler::Error::from)?;
+        let program = BpfProgram::try_from(filter).map_err(seccompiler::Error::from)?;
+        seccompiler::apply_filter(&program)?;
+    }
+    Ok(())
+}
+
+/// The `EPERM` rules: the deny list, `clone` with a namespace flag, and in an analysis call every socket that is
+/// not a Unix socket.
+fn denied(call: &CallKind) -> Result<Rules> {
+    let mut rules: Rules = DENIED.iter().map(|&nr| (nr, vec![])).collect();
+    let clone = NAMESPACE_FLAGS
+        .iter()
+        .map(|&flag| rule(0, SeccompCmpOp::MaskedEq(flag.unsigned_abs()), flag.unsigned_abs()))
+        .collect::<Result<Vec<_>>>()?;
+    rules.insert(libc::SYS_clone, clone);
+    #[cfg(target_arch = "x86_64")]
+    rules.extend(X32_ONLY.iter().map(|nr| (nr | X32_BIT, vec![])));
+    if *call == CallKind::Analysis {
+        let not_unix = libc::AF_UNIX.unsigned_abs().into();
+        rules.insert(libc::SYS_socket, vec![rule(0, SeccompCmpOp::Ne, not_unix)?]);
+        rules.insert(libc::SYS_socketpair, vec![rule(0, SeccompCmpOp::Ne, not_unix)?]);
+    }
+    Ok(rules)
+}
+
+/// A rule of one condition on a 32-bit argument: flags and address families fit in one.
+fn rule(arg: u8, op: SeccompCmpOp, value: u64) -> Result<SeccompRule> {
+    let condition = SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value).map_err(seccompiler::Error::from)?;
+    Ok(SeccompRule::new(vec![condition]).map_err(seccompiler::Error::from)?)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn with_x32(mut rules: Rules) -> Rules {
+    let x32: Vec<(i64, Vec<SeccompRule>)> = rules.iter().map(|(nr, rules)| (nr | X32_BIT, rules.clone())).collect();
+    rules.extend(x32);
+    rules
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn with_x32(rules: Rules) -> Rules {
+    rules
+}
+
+/// The message for a program that `signal` ended, when that was the filter's kill; `program_head` is the start of
+/// the program's file, whose ELF class byte says whether it was a 32-bit program.
+pub(crate) fn filter_kill_message(signal: i32, program_head: &[u8]) -> Option<String> {
+    if signal != SIGSYS {
+        return None;
+    }
+    let elf32 = program_head.len() >= 5 && program_head.starts_with(b"\x7fELF") && program_head[4] == 1;
+    Some(if elf32 { KILLED_32_BIT } else { KILLED }.to_owned())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_killed_by_sigsys_whose_file_is_a_32_bit_elf_gets_the_plain_message() {
+        assert_eq!(filter_kill_message(31, b"\x7fELF\x01\x01\x01"), Some(KILLED_32_BIT.to_owned()));
+        assert_eq!(filter_kill_message(31, b"\x7fELF\x02\x01\x01"), Some(KILLED.to_owned()));
+        assert_eq!(filter_kill_message(31, b"#!/bi"), Some(KILLED.to_owned()));
+        assert_eq!(filter_kill_message(31, b""), Some(KILLED.to_owned()));
+        assert_eq!(filter_kill_message(9, b"\x7fELF\x01"), None);
+    }
+
+    #[test]
+    fn every_denied_number_is_entered_again_with_the_x32_bit() {
+        let rules = with_x32(denied(&CallKind::Analysis).unwrap());
+        if cfg!(target_arch = "x86_64") {
+            for nr in DENIED.iter().chain(&[libc::SYS_clone, libc::SYS_socket, libc::SYS_socketpair]) {
+                assert!(rules.contains_key(&(nr | 0x4000_0000)), "{nr}");
+            }
+            for nr in [521, 528, 539, 540] {
+                assert!(rules.contains_key(&(nr | 0x4000_0000)), "{nr}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_network_call_keeps_its_internet_sockets() {
+        let route = crate::protocol::NetworkRoute { proxy_socket: "/p.sock".into(), port: 3128 };
+        let rules = denied(&CallKind::Network(route)).unwrap();
+        assert!(!rules.contains_key(&libc::SYS_socket));
+        assert!(rules.contains_key(&libc::SYS_clone));
+    }
+}

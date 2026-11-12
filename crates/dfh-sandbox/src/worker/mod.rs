@@ -2,20 +2,25 @@
 //!
 //! The request travels on stdin from the launcher through the namespace stage to init. The program's output goes
 //! straight to the launcher's stdout. Each stage's stderr is a pipe to its parent, and its last line is the
-//! stage's [`WorkerReport`]; a parent passes the earlier lines on and writes the report again as its own last line.
+//! stage's [`WorkerReport`]. A stage passes every line on as it arrives, reports included, so that the launcher
+//! still has init's report from just before the program started when it has to kill the namespace stage; the
+//! launcher keeps the reports back and writes one of its own as the last line.
 
 mod init;
+mod landlock;
 mod launcher;
+mod limits;
 mod mounts;
 mod namespaces;
 mod netlink;
+mod seccomp;
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 
 use crate::error::{Result, SandboxError, io};
 use crate::protocol::{Applied, WorkerReport, WorkerRequest};
@@ -96,24 +101,47 @@ fn write_report(report: &WorkerReport) -> ExitCode {
     }
 }
 
-/// Reads the child's stderr to its end, passes every line but the last on to this stage's stderr, and returns
-/// the report on the last line, or `None` when there is none.
-fn relay_report(child: &mut Child) -> Result<Option<WorkerReport>> {
-    let mut text = Vec::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        stderr.read_to_end(&mut text).map_err(io("read the report of the next stage"))?;
+/// Reads the child's stderr to its end, passes each line on to this stage's stderr as it arrives, and returns the
+/// last report among them, or `None` when there is none. With `pass_reports` false, report lines are kept back.
+fn relay_report(child: &mut Child, pass_reports: bool) -> Result<Option<WorkerReport>> {
+    let Some(stderr) = child.stderr.take() else { return Ok(None) };
+    let mut reader = BufReader::new(stderr);
+    let mut latest = None;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(io("read the report of the next stage"))? == 0 {
+            return Ok(latest);
+        }
+        let text = line.strip_suffix(b"\n").unwrap_or(&line);
+        let report = serde_json::from_slice::<WorkerReport>(text).ok();
+        if pass_reports || report.is_none() {
+            // Diagnostics only: a stderr that cannot be written loses nothing the harness needs.
+            let mut stderr = io::stderr().lock();
+            let _ = stderr.write_all(text).and_then(|()| stderr.write_all(b"\n"));
+        }
+        latest = report.or(latest);
     }
-    let body = text.strip_suffix(b"\n").unwrap_or(&text);
-    let split = body.iter().rposition(|&byte| byte == b'\n').map_or(0, |newline| newline + 1);
-    let (earlier, last) = body.split_at(split);
-    let report = serde_json::from_slice(last).ok();
-    // Diagnostics only: a stderr that cannot be written loses nothing the harness needs.
-    let mut stderr = io::stderr().lock();
-    let _ = stderr.write_all(earlier);
-    if report.is_none() && !last.is_empty() {
-        let _ = stderr.write_all(last).and_then(|()| stderr.write_all(b"\n"));
+}
+
+/// The report of a stage that ended with `status`, from the last report it passed on. A stage that did not exit 0
+/// ended before writing its own, so the last one is from earlier (init's, from before the program started), and
+/// its error says what happened.
+fn settle(report: Option<WorkerReport>, status: ExitStatus, stage: &'static str, fallback: Applied) -> WorkerReport {
+    let ended = SandboxError::NoReport { stage, status };
+    match report {
+        Some(report) if status.success() => report,
+        Some(mut report) => {
+            report.error.get_or_insert_with(|| ended.to_string());
+            report
+        }
+        None => failed(fallback, &ended),
     }
-    Ok(report)
+}
+
+/// "full" while nothing is missing.
+fn grade(applied: &mut Applied) {
+    applied.level = if applied.missing.is_empty() { FULL } else { DEGRADED }.into();
 }
 
 /// The report of a call whose sandbox could not be set up.

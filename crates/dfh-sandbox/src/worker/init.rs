@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -11,20 +11,25 @@ use caps::CapSet;
 use nix::errno::Errno;
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
-use nix::sys::prctl::{set_dumpable, set_pdeathsig};
+use nix::sys::prctl::{set_dumpable, set_no_new_privs, set_pdeathsig};
 use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{Pid, sethostname, setsid};
 
+use super::landlock::apply_landlock;
+use super::limits::apply_rlimits;
 use super::namespaces::write_id_maps;
 use super::netlink::loopback_up;
-use super::{DEGRADED, FULL, close_inherited_fds, mounts, read_request, read_stdin, write_report};
+use super::seccomp::{apply_seccomp, filter_kill_message};
+use super::{FULL, close_inherited_fds, grade, mounts, read_request, read_stdin, write_report};
 use crate::error::{Result, SandboxError, io, sys};
 use crate::protocol::{Applied, CallKind, NetEnforcement, ToolRequest, UidMode, WorkerReport, WorkerRequest};
-use crate::view::{fixed_path, plan_mounts};
+use crate::view::{Mount, fixed_path, plan_mounts};
 
 const HOST_NAME: &str = "dfh";
 const HOME: &str = "/tmp/home";
+/// Enough of a program's file for its ELF class byte.
+const ELF_HEAD: u64 = 5;
 /// Exit statuses a shell gives a program it could not start.
 const NOT_EXECUTABLE: i32 = 126;
 const NOT_FOUND: i32 = 127;
@@ -44,16 +49,16 @@ pub(super) fn namespaced() -> Applied {
     }
 }
 
-/// PID 1 of the sandbox: builds the view, returns to the invoking ids, drops every capability, runs the tool and
-/// writes the report.
+/// PID 1 of the sandbox: builds the view, returns to the invoking ids, drops every capability, restricts itself,
+/// runs the tool and writes the report. A report goes out just before the program starts too, so that the
+/// launcher knows what was applied if the timeout kills the call.
 pub(super) fn run(uid: u32, gid: u32) -> ExitCode {
     close_inherited_fds();
     let mut report = WorkerReport { applied: namespaced(), ..WorkerReport::default() };
     if let Err(error) = sandbox_and_run(uid, gid, &mut report) {
         report.error = Some(error.to_string());
     }
-    let applied = &mut report.applied;
-    applied.level = if applied.missing.is_empty() { FULL } else { DEGRADED }.into();
+    grade(&mut report.applied);
     write_report(&report)
 }
 
@@ -79,11 +84,16 @@ fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> 
     // The program runs with init's credentials; without this it could open init's /proc entries, its report
     // pipe among them. Only now: a process that is not dumpable cannot write its own id maps.
     set_dumpable(false).map_err(sys("hide init from the program"))?;
+    set_no_new_privs().map_err(sys("set no_new_privs"))?;
+    restrict(&request, &plan, &mut report.applied);
     std::env::set_current_dir(&request.view.workdir)
         .map_err(io(format!("change to the working directory {}", request.view.workdir.display())))?;
+    grade(&mut report.applied);
+    write_report(report);
     match &request.tool {
         ToolRequest::Exec { program, argv } => {
             (report.exit, report.signal) = exec(program, argv, &request)?;
+            report.error = report.signal.and_then(|signal| filter_kill_message(signal, &head(program)));
             Ok(())
         }
         ToolRequest::Read { .. } => Err(SandboxError::NotYet("the read tool")),
@@ -91,6 +101,42 @@ fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> 
         ToolRequest::Edit { .. } => Err(SandboxError::NotYet("the edit tool")),
         ToolRequest::HashTree { .. } => Err(SandboxError::NotYet("the hash_tree tool")),
     }
+}
+
+/// rlimits, Landlock, then seccomp, the last once init needs nothing more that it might deny. A layer that cannot
+/// be applied is missing, and the call goes on without it.
+fn restrict(request: &WorkerRequest, plan: &[Mount], applied: &mut Applied) {
+    match apply_rlimits(&request.limits) {
+        Ok(()) => applied.rlimits = true,
+        Err(error) => lacking(applied, "resource limits", &error),
+    }
+    let route = match &request.call {
+        CallKind::Network(route) => Some(route),
+        CallKind::Analysis => None,
+    };
+    match apply_landlock(plan, route, true) {
+        Ok(Some(abi)) => applied.landlock_abi = Some(abi),
+        Ok(None) => applied.missing.push("landlock".into()),
+        Err(error) => lacking(applied, "landlock", &error),
+    }
+    match apply_seccomp(&request.call) {
+        Ok(()) => applied.seccomp = true,
+        Err(error) => lacking(applied, "seccomp", &error),
+    }
+}
+
+fn lacking(applied: &mut Applied, layer: &str, error: &SandboxError) {
+    eprintln!("{error}");
+    applied.missing.push(layer.into());
+}
+
+/// The first bytes of the program's file; empty when it cannot be read.
+fn head(program: &Path) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Ok(file) = fs::File::open(program) {
+        let _ = file.take(ELF_HEAD).read_to_end(&mut bytes);
+    }
+    bytes
 }
 
 /// A nested user namespace maps the invoking ids back; if the kernel refuses one, uid 0 without capabilities
@@ -103,10 +149,17 @@ fn enter_invoking_uid(uid: u32, gid: u32) -> Result<UidMode> {
     Ok(UidMode::Invoking)
 }
 
-/// Bounding set first: dropping from it needs CAP_SETPCAP, which clearing the permitted set gives up.
+/// Bounding set first: dropping from it needs CAP_SETPCAP, which clearing the permitted set gives up. `caps`
+/// drops from the bounding set only the capabilities it knows, so the set is checked afterwards: a newer kernel's
+/// capability left in it fails the call.
 fn drop_capabilities() -> Result<()> {
     for set in [CapSet::Bounding, CapSet::Ambient, CapSet::Inheritable, CapSet::Effective, CapSet::Permitted] {
         caps::clear(None, set)?;
+    }
+    let status = fs::read_to_string("/proc/self/status").map_err(io("read the capability sets"))?;
+    let bounding = status.lines().find_map(|line| line.strip_prefix("CapBnd:")).map(str::trim).unwrap_or("unknown");
+    if bounding.is_empty() || !bounding.bytes().all(|digit| digit == b'0') {
+        return Err(SandboxError::BoundingSet(bounding.into()));
     }
     Ok(())
 }
