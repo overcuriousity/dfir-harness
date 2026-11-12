@@ -25,8 +25,13 @@ const FRESH_PROC: &str = "fresh /proc";
 const CREDENTIAL_MASKING: &str = "credential masking";
 const RO_INSIDE: &str = "read-only inputs inside the working directory";
 const NETWORK_NAMESPACE: &str = "network namespace";
+const PROCESS_ISOLATION: &str = "process isolation";
 /// The first Landlock ABI that restricts TCP connections.
 const LANDLOCK_TCP_ABI: u8 = 4;
+/// The first that scopes signals and abstract Unix sockets to the call.
+const LANDLOCK_SCOPE_ABI: u8 = 6;
+/// The first that restricts connecting to a Unix socket by its path.
+const LANDLOCK_UNIX_ABI: u8 = 9;
 
 /// `launcher` is the pid of the parent this stage must die with; `home` is the private directory it made.
 pub(super) fn run(launcher: &str, home: &Path) -> ExitCode {
@@ -87,20 +92,25 @@ fn unexpressed(plan: &[Mount], view: &FsView) -> Vec<&'static str> {
 }
 
 /// Without a network namespace a network call is held to the proxy port by Landlock where the kernel can
-/// (spec 5.5), and otherwise only by the proxy variables. An analysis call has no network through seccomp's
-/// socket rule; without seccomp it has the host's.
+/// (spec 5.5), and otherwise only by the proxy variables. An analysis call keeps `AF_UNIX` (spec 5.4), so it stays
+/// apart from the user's other programs only while Landlock scopes abstract sockets and restricts connecting to
+/// socket files outside the view, and has the host's whole network without seccomp. Without a PID namespace only
+/// Landlock's signal scope keeps the call from signalling the user's other processes, the harness among them.
 fn network(call: &CallKind, applied: &mut Applied) {
+    let abi = applied.landlock_abi.unwrap_or(0);
     match call {
         CallKind::Network(_) => {
             applied.missing.push(NETWORK_NAMESPACE.into());
-            applied.net = if applied.landlock_abi.is_some_and(|abi| abi >= LANDLOCK_TCP_ABI) {
-                NetEnforcement::LandlockPort
-            } else {
-                NetEnforcement::ProxyEnvOnly
-            };
+            applied.net =
+                if abi >= LANDLOCK_TCP_ABI { NetEnforcement::LandlockPort } else { NetEnforcement::ProxyEnvOnly };
         }
-        CallKind::Analysis if !applied.seccomp => applied.missing.push(NETWORK_NAMESPACE.into()),
+        CallKind::Analysis if !applied.seccomp || abi < LANDLOCK_UNIX_ABI => {
+            applied.missing.push(NETWORK_NAMESPACE.into());
+        }
         CallKind::Analysis => {}
+    }
+    if abi < LANDLOCK_SCOPE_ABI {
+        applied.missing.push(PROCESS_ISOLATION.into());
     }
 }
 
@@ -155,27 +165,42 @@ mod tests {
         assert!(unexpressed(&plan, &view).contains(&CREDENTIAL_MASKING));
     }
 
+    fn after(call: &CallKind, applied: Applied) -> Applied {
+        let mut applied = applied;
+        network(call, &mut applied);
+        applied
+    }
+
     #[test]
-    fn an_analysis_call_without_seccomp_has_no_network_boundary() {
-        let mut applied = Applied { seccomp: true, ..Applied::default() };
-        network(&CallKind::Analysis, &mut applied);
-        assert!(applied.missing.is_empty());
-        let mut applied = Applied::default();
-        network(&CallKind::Analysis, &mut applied);
-        assert_eq!(applied.missing, [NETWORK_NAMESPACE]);
+    fn an_analysis_call_is_apart_from_the_hosts_sockets_only_with_seccomp_and_landlock_9() {
+        let full = Applied { seccomp: true, landlock_abi: Some(9), ..Applied::default() };
+        assert!(after(&CallKind::Analysis, full.clone()).missing.is_empty());
+        for lacking in [Applied { seccomp: false, ..full.clone() }, Applied { landlock_abi: Some(8), ..full }] {
+            assert_eq!(after(&CallKind::Analysis, lacking).missing, [NETWORK_NAMESPACE]);
+        }
+    }
+
+    #[test]
+    fn without_landlock_6_the_call_is_not_isolated_from_the_users_processes() {
+        let scoped = Applied { seccomp: true, landlock_abi: Some(6), ..Applied::default() };
+        assert!(!after(&CallKind::Analysis, scoped).missing.contains(&PROCESS_ISOLATION.to_owned()));
+        for abi in [None, Some(5)] {
+            let unscoped = Applied { seccomp: true, landlock_abi: abi, ..Applied::default() };
+            assert_eq!(after(&CallKind::Analysis, unscoped).missing, [NETWORK_NAMESPACE, PROCESS_ISOLATION]);
+        }
     }
 
     #[test]
     fn a_network_call_is_held_to_its_port_by_landlock_4_and_otherwise_by_the_variables_only() {
         let route = CallKind::Network(NetworkRoute { proxy_socket: "/p.sock".into(), port: 3128 });
-        let mut applied = Applied { landlock_abi: Some(4), ..Applied::default() };
-        network(&route, &mut applied);
+        let applied = after(&route, Applied { landlock_abi: Some(6), ..Applied::default() });
         assert_eq!(
             (applied.net, applied.missing.as_slice()),
             (NetEnforcement::LandlockPort, &[NETWORK_NAMESPACE.into()][..])
         );
-        let mut applied = Applied { landlock_abi: Some(3), ..Applied::default() };
-        network(&route, &mut applied);
-        assert_eq!(applied.net, NetEnforcement::ProxyEnvOnly);
+        assert_eq!(
+            after(&route, Applied { landlock_abi: Some(3), ..Applied::default() }).net,
+            NetEnforcement::ProxyEnvOnly
+        );
     }
 }

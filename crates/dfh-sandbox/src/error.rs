@@ -60,7 +60,37 @@ pub(crate) fn refused(phrase: &'static str) -> impl FnOnce(SandboxError) -> Sand
     move |cause| SandboxError::NamespaceRefused { phrase, cause: Box::new(cause) }
 }
 
+/// [`refused`] for the kernel's refusal of a step (`EPERM`, `EACCES`); any other error passes unchanged.
+pub(crate) fn refused_if_denied(phrase: &'static str) -> impl FnOnce(SandboxError) -> SandboxError {
+    move |error| match error {
+        SandboxError::Sys { source: nix::Error::EPERM | nix::Error::EACCES, .. } => refused(phrase)(error),
+        error => error,
+    }
+}
+
 pub(crate) fn io(step: impl Into<String>) -> impl FnOnce(io::Error) -> SandboxError {
     let step = step.into();
     move |source| SandboxError::Io { step, source }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn phrase(error: SandboxError) -> Option<&'static str> {
+        match refused_if_denied("user namespace")(error) {
+            SandboxError::NamespaceRefused { phrase, .. } => Some(phrase),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn only_the_kernels_refusal_of_a_step_is_a_refused_namespace() {
+        assert_eq!(phrase(sys("mount a tmpfs")(nix::Error::EPERM)), Some("user namespace"));
+        assert_eq!(phrase(sys("set the host name")(nix::Error::EACCES)), Some("user namespace"));
+        assert_eq!(phrase(sys("mount a tmpfs")(nix::Error::ENOENT)), None);
+        assert_eq!(phrase(SandboxError::LinkInPath("/w/link".into())), None);
+        assert_eq!(phrase(io("find /w")(io::Error::from(io::ErrorKind::PermissionDenied))), None);
+    }
 }

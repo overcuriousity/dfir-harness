@@ -6,7 +6,7 @@ use std::path::Path;
 
 use landlock::{
     ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, LandlockStatus, NetPort, PathBeneath, PathFd,
-    Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
+    Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
 };
 
 use nix::errno::Errno;
@@ -26,13 +26,17 @@ const ABI_WANTED: ABI = ABI::V9;
 /// call runs in the sandbox's own namespaces: `/` is then its own root, whose listing shows nothing but the planned
 /// mount points, and its network namespace holds nothing but loopback. Without them, a network call may make TCP
 /// connections to the route's port only and bind none (spec 5.5, degraded level); inside them the namespace
-/// already confines it, and programs may still serve one another on loopback. Returns the ABI in force, or `None`
-/// when the kernel enforces nothing.
+/// already confines it, and programs may still serve one another on loopback. From ABI 6 the call is also scoped:
+/// it can signal no process and reach no abstract Unix socket outside its own domain; without namespaces that is
+/// what keeps it from the user's other processes and their sockets. Returns the ABI in force, or `None` when the
+/// kernel enforces nothing.
 pub(crate) fn apply_landlock(mounts: &[Mount], route: Option<&NetworkRoute>, namespaced: bool) -> Result<Option<u8>> {
     let abi = ABI_WANTED;
     let route = route.filter(|_| !namespaced);
-    let mut ruleset =
-        Ruleset::default().set_compatibility(CompatLevel::BestEffort).handle_access(AccessFs::from_all(abi))?;
+    let mut ruleset = Ruleset::default()
+        .set_compatibility(CompatLevel::BestEffort)
+        .handle_access(AccessFs::from_all(abi))?
+        .scope(Scope::from_all(abi))?;
     if route.is_some() {
         ruleset = ruleset.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?;
     }
@@ -42,7 +46,11 @@ pub(crate) fn apply_landlock(mounts: &[Mount], route: Option<&NetworkRoute>, nam
     }
     for mount in mounts {
         for fd in rule_files(mount, namespaced)? {
-            let Some(access) = access(mount, kind(&fd)?, abi) else { continue };
+            let Some(mut access) = access(mount, kind(&fd)?, abi) else { continue };
+            if !namespaced && mount.source == MountSource::Proc {
+                // The host's /proc, not one of the sandbox's own: reading only.
+                access &= AccessFs::ReadFile | AccessFs::ReadDir;
+            }
             created = created.add_rule(PathBeneath::new(fd, access))?;
         }
     }

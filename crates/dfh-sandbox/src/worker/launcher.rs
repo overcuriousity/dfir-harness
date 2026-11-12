@@ -366,8 +366,9 @@ mod tests {
 
     #[test]
     fn the_stat_line_gives_the_state_and_the_parent() {
-        let me = Pid::this();
-        let (state, parent, _) = stat(me).unwrap();
-        assert_eq!((state, parent), ('R', nix::unistd::getppid()));
+        // The state of the test's process is whatever its main thread is doing: running or sleeping.
+        let (state, parent, group) = stat(Pid::this()).unwrap();
+        assert!(state.is_ascii_uppercase(), "{state:?}");
+        assert_eq!((parent, group), (nix::unistd::getppid(), getpgrp()));
     }
 }

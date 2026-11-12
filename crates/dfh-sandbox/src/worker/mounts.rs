@@ -59,8 +59,8 @@ enum Missing {
 }
 
 /// Builds `plan` in a new root and enters it. Must run in a private mount namespace; ends with the root, and
-/// every mount planned read-only, read-only.
-pub(super) fn build(plan: &[Mount]) -> Result<()> {
+/// every mount planned read-only, read-only. Returns whether `/proc` is a fresh one.
+pub(super) fn build(plan: &[Mount]) -> Result<bool> {
     let sources = plan
         .iter()
         .map(|mount| match &mount.source {
@@ -69,11 +69,12 @@ pub(super) fn build(plan: &[Mount]) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     enter_new_root()?;
+    let mut fresh_proc = true;
     for (mount, source) in plan.iter().zip(&sources) {
         match (&mount.source, source) {
             (MountSource::Bind(_), Some(source)) => bind(source, mount)?,
             (MountSource::Tmpfs, _) => tmpfs(mount)?,
-            (MountSource::Proc, _) => proc(&mount.target)?,
+            (MountSource::Proc, _) => fresh_proc &= proc(&mount.target)?,
             (MountSource::Dev, _) => dev(&mount.target)?,
             (MountSource::Empty, _) => empty(&mount.target)?,
             (MountSource::Bind(_), None) => {}
@@ -84,7 +85,8 @@ pub(super) fn build(plan: &[Mount]) -> Result<()> {
     for mount in plan.iter().filter(|mount| mount.source == MountSource::Dev && mount.read_only) {
         remount(&mount.target, wanted(true, false), NEW_PROC)?;
     }
-    remount(Path::new("/"), wanted(true, false), NEW_PROC)
+    remount(Path::new("/"), wanted(true, false), NEW_PROC)?;
+    Ok(fresh_proc)
 }
 
 fn enter_new_root() -> Result<()> {
@@ -143,10 +145,29 @@ fn tmpfs(planned: &Mount) -> Result<()> {
         .map_err(sys(format!("mount a tmpfs on {}", planned.target.display())))
 }
 
-fn proc(target: &Path) -> Result<()> {
+/// A fresh `/proc`, or false after binding the host's. A kernel refuses a fresh one in a user namespace when the
+/// host's has mounts over parts of it (a container's masks): it would show what they cover. The host's is then
+/// bound, masks and all, the masks read-only (the plan's fallback); it shows the host's processes. `/proc` itself
+/// stays writable at the mount, since init still writes the nested user namespace's id maps through it, and the
+/// caller has Landlock allow reading only.
+fn proc(target: &Path) -> Result<bool> {
     let point = create(target, Missing::Dir)?;
     let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
-    mount(Some("proc"), &via(OLD_PROC, &point), Some("proc"), flags, None::<&str>).map_err(sys("mount a fresh /proc"))
+    match mount(Some("proc"), &via(OLD_PROC, &point), Some("proc"), flags, None::<&str>) {
+        Ok(()) => return Ok(true),
+        Err(Errno::EPERM) => {}
+        Err(error) => return Err(sys("mount a fresh /proc")(error)),
+    }
+    let host = existing(Path::new(OLD_PROC))?;
+    let planned =
+        Mount { source: MountSource::Bind(OLD_PROC.into()), target: target.into(), read_only: false, exec: false };
+    bind(&host, &planned)?;
+    let mountinfo =
+        fs::read_to_string(Path::new(OLD_PROC).join("self/mountinfo")).map_err(io("read the mount table"))?;
+    for mask in mount_points_at_or_below(&mountinfo, target).iter().filter(|mask| mask.as_path() != target) {
+        remount(mask, wanted(true, false), OLD_PROC)?;
+    }
+    Ok(false)
 }
 
 /// A tmpfs with a few device nodes bound from the host. The nodes cannot be `nodev`, or they would not open.

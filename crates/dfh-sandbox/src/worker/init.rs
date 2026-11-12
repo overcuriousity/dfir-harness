@@ -23,14 +23,15 @@ use super::namespaces::write_id_maps;
 use super::netlink::loopback_up;
 use super::seccomp::{apply_seccomp, filter_kill_message};
 use super::{
-    FULL, USERNS_APPARMOR, close_inherited_fds, failed, grade, mounts, read_request, read_stdin, test_denied,
-    test_init_pause, write_report,
+    FULL, USERNS_APPARMOR, USERNS_MISSING, close_inherited_fds, failed, grade, mounts, read_request, read_stdin,
+    test_denied, test_init_pause, write_report,
 };
-use crate::error::{Result, SandboxError, io, refused, sys};
+use crate::error::{Result, SandboxError, io, refused, refused_if_denied, sys};
 use crate::protocol::{Applied, CallKind, NetEnforcement, ToolRequest, UidMode, WorkerReport, WorkerRequest};
-use crate::view::{Mount, fixed_path, plan_mounts};
+use crate::view::{Mount, MountSource, fixed_path, plan_mounts};
 
 const HOST_NAME: &str = "dfh";
+const FRESH_PROC: &str = "fresh /proc";
 const HOME: &str = "/tmp/home";
 /// Enough of a program's file for its ELF class byte.
 const ELF_HEAD: u64 = 5;
@@ -86,9 +87,16 @@ fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> 
     mount(None::<&str>, "/", None::<&str>, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None::<&str>)
         .map_err(sys("make the mounts private"))
         .map_err(refused(USERNS_APPARMOR))?;
-    sethostname(HOST_NAME).map_err(sys("set the host name"))?;
-    loopback_up()?;
-    mounts::build(&plan)?;
+    // A kernel or security module may refuse a later step of the namespaces too (a container's masked /proc, a
+    // denied netlink request); the call then runs without them. A wrong view (a link, a missing path) fails it.
+    sethostname(HOST_NAME).map_err(sys("set the host name")).map_err(refused_if_denied(USERNS_MISSING))?;
+    loopback_up().map_err(refused_if_denied(USERNS_MISSING))?;
+    let mut plan = plan;
+    if !mounts::build(&plan).map_err(refused_if_denied(USERNS_MISSING))? {
+        report.applied.missing.push(FRESH_PROC.into());
+        // The host's /proc: Landlock allows reading it only.
+        plan.iter_mut().filter(|mount| mount.source == MountSource::Proc).for_each(|mount| mount.read_only = true);
+    }
     fs::create_dir(HOME).map_err(io(format!("create {HOME}")))?;
     fs::set_permissions(HOME, fs::Permissions::from_mode(0o700)).map_err(io(format!("restrict {HOME}")))?;
     report.applied.uid = enter_invoking_uid(uid, gid)?;

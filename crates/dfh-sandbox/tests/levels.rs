@@ -447,3 +447,91 @@ fn a_tools_directory_entry_stays_executable_at_the_degraded_level() {
     let (out, report) = run_denying(command, &dirs.exec(&["hello"]));
     assert_eq!(out, "hello from the tools directory\n", "{report:?}");
 }
+
+/// Reaches out of the call: a signal to a process of the same user, an abstract and a path Unix socket outside
+/// the view, and a write to the host's /proc. Prints "<name> allowed" or "<name> denied <errno>".
+const REACHES: &str = r"import os, socket, sys
+pid, name, path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+def attempt(what, operation):
+    try:
+        operation()
+        print(what, 'allowed')
+    except OSError as error:
+        print(what, 'denied', error.errno)
+attempt('signal', lambda: os.kill(pid, 0))
+attempt('abstract socket', lambda: socket.socket(socket.AF_UNIX).connect('\0' + name))
+attempt('path socket', lambda: socket.socket(socket.AF_UNIX).connect(path))
+attempt('proc write', lambda: open('/proc/self/comm', 'w').write('x'))
+";
+
+#[test]
+fn without_user_namespaces_the_call_is_scoped_or_says_what_it_can_reach() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener};
+    const NAME: &str = "without_user_namespaces_the_call_is_scoped_or_says_what_it_can_reach";
+    let Some(command) = denying(NAME, "userns") else { return };
+    let Some(python3) = host_python3() else { return skip(NAME, "python3") };
+    let dirs = sandbox_dirs();
+    let mut outside = Command::new("sleep").arg("30").spawn().unwrap();
+    let abstract_name = format!("dfh-levels-{}", std::process::id());
+    let _abstract = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&abstract_name).unwrap()).unwrap();
+    let socket = dirs.root.path().canonicalize().unwrap().join("outside.sock");
+    let _path = UnixListener::bind(&socket).unwrap();
+    let pid = outside.id().to_string();
+    let argv = [path(&python3), "-c", REACHES, &pid, &abstract_name, path(&socket)];
+    let (out, report) = run_denying(command, &dirs.exec(&argv));
+    let _ = outside.kill();
+    let _ = outside.wait();
+    let a = &report.applied;
+    let abi = a.landlock_abi.unwrap_or(0);
+    let has = |phrase: &str| a.missing.iter().any(|m| m == phrase);
+    let expected = |denied: bool, errno: i32| if denied { format!("denied {errno}") } else { "allowed".into() };
+    let scoped = abi >= 6;
+    assert_eq!(
+        out,
+        format!(
+            "signal {}\nabstract socket {}\npath socket {}\nproc write {}\n",
+            expected(scoped, 1),
+            expected(scoped, 1),
+            expected(abi >= 9, 13),
+            expected(abi >= 1, 13),
+        ),
+        "{report:?}"
+    );
+    assert_eq!(has("process isolation"), !scoped, "{report:?}");
+    assert_eq!(has("network namespace"), abi < 9 || !a.seccomp, "{report:?}");
+}
+
+#[test]
+fn a_kernel_that_refuses_a_fresh_proc_gets_the_hosts_read_only_and_says_so() {
+    use nix::mount::{MsFlags, mount};
+    use nix::sched::{CloneFlags, unshare};
+    const NAME: &str = "a_kernel_that_refuses_a_fresh_proc_gets_the_hosts_read_only_and_says_so";
+    if !userns_available() {
+        return skip(NAME, "user namespaces");
+    }
+    if !nix::unistd::geteuid().is_root() {
+        return skip(NAME, "root, to mask a part of /proc");
+    }
+    let dirs = sandbox_dirs();
+    // A thread of its own in a private mount namespace masks /proc/sys, as a container runtime masks parts of
+    // /proc; the worker it starts inherits that namespace, and the rest of the tests do not see the mask.
+    let (out, report) = std::thread::spawn(move || {
+        unshare(CloneFlags::CLONE_NEWNS).unwrap();
+        mount(None::<&str>, "/", None::<&str>, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None::<&str>).unwrap();
+        mount(Some("tmpfs"), "/proc/sys", Some("tmpfs"), MsFlags::empty(), None::<&str>).unwrap();
+        let script = "ls -A /proc/sys; touch /proc/sys/x; echo x > /proc/self/comm; grep -c ^Pid: /proc/self/status";
+        let (out, report) = run(&sh_request(&dirs, script));
+        (String::from_utf8_lossy(&out).into_owned(), report)
+    })
+    .join()
+    .unwrap();
+    assert!(out.contains("Read-only file system") && out.ends_with("1\n"), "{out}{report:?}");
+    if report.applied.landlock_abi.is_some() {
+        assert!(out.contains("Permission denied"), "{out}");
+    }
+    assert!(!out.lines().next().unwrap_or_default().contains("kernel"), "the mask was not kept: {out}");
+    let a = &report.applied;
+    assert_eq!((a.level.as_str(), &a.missing), ("degraded", &vec!["fresh /proc".to_owned()]), "{report:?}");
+    assert!(a.userns && a.pidns && a.seccomp, "{report:?}");
+}
