@@ -96,14 +96,11 @@ fn without_user_namespaces_landlock_and_seccomp_still_restrict_the_call() {
     let home = Path::new(&std::env::var("HOME").unwrap()).canonicalize().unwrap();
     let argv = [path(&python3), "-c", ATTEMPTS, path(&dirs.ro), path(&home)];
     let (out, report) = run_denying(command, &dirs.exec(&argv));
-    // The host's /tmp is visible at this level (missing "fresh /tmp"), and a home directory in it with it.
-    let home_listing = if home.starts_with("/tmp") { "allowed" } else { "denied 13" };
+    // The host's /tmp gets no rule at this level, so a home directory there is out of reach as well.
     assert_eq!(
         out,
-        format!(
-            "write ro denied 13\nlist home {home_listing}\ninet socket denied 1\nlauncher environ denied 13\n\
-             report pipe denied 13\nterminal input denied 1\nwrite work allowed\n"
-        ),
+        "write ro denied 13\nlist home denied 13\ninet socket denied 1\nlauncher environ denied 13\n\
+         report pipe denied 13\nterminal input denied 1\nwrite work allowed\n",
         "{report:?}"
     );
     let a = &report.applied;
@@ -172,11 +169,14 @@ fn with_nothing_available_the_call_still_runs_and_says_so() {
     }
 }
 
+/// A flat call's `HOME` and `TMPDIR` are side by side in its private directory.
 fn expected_environment(dirs: &Dirs, home: &str) -> BTreeSet<String> {
     let path: Vec<String> = fixed_path(&dirs.view()).iter().map(|p| p.display().to_string()).collect();
+    let tmp = Path::new(home).with_file_name("tmp");
     [
         format!("PATH={}", path.join(":")),
         format!("HOME={home}"),
+        format!("TMPDIR={}", tmp.display()),
         "LANG=C.UTF-8".into(),
         "TZ=UTC".into(),
         "TERM=dumb".into(),
@@ -185,8 +185,8 @@ fn expected_environment(dirs: &Dirs, home: &str) -> BTreeSet<String> {
     .into()
 }
 
-/// The environment of the call, its `HOME` on its own, and whether that is an empty, private, writable directory
-/// below the host's `/tmp` that is gone after the call.
+/// The environment of the call, its `HOME` and `TMPDIR` on their own, and whether each is an empty, private,
+/// writable directory below the host's `/tmp` that is gone after the call.
 fn check_environment_and_home(dirs: &Dirs, mut run: impl FnMut(WorkerRequest) -> (String, WorkerReport)) {
     let mut env = dirs.exec(&["env"]);
     env.env.insert("CASE".into(), "7".into());
@@ -195,16 +195,18 @@ fn check_environment_and_home(dirs: &Dirs, mut run: impl FnMut(WorkerRequest) ->
     let home = out.lines().find_map(|line| line.strip_prefix("HOME=")).unwrap_or_else(|| panic!("no HOME in {out}"));
     let seen: BTreeSet<String> = out.lines().map(str::to_owned).collect();
     assert_eq!(seen, expected_environment(dirs, home), "{out}");
-    let (out, report) = run(dirs.exec(&[
-        "sh",
-        "-c",
-        "echo \"$HOME\"; ls -A \"$HOME\"; stat -c %a \"$HOME\"; touch \"$HOME/x\" && echo written",
-    ]));
-    let (home, rest) = out.split_once('\n').unwrap_or_else(|| panic!("{out}"));
-    assert_eq!(rest, "700\nwritten\n", "{report:?}");
-    let home = Path::new(home);
-    assert!(home.starts_with("/tmp") && home != Path::new("/tmp"), "{}", home.display());
-    assert!(!home.exists(), "the home directory {} was left behind", home.display());
+    for variable in ["HOME", "TMPDIR"] {
+        let script = format!(
+            "echo \"${variable}\"; ls -A \"${variable}\"; stat -c %a \"${variable}\"; touch \"${variable}/x\" && echo written"
+        );
+        let (out, report) = run(dirs.exec(&["sh", "-c", &script]));
+        let (dir, rest) = out.split_once('\n').unwrap_or_else(|| panic!("{out}"));
+        assert_eq!(rest, "700\nwritten\n", "{variable} {report:?}");
+        let dir = Path::new(dir);
+        assert!(dir.starts_with("/tmp") && dir != Path::new("/tmp"), "{}", dir.display());
+        let private = dir.parent().unwrap();
+        assert!(!private.exists(), "the private directory {} was left behind", private.display());
+    }
 }
 
 #[test]

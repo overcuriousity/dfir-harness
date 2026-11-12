@@ -1,7 +1,7 @@
 use std::fs::{self, DirBuilder};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ExitCode, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
@@ -14,14 +14,14 @@ use nix::unistd::{Pid, getpgrp};
 
 use super::limits::join_cgroup;
 use super::{
-    OFF, USERNS_APPARMOR, USERNS_MISSING, failed, grade, next_stage, nothing_applied, read_request, read_stdin,
-    relay_report, settle, write_report,
+    OFF, PRIVATE_DIRS, USERNS_APPARMOR, USERNS_MISSING, failed, grade, next_stage, nothing_applied, read_request,
+    read_stdin, relay_report, settle, write_report,
 };
 use crate::error::{Result, SandboxError, io, sys};
 use crate::protocol::{Applied, LevelRequest, WorkerReport, WorkerRequest};
 
 const CGROUP_MISSING: &str = "cgroup limits";
-/// Where a call without the namespaces' fresh `/tmp` gets its private home directory.
+/// Where a call without the namespaces' fresh `/tmp` gets its private directory.
 const HOME_PARENT: &str = "/tmp";
 /// How long the launcher keeps killing what is left of a flat call before it reports all the same; a process in
 /// uninterruptible sleep dies only when it wakes.
@@ -132,7 +132,7 @@ fn refused_phrase(report: &WorkerReport) -> Option<String> {
 }
 
 /// Runs the call in the flat stage, then kills whatever of it is left, so that it ends with the program as a call
-/// in a PID namespace does, and removes its home directory.
+/// in a PID namespace does, and removes its private directory.
 ///
 /// Without a cgroup this cannot catch everything: the harness's abort kills the worker's process group and the
 /// launcher with it, before the launcher can look. A process that has called `setsid` is in a group of its own,
@@ -140,9 +140,9 @@ fn refused_phrase(report: &WorkerReport) -> Option<String> {
 /// and runs on. A call group, whose `cgroup.kill` the harness uses, has no such gap.
 fn flat(request: &WorkerRequest, deadline: Instant) -> Result<WorkerReport> {
     let bytes = serde_json::to_vec(request)?;
-    let home = Home::create()?;
+    let private = Private::create()?;
     let leftovers = Leftovers::of_this_launcher();
-    let mut child = next_stage(&["flat", &leftovers.launcher.to_string(), &home.0.to_string_lossy()])
+    let mut child = next_stage(&["flat", &leftovers.launcher.to_string(), &private.0.to_string_lossy()])
         .stdin(Stdio::piped())
         .spawn()
         .map_err(io("start the flat stage"))?;
@@ -158,7 +158,7 @@ fn flat(request: &WorkerRequest, deadline: Instant) -> Result<WorkerReport> {
     let status = child.wait().map_err(io("wait for the flat stage"));
     leftovers.kill();
     reap_orphans();
-    drop(home);
+    drop(private);
     let (report, status) = (report?, status?);
     let fallback = if request.level == LevelRequest::Off {
         Applied { level: OFF.into(), ..Applied::default() }
@@ -262,19 +262,28 @@ fn reap_orphans() {
     }
 }
 
-/// The private home directory of a flat call, under the host's `/tmp`; removed when dropped, after the call's
+/// The private directory of a flat call, under the host's `/tmp`, which the call itself may not use: it holds the
+/// call's home directory and its temporary directory ([`PRIVATE_DIRS`]). Removed when dropped, after the call's
 /// last process is gone.
-struct Home(PathBuf);
+struct Private(PathBuf);
 
-impl Home {
+impl Private {
     fn create() -> Result<Self> {
+        // Its real path: the flat stage's Landlock rule for it refuses a link on the way.
+        let parent = fs::canonicalize(HOME_PARENT).map_err(SandboxError::Home)?;
         let mut error = io::Error::from(ErrorKind::AlreadyExists);
         for attempt in 0..16 {
             let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.subsec_nanos());
-            let path = Path::new(HOME_PARENT).join(format!("dfh-home-{}-{attempt}-{nanos:x}", std::process::id()));
+            let path = parent.join(format!("dfh-home-{}-{attempt}-{nanos:x}", std::process::id()));
             // `create` makes a directory or fails, and follows no link at the path: one planted there is refused.
             match DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => {
+                    let private = Self(path);
+                    for dir in PRIVATE_DIRS {
+                        DirBuilder::new().mode(0o700).create(private.0.join(dir)).map_err(SandboxError::Home)?;
+                    }
+                    return Ok(private);
+                }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => error = e,
                 Err(e) => return Err(SandboxError::Home(e)),
             }
@@ -283,7 +292,7 @@ impl Home {
     }
 }
 
-impl Drop for Home {
+impl Drop for Private {
     fn drop(&mut self) {
         // Does not follow links that the program left inside.
         let _ = fs::remove_dir_all(&self.0);

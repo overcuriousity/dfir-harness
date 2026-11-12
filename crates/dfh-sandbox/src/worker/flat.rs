@@ -4,8 +4,10 @@
 //! the group) reaches the program; the launcher kills whatever of the call is left when it ends. At the degraded
 //! level Landlock carries what it can of the planned view, on the host's real paths, and seccomp, the limits,
 //! `no_new_privs` and the capability drop are those of the full level. What the view needed and Landlock cannot
-//! express is named in `missing`. At the level `off` only the clean environment, the private home directory and
-//! the launcher's timeout remain.
+//! express is named in `missing`. The host's `/tmp` and `/dev/shm` get no rule: anything may lie there, inputs of
+//! the view among them. The call's home and temporary directories are in the launcher's private directory
+//! instead, and `TMPDIR` names the latter. At the level `off` only the clean environment, the private directories
+//! and the launcher's timeout remain.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -16,7 +18,9 @@ use nix::unistd::getppid;
 
 use super::init::{drop_held_capabilities, enter_workdir, restrict, run_tool};
 use super::relay::Relay;
-use super::{DEGRADED, OFF, close_inherited_fds, nothing_applied, read_request, read_stdin, write_report};
+use super::{
+    DEGRADED, OFF, PRIVATE_DIRS, close_inherited_fds, nothing_applied, read_request, read_stdin, write_report,
+};
 use crate::error::{Result, SandboxError, sys};
 use crate::protocol::{Applied, CallKind, FsView, LevelRequest, NetEnforcement, NetworkRoute, UidMode, WorkerReport};
 use crate::view::{Mount, MountSource, plan_mounts};
@@ -27,6 +31,7 @@ const CREDENTIAL_MASKING: &str = "credential masking";
 const RO_INSIDE: &str = "read-only inputs inside the working directory";
 const NETWORK_NAMESPACE: &str = "network namespace";
 const PROCESS_ISOLATION: &str = "process isolation";
+const DESTINATION_ADDRESS: &str = "destination address (Landlock limits the port only)";
 /// The first Landlock ABI that restricts TCP connections.
 const LANDLOCK_TCP_ABI: u8 = 4;
 /// The first that scopes signals and abstract Unix sockets to the call.
@@ -34,17 +39,17 @@ const LANDLOCK_SCOPE_ABI: u8 = 6;
 /// The first that restricts connecting to a Unix socket by its path.
 const LANDLOCK_UNIX_ABI: u8 = 9;
 
-/// `launcher` is the pid of the parent this stage must die with; `home` is the private directory it made.
-pub(super) fn run(launcher: &str, home: &Path) -> ExitCode {
+/// `launcher` is the pid of the parent this stage must die with; `private` is the directory it made for the call.
+pub(super) fn run(launcher: &str, private: &Path) -> ExitCode {
     close_inherited_fds();
     let mut report = WorkerReport { applied: nothing_applied(), ..WorkerReport::default() };
-    if let Err(error) = sandbox_and_run(launcher, home, &mut report) {
+    if let Err(error) = sandbox_and_run(launcher, private, &mut report) {
         report.error = Some(error.to_string());
     }
     write_report(&report)
 }
 
-fn sandbox_and_run(launcher: &str, home: &Path, report: &mut WorkerReport) -> Result<()> {
+fn sandbox_and_run(launcher: &str, private: &Path, report: &mut WorkerReport) -> Result<()> {
     set_pdeathsig(Signal::SIGKILL).map_err(sys("ask to end with the launcher"))?;
     // The launcher may have ended before the request above took effect.
     if getppid().to_string() != launcher {
@@ -59,8 +64,11 @@ fn sandbox_and_run(launcher: &str, home: &Path, report: &mut WorkerReport) -> Re
         }
     } else {
         report.applied = Applied { level: DEGRADED.into(), uid: UidMode::Invoking, ..Applied::default() };
-        let plan = plan_mounts(&request.view, &request.call);
+        let mut plan = plan_mounts(&request.view, &request.call);
         report.applied.missing.extend(unexpressed(&plan, &request.view).into_iter().map(String::from));
+        // In place of the host's /tmp, for Landlock only.
+        let exec = request.view.tmp_exec;
+        plan.push(Mount { source: MountSource::Bind(private.into()), target: private.into(), read_only: false, exec });
         drop_held_capabilities()?;
         set_no_new_privs().map_err(sys("set no_new_privs"))?;
         // Before Landlock, whose rule set lets the program bind no port, and whose restriction, like seccomp's,
@@ -76,7 +84,8 @@ fn sandbox_and_run(launcher: &str, home: &Path, report: &mut WorkerReport) -> Re
     set_dumpable(false).map_err(sys("hide the flat stage from the program"))?;
     enter_workdir(&request)?;
     write_report(report);
-    run_tool(&request, home, report)
+    let [home, tmp] = PRIVATE_DIRS.map(|dir| private.join(dir));
+    run_tool(&request, &home, Some(&tmp), report)
 }
 
 /// Listens on the host's loopback and connects to the socket at its real path. Any other process of the host can
@@ -88,12 +97,11 @@ fn start_relay(route: &NetworkRoute) -> Result<()> {
 
 /// What the planned view needs and Landlock cannot give on the host's paths. `/tmp` and `/proc` are the host's.
 /// A mask is a rule that takes access away, which Landlock has none of. For the same reason a read-only input
-/// inside a writable mount (the working directory, or `/tmp`) stays writable there, and in a network call, where
-/// such an input is masked, visible.
+/// inside a writable bind (the working directory) stays writable there, and in a network call, where such an input
+/// is masked, visible. `/tmp` and `/dev/shm` get no rule at all, so an input there is reached through its own.
 fn unexpressed(plan: &[Mount], view: &FsView) -> Vec<&'static str> {
     let input = |path: &Path| view.ro_paths.iter().chain(&view.outputs_dir).any(|p| p == path);
-    let writable =
-        |mount: &Mount| !mount.read_only && matches!(mount.source, MountSource::Bind(_) | MountSource::Tmpfs);
+    let writable = |mount: &Mount| !mount.read_only && matches!(mount.source, MountSource::Bind(_));
     let mut missing = vec![FRESH_TMP, FRESH_PROC];
     if plan.iter().any(|mount| mount.source == MountSource::Empty && !input(&mount.target)) {
         missing.push(CREDENTIAL_MASKING);
@@ -110,7 +118,8 @@ fn unexpressed(plan: &[Mount], view: &FsView) -> Vec<&'static str> {
 
 /// Without a network namespace a network call is held to the proxy port by Landlock where the kernel can
 /// (spec 5.5), and otherwise only by the proxy variables. Landlock holds TCP only, so it takes seccomp's ban on
-/// every other internet socket as well. An analysis call keeps `AF_UNIX` (spec 5.4), so it stays
+/// every other internet socket as well, and it looks at the port only: any address of the host at the proxy port
+/// is reachable, whatever listens there. An analysis call keeps `AF_UNIX` (spec 5.4), so it stays
 /// apart from the user's other programs only while Landlock scopes abstract sockets and restricts connecting to
 /// socket files outside the view, and has the host's whole network without seccomp. Without a PID namespace only
 /// Landlock's signal scope keeps the call from signalling the user's other processes, the harness among them.
@@ -120,6 +129,7 @@ fn network(call: &CallKind, applied: &mut Applied) {
         CallKind::Network(_) => {
             applied.missing.push(NETWORK_NAMESPACE.into());
             applied.net = if abi >= LANDLOCK_TCP_ABI && applied.seccomp {
+                applied.missing.push(DESTINATION_ADDRESS.into());
                 NetEnforcement::LandlockPort
             } else {
                 NetEnforcement::ProxyEnvOnly
@@ -164,11 +174,13 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_input_inside_the_working_directory_or_tmp_is_missing() {
-        for inside in ["/w/in", "/tmp/in"] {
+    fn a_read_only_input_inside_the_working_directory_is_missing_but_one_in_tmp_is_not() {
+        let missing = |inside: &str| {
             let view = view(&["/e", inside]);
-            assert!(unexpressed(&plan_mounts(&view, &CallKind::Analysis), &view).contains(&RO_INSIDE), "{inside}");
-        }
+            unexpressed(&plan_mounts(&view, &CallKind::Analysis), &view).contains(&RO_INSIDE)
+        };
+        assert!(missing("/w/in"));
+        assert!(!missing("/tmp/in") && !missing("/dev/shm/in"));
         let route = NetworkRoute { proxy_socket: "/p.sock".into(), port: 3128 };
         let view = view(&["/w/in"]);
         assert!(unexpressed(&plan_mounts(&view, &CallKind::Network(route)), &view).contains(&RO_INSIDE));
@@ -216,7 +228,7 @@ mod tests {
         let applied = after(&route, Applied { landlock_abi: Some(6), seccomp: true, ..Applied::default() });
         assert_eq!(
             (applied.net, applied.missing.as_slice()),
-            (NetEnforcement::LandlockPort, &[NETWORK_NAMESPACE.into()][..])
+            (NetEnforcement::LandlockPort, &[NETWORK_NAMESPACE.into(), DESTINATION_ADDRESS.into()][..])
         );
         for lacking in [
             Applied { landlock_abi: Some(3), seccomp: true, ..Applied::default() },

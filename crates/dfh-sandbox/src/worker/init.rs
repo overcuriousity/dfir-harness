@@ -125,7 +125,7 @@ fn sandbox_and_run(uid: u32, gid: u32, report: &mut WorkerReport) -> Result<()> 
     enter_workdir(&request)?;
     grade(&mut report.applied);
     write_report(report);
-    run_tool(&request, Path::new(HOME), report)
+    run_tool(&request, Path::new(HOME), None, report)
 }
 
 pub(super) fn enter_workdir(request: &WorkerRequest) -> Result<()> {
@@ -133,11 +133,17 @@ pub(super) fn enter_workdir(request: &WorkerRequest) -> Result<()> {
         .map_err(io(format!("change to the working directory {}", request.view.workdir.display())))
 }
 
-/// Runs the requested tool with `home` as its `HOME` and fills in how it ended.
-pub(super) fn run_tool(request: &WorkerRequest, home: &Path, report: &mut WorkerReport) -> Result<()> {
+/// Runs the requested tool with `home` as its `HOME`, and `tmp`, if any, as its `TMPDIR`, and fills in how it
+/// ended.
+pub(super) fn run_tool(
+    request: &WorkerRequest,
+    home: &Path,
+    tmp: Option<&Path>,
+    report: &mut WorkerReport,
+) -> Result<()> {
     match &request.tool {
         ToolRequest::Exec { program, argv } => {
-            (report.exit, report.signal) = exec(program, argv, request, home)?;
+            (report.exit, report.signal) = exec(program, argv, request, home, tmp)?;
             report.error = report.signal.and_then(|signal| filter_kill_message(signal, &head(program)));
             Ok(())
         }
@@ -239,14 +245,20 @@ fn drop_capabilities() -> Result<()> {
 
 /// Runs the program with its stderr on stdout and returns its exit status or signal. A program that cannot be
 /// started gets a shell's message and status, since that is the program's failure, not the sandbox's.
-fn exec(program: &Path, argv: &[String], request: &WorkerRequest, home: &Path) -> Result<(Option<i32>, Option<i32>)> {
+fn exec(
+    program: &Path,
+    argv: &[String],
+    request: &WorkerRequest,
+    home: &Path,
+    tmp: Option<&Path>,
+) -> Result<(Option<i32>, Option<i32>)> {
     let output = io::stdout().as_fd().try_clone_to_owned().map_err(io("share stdout with the program's stderr"))?;
     let errors = output.try_clone().map_err(io("share stdout with the program's stderr"))?;
     let child = Command::new(program)
         .arg0(argv.first().map_or(program.as_os_str(), OsStr::new))
         .args(argv.iter().skip(1))
         .env_clear()
-        .envs(environment(request, home))
+        .envs(environment(request, home, tmp))
         .stdin(Stdio::null())
         .stdout(output)
         .stderr(errors)
@@ -280,8 +292,9 @@ fn wait_reaping(program: Pid) -> Result<(Option<i32>, Option<i32>)> {
     }
 }
 
-/// The documented environment (spec 5.4), then the request's variables, then the proxy of a network call.
-fn environment(request: &WorkerRequest, home: &Path) -> Vec<(OsString, OsString)> {
+/// The documented environment (spec 5.4), `TMPDIR` without a fresh `/tmp`, then the request's variables, then the
+/// proxy of a network call.
+fn environment(request: &WorkerRequest, home: &Path, tmp: Option<&Path>) -> Vec<(OsString, OsString)> {
     let mut path = OsString::new();
     for (i, dir) in fixed_path(&request.view).iter().enumerate() {
         if i > 0 {
@@ -296,6 +309,7 @@ fn environment(request: &WorkerRequest, home: &Path) -> Vec<(OsString, OsString)
         ("TZ".into(), "UTC".into()),
         ("TERM".into(), "dumb".into()),
     ];
+    env.extend(tmp.map(|tmp| ("TMPDIR".into(), tmp.into())));
     env.extend(request.env.iter().map(|(key, value)| (key.into(), value.into())));
     if let CallKind::Network(route) = &request.call {
         let proxy = format!("http://127.0.0.1:{}", route.port);

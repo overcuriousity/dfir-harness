@@ -7,7 +7,9 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
 
-use common::{Dirs, free_port, host_python3, pong_proxy, run, run_command, sandbox_dirs, skip};
+use common::{
+    Dirs, free_port, host_python3, landlock_enforced, pong_proxy, run, run_command, sandbox_dirs, sandbox_dirs_in, skip,
+};
 use dfh_sandbox::{CallKind, NetEnforcement, NetworkRoute, WorkerReport, WorkerRequest, worker_command};
 
 /// Debug builds only: the layers the worker treats as unavailable.
@@ -151,6 +153,122 @@ fn a_network_call_sees_neither_inputs_nor_stored_outputs() {
     assert!(!out.contains("evidence") && !out.contains("output\n"), "{out}");
 }
 
+/// The host's `/tmp` and `/dev/shm` are shared: inputs in them must stay out of a degraded network call as well.
+#[test]
+fn a_degraded_network_call_sees_neither_inputs_nor_stored_outputs_in_tmp_or_dev_shm() {
+    const NAME: &str = "a_degraded_network_call_sees_neither_inputs_nor_stored_outputs_in_tmp_or_dev_shm";
+    if denying(NAME, "userns").is_none() {
+        return;
+    }
+    if !landlock_enforced() {
+        return skip(NAME, "landlock");
+    }
+    for parent in ["/tmp", "/dev/shm"] {
+        if !Path::new(parent).is_dir() {
+            continue;
+        }
+        let dirs = sandbox_dirs_in(Path::new(parent));
+        fs::write(dirs.ro.join("evidence"), "e").unwrap();
+        fs::write(dirs.outputs.join("output"), "o").unwrap();
+        let script = r#"cat "$1/evidence" || echo inputs hidden; ls "$2" || echo outputs hidden"#;
+        let request = network(&dirs, &["sh", "-c", script, "sh", path(&dirs.ro), path(&dirs.outputs)]);
+        let (out, report) = run_command(denying(NAME, "userns").unwrap(), &request);
+        let out = text(out);
+        assert_eq!((report.applied.netns, &report.error), (false, &None), "{out}");
+        assert!(out.contains("inputs hidden") && out.contains("outputs hidden"), "{parent}: {out} {report:?}");
+        assert!(!out.lines().any(|line| line == "e" || line == "output"), "{parent}: {out}");
+    }
+}
+
+/// Prints whether the input in `$1` reads, whether it and its directory take a write, and whether the host's
+/// `/tmp` and the call's `TMPDIR` do.
+const TMP_ATTEMPTS: &str = r#"cat "$1/evidence"
+(echo x >> "$1/evidence") 2>/dev/null && echo input written || echo input not written
+(echo x > "$1/new") 2>/dev/null && echo input dir written || echo input dir not written
+(echo x > "/tmp/dfh-test-$$") 2>/dev/null && echo host tmp written || echo host tmp not written
+rm -f "/tmp/dfh-test-$$"
+(echo x > "$TMPDIR/x") 2>/dev/null && echo tmpdir written || echo tmpdir not written"#;
+
+#[test]
+fn a_degraded_analysis_call_reads_an_input_in_tmp_but_cannot_write_it() {
+    const NAME: &str = "a_degraded_analysis_call_reads_an_input_in_tmp_but_cannot_write_it";
+    if denying(NAME, "userns").is_none() {
+        return;
+    }
+    if !landlock_enforced() {
+        return skip(NAME, "landlock");
+    }
+    for parent in ["/tmp", "/dev/shm"] {
+        if !Path::new(parent).is_dir() {
+            continue;
+        }
+        let dirs = sandbox_dirs_in(Path::new(parent));
+        fs::write(dirs.ro.join("evidence"), "e\n").unwrap();
+        let request = dirs.exec(&["sh", "-c", TMP_ATTEMPTS, "sh", path(&dirs.ro)]);
+        let (out, report) = run_command(denying(NAME, "userns").unwrap(), &request);
+        let out = text(out);
+        assert_eq!((report.applied.userns, &report.error), (false, &None), "{out}");
+        assert_eq!(
+            out, "e\ninput not written\ninput dir not written\nhost tmp not written\ntmpdir written\n",
+            "{parent}: {report:?}"
+        );
+        assert!(report.applied.missing.iter().any(|m| m == "fresh /tmp"), "{report:?}");
+        assert_eq!(fs::read_to_string(dirs.ro.join("evidence")).unwrap(), "e\n");
+    }
+}
+
+#[test]
+fn without_a_network_namespace_a_program_listens_for_no_connection() {
+    const NAME: &str = "without_a_network_namespace_a_program_listens_for_no_connection";
+    let Some(command) = denying(NAME, "userns") else { return };
+    let Some(python3) = host_python3() else { return skip(NAME, "python3") };
+    let dirs = sandbox_dirs();
+    // `listen` on an unbound TCP socket would bind a port of every address without `bind`.
+    let script = r"import socket
+for name, family in (('tcp', socket.AF_INET), ('unix', socket.AF_UNIX)):
+    try:
+        socket.socket(family).listen(1)
+        print(name, 'listening')
+    except OSError as error:
+        print(name, type(error).__name__)
+";
+    let (out, report) = run_command(command, &network(&dirs, &[path(&python3), "-c", script]));
+    let out = text(out);
+    assert!(ran(&report), "{out} {report:?}");
+    if !report.applied.seccomp {
+        return skip(NAME, "seccomp");
+    }
+    assert_eq!(out, "tcp PermissionError\nunix PermissionError\n", "{report:?}");
+}
+
+#[test]
+fn a_network_call_in_its_own_namespace_opens_no_vsock_socket() {
+    const NAME: &str = "a_network_call_in_its_own_namespace_opens_no_vsock_socket";
+    let Some(python3) = host_python3() else { return skip(NAME, "python3") };
+    let dirs = sandbox_dirs();
+    // Families a network namespace does not isolate stay closed; internet, netlink and Unix sockets open.
+    let script = r"import socket
+for name, family, kind in (('vsock', 40, socket.SOCK_STREAM), ('packet', socket.AF_PACKET, socket.SOCK_RAW),
+                           ('udp', socket.AF_INET, socket.SOCK_DGRAM), ('tcp', socket.AF_INET, socket.SOCK_STREAM),
+                           ('netlink', socket.AF_NETLINK, socket.SOCK_DGRAM), ('unix', socket.AF_UNIX, socket.SOCK_STREAM)):
+    try:
+        socket.socket(family, kind).close()
+        print(name, 'allowed')
+    except OSError as error:
+        print(name, 'denied', error.errno)
+";
+    let (out, report) = run(&network(&dirs, &[path(&python3), "-c", script]));
+    let out = text(out);
+    assert!(ran(&report), "{out} {report:?}");
+    if report.applied.net != NetEnforcement::Namespace || !report.applied.seccomp {
+        return skip(NAME, "user namespaces and seccomp");
+    }
+    assert_eq!(
+        out, "vsock denied 1\npacket denied 1\nudp allowed\ntcp allowed\nnetlink allowed\nunix allowed\n",
+        "{report:?}"
+    );
+}
+
 #[test]
 fn a_network_call_may_write_to_the_tools_directory() {
     let dirs = sandbox_dirs();
@@ -195,6 +313,7 @@ fn without_a_network_namespace_landlock_limits_tcp_to_the_proxy_port() {
     let a = &report.applied;
     assert_eq!((a.level.as_str(), a.netns, a.net), ("degraded", false, NetEnforcement::LandlockPort), "{report:?}");
     assert!(a.missing.iter().any(|m| m == "network namespace"), "{report:?}");
+    assert!(a.missing.iter().any(|m| m == "destination address (Landlock limits the port only)"), "{report:?}");
     assert_eq!(out, "pong\nPermissionError\n", "{report:?}");
 }
 

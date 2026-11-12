@@ -37,6 +37,8 @@ pub const WORKER_ARG: &str = "__worker";
 const FULL: &str = "full";
 const DEGRADED: &str = "degraded";
 const OFF: &str = "off";
+/// The home and the temporary directory of a flat call, inside the private directory the launcher makes for it.
+const PRIVATE_DIRS: [&str; 2] = ["home", "tmp"];
 /// The missing phrase when the kernel refuses to create a user namespace.
 const USERNS_MISSING: &str = "user namespace";
 /// The missing phrase when it creates one but gives it no capabilities: Ubuntu's AppArmor restriction.
@@ -52,7 +54,7 @@ pub fn worker_main(args: &[String]) -> ExitCode {
         [mode] if mode == "probe-userns" => namespaces::probe(),
         [mode] if mode == "probe" => probe::run(),
         [stage, launcher] if stage == "ns" => namespaces::run(launcher),
-        [stage, launcher, home] if stage == "flat" => flat::run(launcher, Path::new(home)),
+        [stage, launcher, private] if stage == "flat" => flat::run(launcher, Path::new(private)),
         [stage, uid, gid] if stage == "init" => match (uid.parse(), gid.parse()) {
             (Ok(uid), Ok(gid)) => init::run(uid, gid),
             _ => usage(args),

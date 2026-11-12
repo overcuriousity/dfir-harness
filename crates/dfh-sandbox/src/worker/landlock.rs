@@ -68,8 +68,9 @@ pub(crate) fn apply_landlock(mounts: &[Mount], route: Option<&NetworkRoute>, nam
 
 /// The files the rule of one mount is for. Inside the namespaces, its target. Without them (the flat stage), what
 /// the mount would have shown: a bind's source, opened without following a link, since a link planted in the
-/// writable working directory would otherwise widen the rule; the host's own `/tmp`, `/dev/shm` and `/proc`; and
-/// of `/dev` the device files that the full level binds, except `tty`. A flat-stage program stays in the harness's
+/// writable working directory would otherwise widen the rule; the host's own `/proc`; and of `/dev` the device
+/// files that the full level binds, except `tty`. The host's `/tmp` and `/dev/shm` get none: every other program
+/// shares them, and inputs may lie in them. A flat-stage program stays in the harness's
 /// session, where `/dev/tty` is the harness's terminal. A file that does not exist needs no rule.
 fn rule_files(mount: &Mount, namespaced: bool) -> Result<Vec<OwnedFd>> {
     if namespaced {
@@ -77,7 +78,8 @@ fn rule_files(mount: &Mount, namespaced: bool) -> Result<Vec<OwnedFd>> {
     }
     Ok(match &mount.source {
         MountSource::Bind(source) => vec![existing(source)?],
-        MountSource::Tmpfs | MountSource::Proc => open_host(&mount.target)?.into_iter().collect(),
+        MountSource::Proc => open_host(&mount.target)?.into_iter().collect(),
+        MountSource::Tmpfs => vec![],
         MountSource::Dev => {
             let devices = DEVICES.iter().filter(|&&name| name != "tty");
             devices

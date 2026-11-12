@@ -113,9 +113,9 @@ pub(crate) fn apply_seccomp(call: &CallKind, namespaced: bool) -> Result<()> {
     Ok(())
 }
 
-/// The `EPERM` rules: the deny list, `clone` with a namespace flag, the terminal requests of `ioctl`, in an
-/// analysis call every socket that is not a Unix socket, and in a network call without a network namespace every
-/// socket that is neither a Unix socket nor TCP.
+/// The `EPERM` rules: the deny list, `clone` with a namespace flag, the terminal requests of `ioctl`, and sockets:
+/// an analysis call opens Unix sockets only; a network call in its own network namespace Unix, internet and
+/// netlink sockets; one without a network namespace Unix sockets and TCP, and it listens for no connection.
 fn denied(call: &CallKind, namespaced: bool) -> Result<Rules> {
     let mut rules: Rules = DENIED.iter().map(|&nr| (nr, vec![])).collect();
     let clone = NAMESPACE_FLAGS
@@ -140,8 +140,18 @@ fn denied(call: &CallKind, namespaced: bool) -> Result<Rules> {
             for &(nr, flags) in SENDS {
                 rules.insert(nr, vec![rule(flags, SeccompCmpOp::MaskedEq(fast_open), fast_open)?]);
             }
+            // `listen` on an unbound socket binds it to a port of every address, past Landlock's bind rule: an
+            // inbound channel from the host outside the proxy. The filter cannot tell a TCP socket from a Unix one.
+            for nr in [libc::SYS_listen, libc::SYS_accept, libc::SYS_accept4] {
+                rules.insert(nr, vec![]);
+            }
         }
-        CallKind::Network(_) => {}
+        CallKind::Network(_) => {
+            // A network namespace does not isolate every family: vsock, for one, reaches the hypervisor.
+            let families = [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK].map(word);
+            rules.insert(libc::SYS_socket, vec![conditions(families.map(|f| (0, SeccompCmpOp::Ne, f)))?]);
+            rules.insert(libc::SYS_socketpair, vec![not_unix()?]);
+        }
     }
     Ok(rules)
 }
@@ -247,12 +257,19 @@ mod tests {
     }
 
     #[test]
-    fn a_network_call_in_its_own_network_namespace_keeps_every_socket() {
+    fn only_a_network_call_without_a_network_namespace_may_not_listen() {
         let route = crate::protocol::NetworkRoute { proxy_socket: "/p.sock".into(), port: 3128 };
-        let rules = denied(&CallKind::Network(route.clone()), true).unwrap();
-        assert!(!rules.contains_key(&libc::SYS_socket));
-        assert!(rules.contains_key(&libc::SYS_clone));
-        let rules = denied(&CallKind::Network(route), false).unwrap();
+        let listening = [libc::SYS_listen, libc::SYS_accept, libc::SYS_accept4];
+        let rules = with_x32(denied(&CallKind::Network(route.clone()), true).unwrap());
+        assert!(rules.contains_key(&libc::SYS_socket) && rules.contains_key(&libc::SYS_clone));
+        assert!(!listening.iter().any(|nr| rules.contains_key(nr)));
+        let rules = with_x32(denied(&CallKind::Network(route), false).unwrap());
         assert!(rules.contains_key(&libc::SYS_socket) && rules.contains_key(&libc::SYS_socketpair));
+        for nr in listening {
+            assert_eq!(rules.get(&nr).map(Vec::len), Some(0), "{nr}");
+            if cfg!(target_arch = "x86_64") {
+                assert!(rules.contains_key(&(nr | 0x4000_0000)), "{nr}");
+            }
+        }
     }
 }

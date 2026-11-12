@@ -139,8 +139,12 @@ pub enum NetEnforcement {
     #[default]
     #[serde(rename = "none")]
     None_,
+    /// A network namespace with loopback only.
     Namespace,
+    /// Landlock allows TCP connections to the proxy port only, at any address: whatever else listens at that port
+    /// on the host is reachable too.
     LandlockPort,
+    /// Only the proxy variables.
     ProxyEnvOnly,
 }
 
