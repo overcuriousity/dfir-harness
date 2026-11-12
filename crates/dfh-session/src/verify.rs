@@ -1,6 +1,7 @@
 //! Verification of a session directory: every check of spec 8.4, with codes shared with `verify.py`.
 
 use crate::blob::blob_refs;
+use crate::export::{MANIFEST, MANIFEST_SIGNATURE, export_files};
 use crate::merkle::{self, MerkleAccumulator};
 use crate::seal::{SealFile, read_seals, seal_names};
 use crate::{Entry, EntryType, FORMAT, Gpg, Hash, Result, SessionError, SignatureCheck};
@@ -114,11 +115,8 @@ pub struct VerifyOptions<'a> {
 /// Verifies a session directory, or the `session/` of an export folder. Tampering is reported as findings;
 /// `Err` only when the log exists but cannot be read.
 pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report> {
-    let session_dir = if target.join("MANIFEST.sha256").is_file() && target.join("session").is_dir() {
-        target.join("session")
-    } else {
-        target.to_path_buf()
-    };
+    let is_export = target.join(MANIFEST).is_file() && target.join("session").is_dir();
+    let session_dir = if is_export { target.join("session") } else { target.to_path_buf() };
     let mut report = Report::default();
     let log_path = session_dir.join("log.jsonl");
     let bytes = match std::fs::read(&log_path) {
@@ -198,6 +196,9 @@ pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report> {
     }
 
     check_requests(&entries, options.rebuilder, &mut report);
+    if is_export {
+        check_manifest(target, options.gpg, &mut report);
+    }
     // `OK seal`: a signed seal whose signature was checked and that no FAIL finding names, copy findings included;
     // so never an unsigned seal, nor any seal when gpg is missing
     let failed: HashSet<&str> = report
@@ -332,7 +333,7 @@ fn check_blobs(session_dir: &Path, entries: &[(usize, Entry)], report: &mut Repo
 }
 
 /// Size and SHA-256 of a file, read in pieces because a blob can be a gigabyte.
-fn file_digest(path: &Path) -> std::io::Result<(u64, String)> {
+pub(crate) fn file_digest(path: &Path) -> std::io::Result<(u64, String)> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 16];
@@ -524,5 +525,121 @@ fn check_requests(entries: &[(usize, Entry)], rebuilder: Option<&dyn RequestRebu
                 format!("the request of line {number} was not checked: {why}"),
             ),
         }
+    }
+}
+
+/// Check 9, for an export folder: `MANIFEST.sha256` lists exactly the folder's files with their SHA-256, and is signed.
+fn check_manifest(target: &Path, gpg: Option<&Gpg>, report: &mut Report) {
+    let manifest = match std::fs::read(target.join(MANIFEST)) {
+        Ok(bytes) => {
+            check_listing(target, &bytes, report);
+            bytes
+        }
+        Err(error) => {
+            report.add(Level::Fail, "manifest_mismatch", format!("{MANIFEST} cannot be read: {error}"));
+            Vec::new()
+        }
+    };
+
+    let signature = match std::fs::read_to_string(target.join(MANIFEST_SIGNATURE)) {
+        Ok(signature) => signature,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            report.add(Level::Warn, "manifest_unsigned", format!("{MANIFEST} is not signed"));
+            return;
+        }
+        Err(error) => {
+            report.add(Level::Fail, "manifest_signature", format!("{MANIFEST_SIGNATURE} cannot be read: {error}"));
+            return;
+        }
+    };
+    let Some(gpg) = gpg else {
+        if !report.findings.iter().any(|finding| finding.code == "gpg_missing") {
+            report.add(
+                Level::Fail,
+                "gpg_missing",
+                "the manifest is signed, but gpg is not installed to check it".into(),
+            );
+        }
+        return;
+    };
+    let check = gpg.verify_detached(&signature, &manifest);
+    if !check.valid {
+        if check.status == "no public key" {
+            let key = check.key_id.as_deref().unwrap_or("unknown");
+            report.add(
+                Level::Fail,
+                "key_unknown",
+                format!("{MANIFEST} is signed by key {key}, which is not in the keyring"),
+            );
+        } else {
+            report.add(
+                Level::Fail,
+                "manifest_signature",
+                format!("the signature of {MANIFEST} is invalid: {}", check.status),
+            );
+        }
+        return;
+    }
+    let fingerprint = check.fingerprint.clone().unwrap_or_default();
+    if !is_trusted(&check) {
+        let trust = check.trust.as_deref().unwrap_or("no trust");
+        report.add(
+            Level::Fail,
+            "key_untrusted",
+            format!("{MANIFEST} is signed by key {fingerprint}, which is not trusted ({trust})"),
+        );
+    }
+    if check.key_expired {
+        report.add(Level::Warn, "key_expired", format!("the key {fingerprint} that signed {MANIFEST} has expired"));
+    }
+    if !report.signers.contains(&fingerprint) {
+        let user = check.username.as_deref().unwrap_or("no user id");
+        report.add(Level::Note, "signer", format!("{fingerprint} {user}"));
+        report.signers.push(fingerprint);
+    }
+}
+
+/// Every line of the manifest is `<sha256>  <path>` of a file that has that SHA-256, and every file has a line.
+fn check_listing(target: &Path, manifest: &[u8], report: &mut Report) {
+    let mut mismatch = |message: String| {
+        report.add(Level::Fail, "manifest_mismatch", message);
+    };
+    let Ok(text) = std::str::from_utf8(manifest) else {
+        return mismatch(format!("{MANIFEST} is not UTF-8 text"));
+    };
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    let mut listed: BTreeMap<&str, &str> = BTreeMap::new();
+    for (index, line) in lines.iter().enumerate() {
+        let bytes = line.as_bytes();
+        let well_formed = bytes.len() > 66
+            && bytes[..64].iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && &bytes[64..66] == b"  ";
+        if !well_formed {
+            mismatch(format!("line {} of {MANIFEST} is not \"<sha256>  <path>\"", index + 1));
+            continue;
+        }
+        // the first 66 bytes are ASCII, so these are character boundaries
+        let (digest, path) = (&line[..64], &line[66..]);
+        if listed.insert(path, digest).is_some() {
+            mismatch(format!("{path} is listed twice in {MANIFEST}"));
+        }
+    }
+    let files: BTreeMap<String, std::path::PathBuf> = match export_files(target) {
+        Ok(files) => files.into_iter().collect(),
+        Err(error) => return mismatch(format!("the export folder cannot be listed: {error}")),
+    };
+    for (path, digest) in &listed {
+        match files.get(*path).map(|file| file_digest(file)) {
+            None => mismatch(format!("{path} is listed in {MANIFEST} but missing")),
+            Some(Err(error)) => mismatch(format!("{path} cannot be read: {error}")),
+            Some(Ok((_, found))) if found != *digest => mismatch(format!("{path} has changed since the export")),
+            Some(Ok(_)) => {}
+        }
+    }
+    for path in files.keys().filter(|path| !listed.contains_key(path.as_str())) {
+        mismatch(format!("{path} is not listed in {MANIFEST}"));
     }
 }
