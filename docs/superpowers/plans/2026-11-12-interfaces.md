@@ -549,7 +549,10 @@ pub struct RunnerConfig { pub exe: PathBuf, pub workdir: PathBuf, pub ro_paths: 
                                                                      // wrote `sandbox.available` into the `session`
                                                                      // entry before the runner existed): `new` takes
                                                                      // it as `available` and probes no more; `None`:
-                                                                     // `new` probes with the session's view
+                                                                     // `new` probes with the session's view (a probe
+                                                                     // without one, as run-tool's, lacks the degraded
+                                                                     // phrases only that view needs, e.g. RO_INSIDE;
+                                                                     // each call's `applied` still has them)
 pub struct SandboxSettings { pub level: dfh_sandbox::LevelRequest, pub memory_mb: u64, pub pids: u64,
     pub timeout_s: u64, pub max_timeout_s: u64, pub tmp_exec: bool, pub tools_dir: PathBuf,
     pub system_paths: Vec<PathBuf>, pub env: BTreeMap<String, String> }
@@ -586,8 +589,8 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
   refused start leaves nothing behind. It makes the harness process non-dumpable, runs the probe once with the
   session's view (unless `probed` carries one) and calls `cgroup::detect()` once. A call group that cannot be made
   leaves that call under rlimits, and its `applied.missing` names `cgroup limits` and the report is graded again
-  (`Applied::grade`); with a delegation the expected `cgroup` is true, so the difference shows. A kernel without `memory.swap.max` (no swap accounting) gets
-  no swap limit and nothing more is recorded.
+  (`Applied::grade`); with a delegation the expected `cgroup` is true, so the difference shows. A kernel without
+  `memory.swap.max` (no swap accounting) gets no swap limit and nothing more is recorded.
 - `new` creates every hidden directory (0700), the allow file's directory, the allow file and its `.lock` (0600)
   where they are missing (`create_new`; an existing one is never opened for writing), so that each mask has a real
   target, and refuses a hidden path that is or holds the
@@ -602,8 +605,8 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
 - `exec` resolves its program with `resolve_program`; either `Unresolved` is an `[t12 error]` result (`policy.by`
   `not_found`) with the same sentence, "`<argv0>` is not a program the sandbox can run; …", so that a call cannot
   learn whether a host path exists; nothing is read. The question, the rule remembered for a path or tools-directory
-  program, `program.path` and the worker's `program` are the canonical `Program::path`. The hash races the call's cancellation: an abort while hashing is `[t12 aborted]`
-  (`policy` deny, `by` `withdrawn`) and stops the hashing.
+  program, `program.path` and the worker's `program` are the canonical `Program::path`. The hash races the call's
+  cancellation: an abort while hashing is `[t12 aborted]` (`policy` deny, `by` `withdrawn`) and stops the hashing.
 - The `tool_call` entry's `sandbox` is the probe's `Applied` (`cgroup` set when a subtree is delegated; at the level
   `off`, the `off` report); `null` for a call that does not run. The comparison behind `sandbox_change` ignores
   `net` and `missing`, which depend on the call.
