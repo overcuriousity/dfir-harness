@@ -12,6 +12,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Exposes the crate-private proxy items to this crate's own integration tests.
+testkit = []
+
 [dependencies]
 dfh-session = { path = "../dfh-session" }
 dfh-sandbox = { path = "../dfh-sandbox" }
@@ -26,5 +30,6 @@ httparse.workspace = true
 toml_edit.workspace = true
 
 [dev-dependencies]
+dfh-agent = { path = ".", features = ["testkit"] }
 tempfile.workspace = true
 insta.workspace = true

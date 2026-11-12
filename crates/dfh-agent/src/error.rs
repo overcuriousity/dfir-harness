@@ -11,6 +11,8 @@ pub enum AgentError {
     AllowType { path: PathBuf, key: String },
     #[error("The working directory {} is not valid UTF-8, so it cannot be a key of the allow file.", path.display())]
     AllowWorkdir { path: PathBuf },
+    #[error("The network proxy could not listen on {}: {}.", path.display(), sentence_tail(source.to_string()))]
+    ProxyListen { path: PathBuf, source: std::io::Error },
 }
 
 pub type Result<T> = std::result::Result<T, AgentError>;

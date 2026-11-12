@@ -517,6 +517,7 @@ dependencies = [
 name = "dfh-agent"
 version = "2026.11.0"
 dependencies = [
+ "dfh-agent",
  "dfh-provider",
  "dfh-sandbox",
  "dfh-session",
