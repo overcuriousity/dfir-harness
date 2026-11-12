@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::error::{CliError, Result};
+use crate::paths;
 
 macro_rules! choice {
     ($(#[$m:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
@@ -103,7 +104,7 @@ impl Default for SandboxSection {
             timeout_s: 600,
             max_timeout_s: 3600,
             tmp_exec: false,
-            tools_dir: PathBuf::from("~/.local/share/dfir-harness/tools"),
+            tools_dir: PathBuf::from(DEFAULT_TOOLS_DIR),
             system_paths: ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt"]
                 .map(PathBuf::from)
                 .into(),
@@ -149,6 +150,7 @@ pub struct Config {
     pub log: LogSection,
 }
 
+const DEFAULT_TOOLS_DIR: &str = "~/.local/share/dfir-harness/tools";
 const FILE_NAME: &str = "config.toml";
 const ENV_PREFIX: &str = "DFIR_HARNESS__";
 
@@ -183,20 +185,24 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
         Err(source) => return Err(CliError::Io { path, source }),
     };
-    for (key, raw) in env {
-        if let Some(rest) = key.strip_prefix(ENV_PREFIX) {
-            let parts: Vec<String> = rest.split("__").map(str::to_lowercase).collect();
-            set_path(&mut table, &parts, parse_value(raw));
+    for (var, raw) in env {
+        if let Some(rest) = var.strip_prefix(ENV_PREFIX) {
+            apply_override(&mut table, var, rest, raw)?;
         }
     }
     check_keys(&table)?;
     let mut config: Config = table.try_into().map_err(|e: toml::de::Error| bad(format!("{}.", e.message())))?;
     let home = env.get("HOME").map(String::as_str);
-    config.sandbox.tools_dir = expand_tilde(&config.sandbox.tools_dir.to_string_lossy(), home).into();
-    config.log.seal_dir = expand_tilde(&config.log.seal_dir, home);
+    let tools_dir = config.sandbox.tools_dir.to_string_lossy().into_owned();
+    config.sandbox.tools_dir = if tools_dir == DEFAULT_TOOLS_DIR {
+        paths::data_dir(env).join("tools")
+    } else {
+        expand_tilde(&tools_dir, home, "sandbox.tools_dir")?.into()
+    };
+    config.log.seal_dir = expand_tilde(&config.log.seal_dir, home, "log.seal_dir")?;
     for (name, model) in &mut config.models {
-        model.file = expand_tilde(&model.file, home);
-        model.api_key_file = expand_tilde(&model.api_key_file, home);
+        model.file = expand_tilde(&model.file, home, &format!("models.{name}.file"))?;
+        model.api_key_file = expand_tilde(&model.api_key_file, home, &format!("models.{name}.api_key_file"))?;
         if !model.api_key_file.is_empty() {
             let text = std::fs::read_to_string(&model.api_key_file).map_err(|e| {
                 bad(format!("cannot read api_key_file `{}` of model `{name}`: {}.", model.api_key_file, e.kind()))
@@ -207,11 +213,79 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
     Ok(config)
 }
 
-fn parse_value(raw: &str) -> toml::Value {
-    match format!("v = {raw}").parse::<toml::Table>() {
-        Ok(mut t) => t.remove("v").unwrap_or_else(|| toml::Value::String(raw.into())),
-        Err(_) => toml::Value::String(raw.into()),
+#[derive(PartialEq)]
+enum Kind {
+    Str,
+    Int,
+    Bool,
+    Any,
+}
+
+fn kind_of(path: &[String]) -> Kind {
+    let p: Vec<&str> = path.iter().map(String::as_str).collect();
+    match p.as_slice() {
+        ["default_model"] => Kind::Str,
+        ["models", _, "context_window" | "max_tokens" | "idle_timeout_s"] => Kind::Int,
+        ["models", _, "images"] => Kind::Bool,
+        ["models", _, "sampling", ..] => Kind::Any,
+        ["models", _, _] => Kind::Str,
+        ["sandbox", "memory_mb" | "pids" | "timeout_s" | "max_timeout_s"] => Kind::Int,
+        ["sandbox", "tmp_exec"] => Kind::Bool,
+        ["sandbox", "system_paths"] => Kind::Any,
+        ["sandbox", "env", _] => Kind::Str,
+        ["sandbox", _] | ["network", _] => Kind::Str,
+        ["log", "hash_inputs"] => Kind::Bool,
+        ["log", _] => Kind::Str,
+        _ => Kind::Any,
     }
+}
+
+/// Schema keys are case-insensitive; environment names, sampling parameters and model names keep their spelling.
+fn resolve_path(table: &toml::Table, rest: &str) -> Vec<String> {
+    let raw: Vec<&str> = rest.split("__").collect();
+    let mut out: Vec<String> = Vec::new();
+    for (i, part) in raw.iter().enumerate() {
+        let lower = part.to_lowercase();
+        let preserved = match out.first().map(String::as_str) {
+            Some("models") => match i {
+                1 => {
+                    let existing = table
+                        .get("models")
+                        .and_then(toml::Value::as_table)
+                        .and_then(|m| m.keys().find(|k| k.to_lowercase() == lower));
+                    out.push(existing.cloned().unwrap_or_else(|| (*part).to_string()));
+                    continue;
+                }
+                _ => out.get(2).map(String::as_str) == Some("sampling") && i >= 3,
+            },
+            Some("sandbox") => out.get(1).map(String::as_str) == Some("env") && i >= 2,
+            _ => false,
+        };
+        out.push(if preserved { (*part).to_string() } else { lower });
+    }
+    out
+}
+
+fn apply_override(table: &mut toml::Table, var: &str, rest: &str, raw: &str) -> Result<()> {
+    let path = resolve_path(table, rest);
+    let key = path.join(".");
+    let refuse = |what: &str| bad(format!("{var} sets `{key}`, which must be {what}."));
+    let value = match kind_of(&path) {
+        Kind::Str => toml::Value::String(raw.to_string()),
+        kind => {
+            let parsed = format!("v = {raw}").parse::<toml::Table>().ok().and_then(|mut t| t.remove("v"));
+            match (kind, parsed) {
+                (Kind::Int, Some(v @ toml::Value::Integer(_))) => v,
+                (Kind::Int, _) => return Err(refuse("an integer")),
+                (Kind::Bool, Some(v @ toml::Value::Boolean(_))) => v,
+                (Kind::Bool, _) => return Err(refuse("true or false")),
+                (_, Some(v)) => v,
+                (_, None) => toml::Value::String(raw.to_string()),
+            }
+        }
+    };
+    set_path(table, &path, value);
+    Ok(())
 }
 
 fn set_path(table: &mut toml::Table, parts: &[String], value: toml::Value) {
@@ -259,10 +333,13 @@ fn check_table(table: &toml::Table, known: &[&str], prefix: &str) -> Result<()> 
     }
 }
 
-fn expand_tilde(value: &str, home: Option<&str>) -> String {
-    match (value.strip_prefix('~'), home) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
-        _ => value.to_string(),
+fn expand_tilde(value: &str, home: Option<&str>, key: &str) -> Result<String> {
+    match value.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => match home {
+            Some(home) => Ok(format!("{home}{rest}")),
+            None => Err(bad(format!("`{key}` starts with `~` but HOME is not set; write an absolute path."))),
+        },
+        _ => Ok(value.to_string()),
     }
 }
 
@@ -357,14 +434,14 @@ context_window = 65536
     fn an_environment_variable_can_define_a_whole_model() {
         let empty = tempfile::tempdir().unwrap();
         let e = env(&[
-            ("DFIR_HARNESS__DEFAULT_MODEL", "m"),
+            ("DFIR_HARNESS__DEFAULT_MODEL", "M"),
             ("DFIR_HARNESS__MODELS__M__API", "anthropic"),
             ("DFIR_HARNESS__MODELS__M__BASE_URL", "http://h/v1"),
             ("DFIR_HARNESS__MODELS__M__NAME", "n"),
             ("DFIR_HARNESS__MODELS__M__CONTEXT_WINDOW", "1000"),
         ]);
         let c = load(empty.path(), &e).unwrap();
-        assert_eq!(c.models["m"].api.as_str(), "anthropic");
+        assert_eq!(c.models["M"].api.as_str(), "anthropic");
     }
 
     #[test]
@@ -439,5 +516,70 @@ context_window = 65536
         let c = load(config_dir.path(), &BTreeMap::new()).unwrap();
         assert_eq!(c.sandbox.memory_mb, 4096);
         assert!(elsewhere.path().join("config.toml").exists());
+    }
+
+    fn env_error(toml: &str, pairs: &[(&str, &str)]) -> String {
+        load(dir_with(toml).path(), &env(pairs)).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn string_keys_keep_hex_digit_and_boolean_looking_values() {
+        for v in ["0xABCDEF12", "1234567890", "1234E567", "true", "70"] {
+            let c = load(
+                dir_with(MINIMUM).path(),
+                &env(&[("DFIR_HARNESS__LOG__GPG_KEY", v), ("DFIR_HARNESS__MODELS__LOCAL__NAME", v)]),
+            )
+            .unwrap();
+            assert_eq!(c.log.gpg_key, v);
+            assert_eq!(c.models["local"].name, v);
+        }
+    }
+
+    #[test]
+    fn a_non_numeric_value_for_an_integer_key_is_refused_naming_the_key() {
+        let err = env_error(MINIMUM, &[("DFIR_HARNESS__SANDBOX__MEMORY_MB", "lots")]);
+        assert!(err.contains("sandbox.memory_mb"), "{err}");
+        assert!(err.contains("DFIR_HARNESS__SANDBOX__MEMORY_MB"), "{err}");
+    }
+
+    #[test]
+    fn a_non_boolean_value_for_a_boolean_key_is_refused_naming_the_key() {
+        let err = env_error(MINIMUM, &[("DFIR_HARNESS__LOG__HASH_INPUTS", "yes")]);
+        assert!(err.contains("log.hash_inputs"), "{err}");
+    }
+
+    #[test]
+    fn sandbox_env_names_keep_their_case() {
+        let c = load(
+            dir_with(MINIMUM).path(),
+            &env(&[("DFIR_HARNESS__SANDBOX__ENV__LANG", "C"), ("DFIR_HARNESS__SANDBOX__ENV__Foo", "1")]),
+        )
+        .unwrap();
+        assert_eq!(c.sandbox.env["LANG"], "C");
+        assert_eq!(c.sandbox.env["Foo"], "1");
+        assert_eq!(c.sandbox.env.len(), 2);
+    }
+
+    #[test]
+    fn sampling_names_keep_their_case_and_types() {
+        let c =
+            load(dir_with(MINIMUM).path(), &env(&[("DFIR_HARNESS__MODELS__LOCAL__SAMPLING__Top_P", "0.9")])).unwrap();
+        assert_eq!(c.models["local"].sampling["Top_P"].as_float(), Some(0.9));
+    }
+
+    #[test]
+    fn an_override_matches_a_model_defined_with_other_capitals() {
+        let d = dir_with(&MINIMUM.replace("models.local", "models.Local"));
+        let c = load(d.path(), &env(&[("DFIR_HARNESS__MODELS__LOCAL__NAME", "x")])).unwrap();
+        assert_eq!(c.models.len(), 1);
+        assert_eq!(c.models["Local"].name, "x");
+    }
+
+    #[test]
+    fn a_tilde_path_without_home_is_refused_naming_the_key() {
+        let err = env_error(MINIMUM, &[("DFIR_HARNESS__LOG__SEAL_DIR", "~/seals")]);
+        assert!(err.contains("log.seal_dir"), "{err}");
+        let c = load(dir_with(MINIMUM).path(), &BTreeMap::new()).unwrap();
+        assert!(c.sandbox.tools_dir.is_absolute());
     }
 }
