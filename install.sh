@@ -46,5 +46,5 @@ echo "Installed $prefix/bin/$app"
 doc="$prefix/share/$app"
 mkdir -p "$doc"
 for f in AIRGAP.md THIRD-PARTY-LICENSES config.example.toml; do
-  [ -f "$f" ] && install -m 0644 "$f" "$doc/$f"
+  if [ -f "$f" ]; then install -m 0644 "$f" "$doc/$f"; fi
 done
