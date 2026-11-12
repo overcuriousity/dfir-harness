@@ -49,9 +49,9 @@ Tasks 2 to 4 fill this table in and commit the plan with `git add -f`. Later tas
 
 | Risk | Route taken (intended or fallback) | Evidence |
 |---|---|---|
-| Namespace sequence without `unsafe` | | |
-| Invoking uid inside the sandbox | | |
-| Fresh `/proc` | | |
+| Namespace sequence without `unsafe` | intended: launcher, `unshare(USER\|NS\|PID\|NET\|IPC\|UTS)` + id maps, init as PID 1, private `/`, tmpfs root on `/tmp` with `/usr` read-only and `/lib`, `/lib64`, `/bin` as on the host (link or read-only bind), `pivot_root`, nested `unshare(USER)`; all through `nix` and `caps`, no `unsafe` | kernel 6.18.44, run as root here; also passed by hand as uid 65534 (`setpriv --reuid 65534`); `tests/proof.rs`: `a_program_runs_as_the_invoking_user_inside_a_fresh_root`, `the_program_is_pid_2_under_an_init_that_is_pid_1` |
+| Invoking uid inside the sandbox | intended: nested user namespace maps `<uid> 0 1`; init then clears the bounding, ambient, inheritable, effective and permitted sets (`caps`) in every case, since uid 0 keeps its capabilities across exec | kernel 6.18.44, root here (uid=0 printed), uid=65534 by hand; `the_program_runs_with_no_capabilities_and_an_empty_bounding_set` (`CapEff` and `CapBnd` all zero; without the drop both read `000001ffffffffff`) |
+| Fresh `/proc` | intended: `mount("proc")` in the new PID namespace, `nosuid,nodev,noexec`; no `EPERM` | kernel 6.18.44, root here; `the_program_is_pid_2_under_an_init_that_is_pid_1` (`Pid: 2`, `PPid: 1` read from the fresh `/proc`) |
 | Loopback up | | |
 | cgroup v2 delegation | | |
 | Unprivileged path on a stock runner | | |
