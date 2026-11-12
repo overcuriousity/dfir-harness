@@ -703,8 +703,9 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
 - `Config::runner_config(&self, flags: &RunFlags, exe: PathBuf, workdir: PathBuf) -> RunnerConfig` (stage 2):
   `RunFlags` is `--ro`, `--profile`, `--network`, `--sandbox`, shared by the agent and `run-tool`, and overrides the
   file; `hidden` is the config directory, the sessions root (not the data directory, which holds the default tools
-  directory), `log.seal_dir`, and each `models.*.file` and `models.*.api_key_file` that exists (a missing file is
-  left out: the runner would create it as a directory); `allow_file` is `<config dir>/allow.toml`. `load` records both directories on the `Config`.
+  directory), and the `log.seal_dir`, each `models.*.file` and each `models.*.api_key_file` that exists (a missing
+  one is left out: the runner would create it as a directory, and a missing seal folder is usually an unmounted drive,
+  which stage 1 never creates either); `allow_file` is `<config dir>/allow.toml`. `load` records both directories on the `Config`.
 - `run-tool`: one `ToolCall` as JSON on stdin; stderr `session: <dir>`, then `sandbox: <summary>` (`sandbox: off`
   and a sentence at the level `off`); below the full level a warning names the session and config directories a call
   can reach: those inside the working directory or an input, or all of them when neither Landlock nor a mount

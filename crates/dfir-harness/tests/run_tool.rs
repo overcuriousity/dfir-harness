@@ -218,6 +218,25 @@ fn the_session_entry_has_every_key_of_its_interface() {
 }
 
 #[test]
+fn a_seal_directory_that_does_not_exist_is_not_created_by_run_tool() {
+    let env = Env::new();
+    // As on an unplugged drive: the folder above it exists, the seal folder does not.
+    let seals = env.data.path().join("usb/seals");
+    std::fs::create_dir(env.data.path().join("usb")).unwrap();
+    std::fs::create_dir_all(env.harness_config_dir()).unwrap();
+    std::fs::write(
+        env.harness_config_dir().join("config.toml"),
+        format!("[log]\nseal_dir = \"{}\"\n", seals.display()),
+    )
+    .unwrap();
+    std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
+    let ran = env.run_tool(&[], r#"{"tool":"read","path":"note.txt"}"#);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.starts_with("[t1 ok]\n"), "{}", ran.stdout);
+    assert!(!seals.exists(), "{}", ran.stderr);
+}
+
+#[test]
 fn sandbox_off_is_announced() {
     let env = Env::new();
     std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();

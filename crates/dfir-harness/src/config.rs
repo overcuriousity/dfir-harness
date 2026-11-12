@@ -207,13 +207,14 @@ impl Config {
         }
     }
 
-    /// What no tool call may see: the config directory, the sessions root rather than the whole data directory
-    /// (which holds the default tools directory) and the seal directory, each created where it is missing; and
-    /// every model's weights and key file that exists, a file the runner must not turn into a directory.
+    /// What no tool call may see: the config directory and the sessions root rather than the whole data directory
+    /// (which holds the default tools directory), each created where it is missing; and the seal directory and
+    /// every model's weights and key file that exists. A missing seal directory is usually an unmounted drive, which
+    /// the runner must not create on the local disk; a missing file must not become a directory.
     fn hidden(&self) -> Vec<PathBuf> {
-        let dirs = [self.config_dir.clone(), self.sessions_root.clone(), PathBuf::from(&self.log.seal_dir)]
-            .into_iter()
-            .filter(|dir| !dir.as_os_str().is_empty());
+        let dirs = [self.config_dir.clone(), self.sessions_root.clone()].into_iter();
+        let seal_dir =
+            Some(PathBuf::from(&self.log.seal_dir)).filter(|dir| !dir.as_os_str().is_empty() && dir.exists());
         let files = self
             .models
             .values()
@@ -221,7 +222,7 @@ impl Config {
             .filter(|file| !file.is_empty())
             .map(PathBuf::from)
             .filter(|file| file.exists());
-        dirs.chain(files).collect()
+        dirs.chain(seal_dir).chain(files).collect()
     }
 }
 
@@ -713,6 +714,7 @@ context_window = 65536
         let d = tempfile::tempdir().unwrap();
         let base = d.path().canonicalize().unwrap();
         let (seals, key, weights) = (base.join("seals"), base.join("key"), base.join("w.gguf"));
+        std::fs::create_dir(&seals).unwrap();
         std::fs::write(&key, "secret\n").unwrap();
         std::fs::write(&weights, "gguf").unwrap();
         let toml = format!(
@@ -731,6 +733,9 @@ context_window = 65536
             assert!(r.hidden.contains(hidden), "{} not in {:?}", hidden.display(), r.hidden);
         }
         assert!(!r.hidden.contains(&base.join("missing.gguf")), "{:?}", r.hidden);
+        std::fs::remove_dir(&seals).unwrap();
+        let r = c.runner_config(&none, "/bin/h".into(), "/w".into());
+        assert!(!r.hidden.contains(&seals), "a missing seal directory is not hidden: {:?}", r.hidden);
     }
 
     #[test]
