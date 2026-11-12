@@ -1,52 +1,61 @@
-# Handoff: dfir-harness, design to plan
+# Handoff: dfir-harness, plan to implementation
 
-Written 2026-11-12 at the end of the design session. The next session writes the implementation plan; a later one
-implements it.
+Written 2026-11-12 at the end of the planning session. The next session implements stage 1. No code exists yet.
 
 ## State
 
-- The design spec is `docs/superpowers/specs/2026-11-12-dfir-harness-design.md`. Read it in full before anything else.
-- The repository holds only `.gitignore`, the spec and this file. Nothing is scaffolded and no code exists.
-- The user read the design section by section and approved each part, then asked for the spec to be written and
-  moved on to planning without requesting changes. Treat the spec as approved, with one caveat below.
-- `docs/superpowers/` is in `.gitignore` (the manifest forbids committing generated specs and plans). The spec and
-  this file were force-added on the user's explicit request. The plan must be committed the same way
-  (`git add -f`), because the implementation session can only get it from the branch.
+- Design spec: `docs/superpowers/specs/2026-11-12-dfir-harness-design.md`. Approved by the user section by section.
+- Plans, one per stage of spec section 14, in `docs/superpowers/plans/`:
+
+| File | Stage | Tasks |
+|---|---|---|
+| `2026-11-12-interfaces.md` | the contract all six plans share | sections I0 to I9 |
+| `2026-11-12-stage-1-scaffold-session-log.md` | workspace, `dfh-session`, `verify`/`export`/`seal` | 10 |
+| `2026-11-12-stage-2-sandbox-policy.md` | `dfh-sandbox`, policy, `allow.toml`, proxy, `run-tool` | 14 |
+| `2026-11-12-stage-3-first-agent.md` | `dfh-provider`, the loop, print and JSON modes | 12 |
+| `2026-11-12-stage-4-sessions-control.md` | resume, branching, compaction, steering, abort, RPC | 8 |
+| `2026-11-12-stage-5-tui.md` | the terminal interface | 9 |
+| `2026-11-12-stage-6-release.md` | musl builds, bundle, installer, documents | 7 |
+
+- The user has not yet read the plans or the decisions in I0 of the interface file. Ask before starting whether
+  they want to change any; then treat them as settled.
+- `docs/superpowers/` is in `.gitignore` (the manifest forbids committing generated specs and plans). Everything
+  under it was force-added on the user's explicit request. Changes to plans and the interface file are committed
+  the same way (`git add -f`).
 
 ## Next step
 
-Write the implementation plans for **all six stages** (spec section 14), using the `writing-plans` skill. The user
-decided this after the design session first proposed planning stage 1 alone. Do not re-run brainstorming.
+Implement stage 1 from its plan, with `superpowers:subagent-driven-development` or `superpowers:executing-plans`
+(ask the user which). One stage per session is a sensible size; stage 2 may need two.
 
-- One plan file per stage, `docs/superpowers/plans/2026-11-12-stage-N-<topic>.md`, so each can be executed and
-  checked on its own.
-- Later stages depend on interfaces that earlier stages produce. To keep six plans written in advance consistent,
-  fix the cross-crate interfaces first (the public types and function signatures of `dfh-session`, `dfh-sandbox`,
-  `dfh-provider` and `dfh-agent`) and have every plan name the ones it relies on.
-- Each plan from stage 2 on starts with a task that checks those interfaces against what the previous stage really
-  built and corrects the plan before continuing. The implementation session will be a different model with no
-  memory of the planning.
-- Stage 2 starts with the proof tasks for the risks in spec section 15, each with its fallback written out as an
-  alternative branch of the plan.
-- Each stage ends with its tests green and something runnable. Stage 1 ends with: the workspace building under the
-  manifest's lints, `dfh-session` complete, and `verify`, `export` and `seal` working from the command line against a
-  session written by a test.
+- Read the spec in full, then `2026-11-12-interfaces.md`, then the stage plan.
+- Every plan from stage 2 on begins with a task that checks the interface file against the code the previous stage
+  produced. The code wins; correct the file and the plan, then continue.
+- Stage 2 begins with three proof tasks for the risks of spec section 15. Each has its fallback written out. Their
+  results go into the *Proof results* table of that plan.
+- Stage 6 stops before tagging: publishing a release needs the user's explicit go-ahead.
 
-## Caveat: decisions the user did not explicitly confirm
+## Decisions taken while planning, not yet confirmed by the user
 
-These were decided while writing the spec and listed to the user, who did not comment on them individually:
+The full list with reasons is I0 of the interface file (D1 to D27). The ones most likely to draw an objection:
 
-- Models are named entries in `config.toml` with `default_model`.
-- Tool processes get a clean environment; `TZ` defaults to UTC.
-- A 10-minute default timeout per tool call, up to an hour on request.
-- `/tmp` forbids execution unless `sandbox.tmp_exec` is set.
-- Credential files under `/etc` are masked.
-- "Allow in this directory" matches the exact working directory, not subdirectories.
-- `export` writes a folder, not an archive.
-- `find` is on the built-in never-asks list despite `find -exec`.
-- The seccomp filter is a deny list.
+| # | Decision |
+|---|---|
+| D3 | The stored output of `read` is the answer handed back, not a copy of the file read. |
+| D4 | `exec` output beyond 1 GiB is discarded and the result says so. |
+| D6 | "Signed later" is detected from the signature time being more than 300 s after the seal's creation time. |
+| D14, D15 | Hand-written argument validation and a hand-written HTTP proxy, instead of `jsonschema` and `hyper`. |
+| D20 | `verify.py` trusts the caller's keyring; keys shipped in an export are used only with `--bundled-keys`, as a warning. |
+| D23 | Anthropic requests send API version `2026-10-21`; on it, `temperature`, `top_p` and `top_k` are rejected by the server. |
+| D24 | Thinking blocks are replayed only from after the newest compaction, resume or model change. The spec says "replayed to Anthropic endpoints for the same model"; current Claude models reject a replayed block once earlier history was edited, which keep-tail compaction does. |
+| D26 | A running agent never lets gpg take the terminal; a key that needs a terminal pinentry gives an unsigned seal, signed later from a shell. |
+| Stage 5 | The approval dialog ignores keys for its first 500 ms; a prompt that must start with `/` is typed with `//`. |
+| Stage 2 | A 32-bit program on x86_64 is killed by the system-call filter (a property of `seccompiler`'s architecture check). |
 
-The binary name `dfir-harness` and the BSD-3-Clause licence were stated as assumed defaults and not objected to.
+From the design session, also unconfirmed individually: models as named entries with `default_model`; clean
+environment with `TZ=UTC`; 10-minute default timeout; `/tmp` without execution unless `sandbox.tmp_exec`; credential
+files under `/etc` masked; "this directory" means the exact directory; `export` writes a folder; `find` on the
+never-asks list; the seccomp filter is a deny list; binary name `dfir-harness`; licence BSD-3-Clause.
 
 ## Decisions the user made against the first proposal
 
@@ -66,83 +75,42 @@ Do not reopen these; they were argued and settled.
 | What gets signed | Seals only, not every entry | Thousands of entries per session; hardware tokens |
 | Image input | In the first build, passed through without decoding | Small, and wanted |
 | Extensions, WASM, model catalog | Dropped | Not needed |
-
-## What the code check of pi showed
-
-The original research notes described pi partly from memory. Against the code (commit `ad335fe`):
-
-- Pi repairs malformed tool-call JSON but does not parse plain-text tool calls and has no corrective retry; a
-  validation failure becomes an error tool result.
-- `read` keeps the head of long output and `bash` the tail; limits are 2000 lines and 50 KB.
-- RPC is custom JSON lines, not JSON-RPC 2.0.
-- Tool calls run in parallel by default. Steering never skips remaining tool calls.
-- The session file is rewritten on version migration, and `context_edit` entries hide earlier ones.
-- Context files (`AGENTS.md`, `CLAUDE.md`) load from the working directory and its parents regardless of the
-  project-trust gate.
-- Non-model network traffic exists: version check, install telemetry (on by default), model catalog, `rg`/`fd`
-  downloads.
+| Planning | All six stages planned in advance, one plan file each | The user's decision at the end of the design session |
 
 ## Reference sources
 
-Clone these read-only; none is a dependency.
+Clone read-only, outside the repository; none is a dependency. All four cloned without credentials on 2026-11-12.
 
 | Source | Where | Use |
 |---|---|---|
-| pi | `github.com/badlogic/pi-mono` (now `earendil-works/pi`), commit `ad335fe` | Loop, tools, sessions, modes |
-| factum-rs | `github.com/overcuriousity/factum-rs`, commit `c7a9d31`, BSD-3-Clause | Integrity code to copy |
-| Codex | `github.com/openai/codex`, commit `c0cc9fc`, `codex-rs/linux-sandbox` | seccomp rules, proxy routing |
-| Manifest | `github.com/overcuriousity/overcuriousity-dev-manifest`, v2026.11.1 | Rules and templates |
+| factum-rs | `github.com/overcuriousity/factum-rs`, commit `c7a9d31`, BSD-3-Clause | Integrity code to copy (stage 1) |
+| Manifest | `github.com/overcuriousity/overcuriousity-dev-manifest`, tag `v2026.11.1` | Rules and templates (stages 1, 6) |
+| Codex | `github.com/openai/codex`, `codex-rs/linux-sandbox` | seccomp rule pattern, loopback relay (stage 2) |
+| pi | `github.com/earendil-works/pi`, commit `ad335fe` (the default branch has moved on) | Loop, providers, compaction (stages 3, 4) |
 
-Where to look in pi (`packages/`):
-
-| Topic | Files |
-|---|---|
-| Loop, steering, abort, tool interface | `agent/src/agent-loop.ts`, `agent/src/agent.ts`, `agent/src/types.ts` |
-| Session format and tree | `coding-agent/src/core/session-manager.ts` |
-| Compaction | `coding-agent/src/core/compaction/` |
-| Tools and truncation | `coding-agent/src/core/tools/` (`read.ts`, `edit.ts`, `write.ts`, `bash.ts`, `truncate.ts`, `output-accumulator.ts`) |
-| System prompt | `coding-agent/src/core/system-prompt.ts` |
-| Chat Completions, Anthropic | `ai/src/api/openai-completions.ts`, `ai/src/api/anthropic-messages.ts` |
-| Tool-call JSON repair, validation | `ai/src/utils/streaming-json.ts`, `ai/src/utils/json-parse.ts`, `ai/src/utils/validation.ts` |
-| Overflow detection, retry | `ai/src/utils/overflow.ts`, `ai/src/utils/retry.ts` |
-| Print, JSON, RPC | `coding-agent/src/modes/` |
-
-Where to look in factum-rs (`src/`), for stage 1:
-
-| File | Take |
-|---|---|
-| `merkle.rs` | Whole file, including the RFC 9162 test vectors |
-| `canonical.rs` | `canonical_json` and its tests; it uses `expect`, which this workspace denies |
-| `signer.rs` | `run_gpg`, the status-line parsing and `verify_result`, clearsign and detached-sign calls; drop everything tied to its database |
-| `seals.rs`, `log_service.rs` | The seal payload and the pinned-format tests, as a pattern |
-| `verifier.rs` and its `verify.py` | The failure and warning categories; the standalone script pattern |
-
-## Manifest: what applies to the scaffold
-
-- Copy from `templates/`: `.github/` (CI, release, Dependabot), `deny.toml`, `rust-toolchain.toml`, `rustfmt.toml`,
-  the lint table from `lints.toml`, `install.sh`, `scripts/bundle.sh`, `about.toml`, `about.hbs`, `AGENTS.md`,
-  `SECURITY.md`, `CHANGELOG.md`, `AIRGAP.md`.
-- Adapt: remove the `oc-check` CI job, `SQLX_OFFLINE` and `OC_KIT_TAG`; remove the nginx and systemd parts of
-  `bundle.sh` and `install.sh`; drop the kit-specific advisory ignores and the `allow-git` entry from `deny.toml`.
-- Rules that bind every line of code: `unsafe_code = "forbid"`; no `unwrap` or `expect` outside tests; one
-  `thiserror` type per crate; comments only where needed, saying why; test names read as sentences; real files, not
-  mocks; `tracing` for diagnostics; CalVer.
-- Read `manifest/00-principles.md`, `60-security.md` (the code and supply-chain part), `70-ops.md` and `80-code.md`.
+The plans name the files to read in each. What the code check of pi showed, against the earlier research notes:
+pi repairs malformed tool-call JSON but parses no plain-text tool calls; `read` keeps the head and `bash` the tail
+(2000 lines, 50 KB); RPC is custom JSON lines; tool calls run in parallel; steering never skips remaining tool
+calls; the session file is rewritten on migration; context files load from the working directory regardless of
+trust; and it has non-model network traffic. The spec's section 17 lists where this harness differs.
 
 ## Facts about the development container
 
-- Runs as root. User, mount, PID and network namespaces work; Landlock ABI 7 and seccomp are available; cgroups are
-  v1 only. The unprivileged path and cgroup v2 cannot be tested here (relevant from stage 2).
-- Rust 1.97 is the default toolchain and 1.99 (the manifest's pin) is installed. The musl targets are present for
-  1.99.
-- `gpg` 2.4.4 and `python3` are installed. `cargo-deny`, `cargo-zigbuild`, `zig` and `shellcheck` are not.
-- crates.io is reachable.
+Checked on 2026-11-12. Two of them correct the previous handoff.
 
-## Open risks
-
-Spec section 15. Stage 1 carries one: confirming early that the chosen crates pass `cargo-deny` under the manifest's
-licence list. The rest belong to stage 2, and two of them (the unprivileged path, cgroup v2) cannot be tested in
-this container, so those plans need a check that runs in CI or on the user's machine.
+- Runs as root. User, mount, PID and network namespaces work; Landlock and seccomp are available; kernel 6.18
+  without the x32 ABI; cgroups are v1 only. The unprivileged path and cgroup v2 cannot be tested here; stage 2
+  tests them in CI and through a manual check list.
+- **Only Rust 1.97 is installed, with the host target only.** Rust 1.99 (the manifest's pin) and the musl targets
+  are not present; stage 1, task 1 installs them or records that it could not.
+- `gpg` 2.4.4 and `python3` 3.13 are installed. `cargo-deny`, `cargo-zigbuild`, `zig`, `cargo-about`, `cargo-insta`
+  and `shellcheck` are not; the plans install them where needed or fall back to CI.
+- crates.io and GitHub are reachable. Versions seen: `nix` 0.31.3, `landlock` 0.4.7, `seccompiler` 0.5.0,
+  `reqwest` 0.13.5, `ratatui` 0.30.2, `tokio` 1.54.
+- `reqwest` 0.13's `rustls` feature selects aws-lc-rs; the plans use `rustls-no-provider` with `ring` (D22).
+- In `nix` 0.31, `unshare`, `pivot_root`, `mount`, `sethostname`, `set_no_new_privs`, `set_pdeathsig`, `setrlimit`
+  and the netlink socket calls are safe functions; `fork` and `clone` are not, which is why the worker starts
+  itself again with `std::process::Command`.
 
 ## Working with this user
 

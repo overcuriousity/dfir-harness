@@ -1,0 +1,620 @@
+# dfir-harness: interface contract for the six stage plans
+
+Written 2026-11-12 with the plans. It fixes the names, types and wire shapes that cross a crate or a stage, so that
+six plans written in advance agree. Every plan names the sections it relies on (`I1` … `I9`).
+
+**This file is a contract, and the code wins.** Each plan from stage 2 on starts with a task that compares the
+sections it consumes with what the previous stage built. Where they differ, correct this file and the plan in the
+same commit, then continue. Do not bend working code to match a signature written before it existed, unless a later
+stage needs the difference.
+
+Spec: `docs/superpowers/specs/2026-11-12-dfir-harness-design.md`. Signatures are Rust; `Result<T>` is the crate's
+own alias over its one `thiserror` type. Anything not listed here is private to its crate and free to choose.
+
+## I0. Decisions taken while planning
+
+The spec leaves these open. They are decided here so the plans agree; each is the user's to overturn.
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | Entry `data` is `serde_json::Value` in `dfh-session`. Typed payloads live in the crate that writes them. | `dfh-session` and `dfh-provider` have no internal dependencies, so neither can own the other's types. |
+| D2 | A blob reference is the JSON object `{"blob":"<64 hex>","size":<n>}` wherever it appears in `data`. `verify` finds them by walking `data`. | Verification stays independent of entry types. |
+| D3 | The blob of a tool call is exactly the bytes the worker wrote to stdout: the full combined output for `exec`, the JSON answer for `read`, `write`, `edit`. A `read` continues by `offset`, not from a blob. | "Full output is always stored" cannot mean a copy of every file read. |
+| D4 | `exec` output beyond 1 GiB is discarded, not stored, and the result says so (`output_capped`). | Otherwise `cat` of a disk image fills the session disk. Constant `MAX_STORED_OUTPUT`. |
+| D5 | Sealing reads the log and writes a seal file; it appends no entry. `seal`, `export` and `verify` therefore work on a session without attaching to it. | Sealing a closed session must not change it. |
+| D6 | "Signed later" is detected from gpg's signature time being more than 300 s after the seal's `created_utc`. The unsigned `.json` is removed once its `.asc` is written. | No second file that can be deleted to hide the fact. |
+| D7 | A trailing fragment is the bytes after the last newline of `log.jsonl`. It is moved to `fragments/<sha256>`. A complete line that does not parse is a verification failure, not a recovery. | A crash can only leave an unterminated line. |
+| D8 | A session directory is locked with `File::try_lock` on `log.jsonl` while attached. A second attach fails with an actionable message. | Two writers would corrupt `seq`. |
+| D9 | Working-directory key: last path component (non `[A-Za-z0-9._-]` replaced by `_`, at most 40 bytes), `-`, first 12 hex of SHA-256 of the canonical path. | Readable and collision-free. |
+| D10 | Tool-call ids are `t<N>`, N counting `tool_call` entries in the session from 1, across resumes and branches. Approval ids are `a<N>` likewise. | Unique within a session; short enough to cite. |
+| D11 | The `tool_call` entry records the sandbox layers expected from the startup probe; the `tool_result` entry records the layers the worker reports as applied. A difference raises a warning event. | The call is logged before the worker runs. |
+| D12 | The worker enforces the wall-clock timeout. The harness kills the worker's process group on abort; the inner init sets `PR_SET_PDEATHSIG`. | One place for the timeout, testable in `dfh-sandbox` alone. |
+| D13 | The harness resolves `argv[0]` against the fixed `PATH` and passes the absolute path to the worker, which executes exactly that file. | Policy, the logged hash and the execution refer to the same file. |
+| D14 | Argument validation is a hand-written subset of JSON Schema (`type`, `properties`, `required`, `items`, `enum`, `additionalProperties`), with coercion. No `jsonschema` crate. | Four flat schemas; the crate pulls in a large tree. |
+| D15 | The proxy is hand-written on `tokio` with `httparse`. Plain HTTP requests are forwarded with `Connection: close`, one request per connection. | No `hyper` server; keep-alive to a second host cannot skip the check. |
+| D16 | The fake model server is `dfh_provider::testkit`, behind the cargo feature `testkit`. | Three crates test against it; the spec fixes five crates. |
+| D17 | The system prompt text is stored in every `session` and `resume` entry. | `verify` must rebuild request bodies from the log alone. |
+| D18 | Hashing the `--ro` inputs runs in a worker (`ToolRequest::HashTree`), not in the harness. | The harness never opens input files. |
+| D19 | Diagnostics: `DFIR_HARNESS_LOG` (level, default `warn`) and `DFIR_HARNESS_LOG_FILE`. In the TUI, diagnostics go to the file or nowhere. | The spec names no config key; stderr would corrupt the TUI. |
+| D20 | `verify.py` uses the caller's keyring by default. `--bundled-keys` imports `keys/` into a temporary home and reports `key_bundled` as a warning with the fingerprints. | Keys shipped with the export cannot vouch for themselves. |
+| D21 | `time` handling uses `chrono` (clock, std), `uuid` v4 for ids. | Same as factum, whose code is copied. |
+| D22 | `reqwest` 0.13 with `default-features = false, features = ["rustls-no-provider"]`, and `rustls` with `ring` installed as the process default provider. No HTTP/2, no system proxy. | `reqwest`'s `rustls` feature selects aws-lc-rs, which the manifest's licence list and the musl cross build do not want. |
+| D23 | Anthropic requests send `anthropic-version: 2026-10-21` and `x-api-key`. The `[models.x.sampling]` table is merged into the body as given, so `thinking`, `output_config` and the like are set there; a key the server rejects is the server's 400, shown as it is. No beta header is sent. | The current API version. On it, and on current Claude models on any version, `temperature`, `top_p` and `top_k` are rejected; the harness does not second-guess the table. |
+| D24 | Thinking blocks are replayed only to an Anthropic endpoint, only for the model that wrote them, only when they carry a signature, and only from assistant messages logged after the newest `compaction`, `resume` or `model_change` entry on the branch. If the server still answers 400 with "`signature` in `thinking` block", the request is sent once more with no thinking blocks. | Current Claude models bind a thinking block to the unedited history before it; keep-tail compaction and a changed system prompt break that binding (see "preserved thinking" in Anthropic's migration guide). Dropping a leading run of blocks is allowed. |
+| D25 | A tool call that never runs (unknown tool, invalid arguments, cut off by `length`) is still logged as a `tool_call` and a `tool_result` entry, with `policy.by` saying why. Tool results are not `message` entries; the context builder turns `tool_result` entries into tool-result messages. | One record per call, whatever happened to it. |
+| D26 | Seals made by a running agent call gpg with `--no-tty`, on a blocking thread, through the free function `seal` (D5). A key that needs a terminal pinentry therefore yields an unsigned seal and a warning; `dfir-harness seal --sign-unsigned`, run from a shell, allows the terminal. | A curses pinentry would fight the TUI and block the loop. |
+| D27 | Every approval question, for a program or a connection, is asked through one helper that also writes the `approval` entry. A question withdrawn by an abort is logged with the answer `withdrawn`. | "Every question and answer is a log entry." |
+
+## I1. Workspace
+
+```
+Cargo.toml                     workspace: resolver "3", members crates/*, version 2026.11.0, edition 2024,
+                               rust-version 1.97, license BSD-3-Clause, the manifest's lint table
+rust-toolchain.toml            channel 1.99, rustfmt, clippy, both musl targets
+crates/dfh-session/            lib, sync
+crates/dfh-sandbox/            lib, sync, plus src/bin/dfh-worker.rs (test worker, not shipped)
+crates/dfh-provider/           lib, tokio + reqwest, feature `testkit`
+crates/dfh-agent/              lib, tokio; depends on the three above
+crates/dfir-harness/           bin `dfir-harness`; depends on dfh-agent (and through it the others)
+```
+
+- Every crate: `[lints] workspace = true`; one error type (`SessionError`, `SandboxError`, `ProviderError`,
+  `AgentError`, `CliError`); `pub type Result<T> = std::result::Result<T, XError>`.
+- Tests: integration test files start with `#![allow(clippy::unwrap_used, clippy::expect_used)]`; unit test modules
+  carry `#[allow(clippy::unwrap_used, clippy::expect_used)]`. Test names read as sentences.
+- Paths (binary, `paths.rs`): config dir `$XDG_CONFIG_HOME/dfir-harness` (default `~/.config/dfir-harness`); data
+  dir `$XDG_DATA_HOME/dfir-harness` (default `~/.local/share/dfir-harness`); sessions root `<data>/sessions`.
+- Exit codes: 0 success; 1 failure (one sentence on stderr); 2 usage (clap).
+
+## I2. `dfh-session`
+
+```rust
+pub const FORMAT: u32 = 1;
+pub type Hash = [u8; 32];
+
+pub mod merkle {    // copied from factum-rs src/merkle.rs
+    pub fn empty_root() -> Hash;
+    pub fn leaf_hash(data: &[u8]) -> Hash;
+    pub fn node_hash(left: &Hash, right: &Hash) -> Hash;
+    pub struct MerkleAccumulator { pub size: usize, /* private */ }   // new(), add(Hash), root() -> Hash
+    pub fn root<'a>(leaf_hashes: impl IntoIterator<Item = &'a Hash>) -> Hash;
+    pub fn to_hex(hash: &Hash) -> String;
+    pub fn parse_hex(text: &str) -> Option<Hash>;    // None unless exactly 32 bytes of hex
+}
+pub mod canonical {
+    pub fn canonical_json(value: &serde_json::Value) -> String;
+    pub fn utc_now() -> String;                      // 2026-11-12T10:40:00.417Z
+    pub fn compact_utc(timestamp: &str) -> String;   // 20261112T104000417Z
+}
+
+#[serde(rename_all = "snake_case")]
+pub enum EntryType { Session, Resume, Message, ModelRequest, ToolCall, ToolResult, Approval, Net, Inputs,
+                     Compaction, ModelChange, Label, Recovered, Close }
+pub const ALL_TYPES: [EntryType; 14];                // every variant, in the order above
+
+pub enum SessionError {                              // Display is one sentence
+    Io { path: PathBuf, source: std::io::Error },    // "Could not read or write <path>: <source>."
+    Malformed(String),                               // "A session record is malformed: <what>."
+    Locked(PathBuf),                                 // "The session is open in another process."
+    NotFound(String),                                // "No session or record matches <arg>."
+    Ambiguous(String),                               // "<arg> matches more than one session; use a longer prefix."
+    Gpg(String),                                     // "gpg failed: <why>."
+    Refused(String),                                 // a complete sentence, shown as it is
+}
+
+pub struct Entry {
+    pub v: u32, pub seq: u64, pub id: String, pub parent: Option<String>,
+    pub t: String, pub mono_ms: u64,
+    pub ty: EntryType,            // serialised as "type"
+    pub data: serde_json::Value,
+}
+impl Entry {
+    pub fn to_line(&self) -> String;                 // canonical JSON, no newline
+    pub fn from_line(line: &str) -> Result<Entry>;
+}
+
+pub struct BlobRef { pub blob: String, pub size: u64 }     // serde: {"blob":"…","size":n}
+pub struct TreeHead { pub size: u64, pub root: Hash }
+
+pub enum SealReason { Idle, Close, Manual, Export }        // as_str(): "idle" | "close" | "manual" | "export"
+pub struct Signing<'a> { pub gpg: Option<&'a Gpg>, pub key: Option<&'a str>, pub seal_dir: Option<&'a Path> }
+pub struct SealOutcome { pub file: PathBuf, pub tree_size: u64, pub root_hash: String, pub signed: bool,
+                         pub copy: Option<PathBuf>, pub warning: Option<String> }
+pub fn seal_payload(session_id: &str, tree_size: u64, root_hex: &str, created_utc: &str, reason: SealReason)
+    -> String;                                       // the canonical JSON that is signed
+
+pub struct Session { /* private */ }
+impl Session {
+    pub fn create(sessions_root: &Path, workdir: &Path, data: serde_json::Value) -> Result<Session>;
+    pub fn attach(session_dir: &Path, data: serde_json::Value) -> Result<Session>;
+    pub fn id(&self) -> &str;
+    pub fn dir(&self) -> &Path;
+    pub fn blobs_dir(&self) -> PathBuf;
+    pub fn entries(&self) -> &[Entry];
+    pub fn leaf(&self) -> Option<&str>;
+    pub fn set_leaf(&mut self, id: &str) -> Result<()>;
+    pub fn append(&mut self, ty: EntryType, data: serde_json::Value) -> Result<Entry>;
+    pub fn branch(&self) -> Vec<&Entry>;             // root first, ending at the leaf
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<BlobRef>;
+    pub fn blob_writer(&self) -> Result<BlobWriter>; // impl io::Write; finish(self) -> Result<BlobRef>
+    pub fn blob_path(&self, blob: &str) -> PathBuf;
+    pub fn head(&self) -> TreeHead;
+    pub fn seal(&self, reason: SealReason, signing: &Signing) -> Result<Option<SealOutcome>>;
+    pub fn close(self, signing: Option<&Signing>) -> Result<Option<SealOutcome>>;
+}
+
+pub fn workdir_key(workdir: &Path) -> String;
+pub struct SessionInfo { pub id: String, pub dir: PathBuf, pub created_utc: String, pub workdir: String,
+                         pub entries: u64, pub first_prompt: Option<String> }
+pub fn list_sessions(sessions_root: &Path, workdir: Option<&Path>) -> Result<Vec<SessionInfo>>;  // newest first
+pub fn resolve_session(sessions_root: &Path, arg: &str) -> Result<PathBuf>;  // a session dir or export folder as given
+pub fn read_entries(session_dir: &Path) -> Result<Vec<Entry>>;       // no lock, no append
+
+pub fn seal(session_dir: &Path, reason: SealReason, signing: &Signing) -> Result<Option<SealOutcome>>;
+pub fn sign_unsigned(session_dir: &Path, signing: &Signing) -> Result<Vec<PathBuf>>;
+
+pub struct Gpg { /* binary, home */ }
+impl Gpg {
+    pub fn find(home: Option<&Path>) -> Option<Gpg>;
+    pub fn allow_tty(self, allow: bool) -> Gpg;    // default false: gpg gets --no-tty and never takes the terminal
+    pub fn clearsign(&self, key: &str, text: &str) -> Result<String>;
+    pub fn detach_sign(&self, key: &str, data: &[u8]) -> Result<String>;
+    pub fn verify_clearsigned(&self, block: &str) -> SignatureCheck;
+    pub fn verify_detached(&self, signature: &str, data: &[u8]) -> SignatureCheck;
+    pub fn export_public_keys(&self, fingerprints: &[String]) -> Result<String>;
+}
+pub struct SignatureCheck { pub valid: bool, pub status: String, pub signed_text: Option<String>,
+    pub fingerprint: Option<String>, pub username: Option<String>, pub signature_timestamp: Option<i64>,
+    pub trust: Option<String>, pub key_expired: bool, pub signing_subkey: Option<String>,
+    pub key_id: Option<String> }                     // the key id gpg names, also when its public key is missing
+
+pub enum Level { Note, Warn, Fail }                  // Ord: Note < Warn < Fail; as_str(): "NOTE" | "WARN" | "FAIL"
+pub struct Finding { pub level: Level, pub code: &'static str,
+                     pub message: String,            // control characters escaped, see "Findings" below
+                     pub seq: Option<u64>, pub seal: Option<String> }
+#[derive(Default)]
+pub struct Report { pub findings: Vec<Finding>, pub entries: u64, pub seals: u64, pub signers: Vec<String>,
+                    /* private: the seals listed as OK */ }
+impl Report { pub fn worst(&self) -> Level; pub fn exit_code(&self) -> i32;
+              pub fn render(&self, verbose: bool) -> String; }   // verbose: notes, then `OK seal <name>` lines,
+                                                                  // before the RESULT line
+pub trait RequestRebuilder {
+    fn builder_version(&self) -> u32;
+    /// SHA-256 of the body the request entry at `index` must have had; None when it cannot be rebuilt.
+    fn rebuild(&self, entries: &[Entry], index: usize) -> Option<Hash>;
+}
+#[derive(Default)]
+pub struct VerifyOptions<'a> { pub gpg: Option<&'a Gpg>, pub seal_dir: Option<&'a Path>,
+                               pub rebuilder: Option<&'a dyn RequestRebuilder> }
+pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report>;   // session dir or export folder
+
+pub struct ExportOutcome { pub out_dir: PathBuf, pub files: u64, pub manifest_signed: bool, pub signers: Vec<String>,
+                           pub warnings: Vec<String> }   // export seal unsigned or not copied, manifest unsigned
+pub fn export(session_dir: &Path, out_dir: &Path, signing: &Signing) -> Result<ExportOutcome>;
+pub const VERIFY_PY: &str = include_str!("verify.py");
+
+#[cfg(feature = "testkit")]
+pub mod testkit {
+    pub struct GpgHome;      // new(uid: &str) -> Option<GpgHome> (None when gpg is absent); path();
+                             // fingerprint() -> String; gpg() -> Gpg;
+                             // import_public_from(&GpgHome) -> std::io::Result<()>; stops its agent on drop
+    pub fn sample_session(sessions_root: &Path, workdir: &Path, entries: usize) -> Session;
+    pub fn write_unsigned_seal(session_dir: &Path, created_utc: &str) -> PathBuf;
+    pub fn skip(test: &str, missing: &str);                // prints "SKIPPED <test>: <missing>" to stderr
+}
+```
+
+### On disk
+
+```
+<sessions_root>/<workdir_key>/<compact utc>_<uuid>/
+  log.jsonl                   one Entry::to_line() per line, "\n" terminated, fsynced per entry
+  blobs/<sha256>              written to a temporary name, fsynced, renamed
+  seals/<tree_size>_<compact utc>.asc     gpg clearsigned payload, byte for byte
+  seals/<tree_size>_<compact utc>.json    unsigned: payload + "\n"
+  fragments/<sha256>          D7
+<seal_dir>/<session id>/<same file name>  external copy
+```
+
+- Seal payload: `canonical_json({"created_utc","format":1,"reason","root_hash","session_id","tree_size"})`.
+- Leaf hash of an entry: `merkle::leaf_hash(line bytes without the newline)`, over the stored bytes.
+- `id`: 8 lowercase hex characters, unique within the session.
+- Session id. The writer (`attach`, `seal`, `sign_unsigned`, `export`) takes it from a directory named
+  `<compact utc>_<uuid>`, the part after the first `_`, and requires the part before it to be a compact UTC time
+  (`20261112T104000417Z`) and the part after it a UUID; any other name, and an export folder, is refused before
+  anything changes ("`<dir>` is not named `<utc>_<uuid>`; restore its name." / "`<dir>` is an export folder; seal or
+  export the original session."). The verifiers take it from the name by the same rule, else from the first seal
+  that a trusted key signed over exactly its payload; with neither, a seal folder to check gives `session_unknown`.
+- A line of `log.jsonl` is the bytes between two `\n`, `\r` included and an empty line counted; the bytes after the
+  last `\n` are the fragment. Attach, seal and both verifiers count and hash the same lines.
+- `parent` of the first entry is `null`; of every other entry, the leaf at the time of the append.
+- An idle seal for a tree size that already has a seal is not written (`Ok(None)`).
+- `seal_dir` set but absent: the local seal is written, no folder is created, `warning` says so. In `verify`, an
+  absent seal folder is one `seal_copy_missing` warning naming the folder, not one per seal.
+
+### Export folder
+
+```
+<out>/session/…               copy of the session directory
+<out>/keys/<fingerprint>.asc  public key of every signer seen
+<out>/MANIFEST.sha256         `sha256sum` format, paths relative to <out>, sorted, without itself and its signature
+<out>/MANIFEST.sha256.asc     detached signature, when a key is usable
+<out>/verify.py
+```
+
+### Findings (codes are shared with `verify.py`)
+
+Output line: `<LEVEL> <code>: <message>`. Last line: `RESULT <OK|WARN|FAIL> entries=<n> seals=<n>`. In messages and
+in `OK seal` names, both verifiers write a backslash as `\\`, newline, carriage return and tab as `\n`, `\r`, `\t`, and
+every other control character (C0, DEL, C1) as `\x<2 lowercase hex>`, so that a file name or gpg user id cannot forge
+a line. `key_unknown`, `key_untrusted`, `key_expired` and `signer` apply to the manifest signature as to a seal's.
+`verify.py` exits 0 without a FAIL line, 1 with one, 2 when the check could not run.
+
+| Level | Codes |
+|---|---|
+| FAIL | `log_missing`, `entry_malformed`, `entry_seq`, `entry_parent`, `entry_time`, `blob_missing`, `blob_altered`, `seal_malformed`, `seal_mismatch`, `seal_beyond_log`, `seal_removed`, `seal_copy_mismatch`, `signature_invalid`, `key_unknown`, `key_untrusted`, `gpg_missing`, `session_unknown`, `request_mismatch`, `manifest_mismatch`, `manifest_signature` |
+| WARN | `no_seals`, `unsealed_entries`, `seal_unsigned`, `seal_signed_later`, `seal_copy_missing`, `trailing_fragment`, `key_expired`, `key_bundled`, `manifest_unsigned` |
+| NOTE | `request_unchecked`, `signer` |
+
+## I3. Entry payloads
+
+Keys shown are all keys; `null` where not applicable. Owner is the crate with the typed struct and the pinned test.
+
+| Type | Owner, stage | `data` |
+|---|---|---|
+| `session`, `resume` | agent, 3 | `{"harness":{"version","binary_sha256"},"host","user","workdir","ro_paths":[…],"profile","sandbox":{"requested","available":Applied},"network","model":ModelIdentity,"system_prompt","builder":1}` |
+| `message` | provider, 3 | `Message` (I5) |
+| `model_request` | agent, 3 | `{"body_sha256","model","sampling":{…},"builder":1,"purpose":"turn"\|"compaction","thinking_replayed":bool}` |
+| `tool_call` | agent, 2 | `{"call":"t12","tool","arguments":{…},"provider_id","program":{"path","sha256"}\|null,"network":bool,"sandbox":Applied\|null,"limits":{"memory_mb","pids","timeout_s"},"policy":{"outcome":"allow"\|"deny","by","reason"}}` |
+| `tool_result` | agent, 2 | `{"call","exit","signal","timed_out","duration_ms","output":BlobRef\|null,"output_capped":bool,"truncated":bool,"applied":Applied\|null,"is_error":bool,"text","image":{"mime","data"}\|null}` |
+| `approval` | agent, 2 | `{"id":"a3","kind":"exec"\|"connect","call","subject","detail":{…},"answer":"once"\|"directory"\|"always"\|"deny"\|"timeout"\|"withdrawn","note"}` |
+| `net` | agent, 2 | `{"call","host","port","address","decision":"allow"\|"deny","by","bytes_up","bytes_down","duration_ms"}` |
+| `inputs` | agent, 3 | `{"phase":"start"\|"close","listing":BlobRef,"files","bytes","matches":bool\|null,"changed":[…]}` |
+| `compaction` | agent, 4 | `{"summary","first_kept":"<entry id>","tokens_before"}` |
+| `model_change` | agent, 4 | `{"model":ModelIdentity}` |
+| `label` | agent, 4 | `{"target":"<entry id>","label":string\|null}` |
+| `recovered` | session, 1 | `{"size","sha256"}`; written by `attach` right after its `resume`, whose clock it uses |
+| `close` | session, 1 | `{}` |
+
+- `policy.by`: `builtin`, `rule_always`, `rule_dir`, `approval_once`, `approval_directory`, `approval_always`,
+  `default`, `profile`, `mode_off`, `denied`, `timeout`, `withdrawn`, `no_approver`, `unknown_tool`, `invalid`, `length`,
+  `not_found`.
+- `ModelIdentity`: `{"name","api","base_url","model","context_window","max_tokens","images":bool,"sampling":{…},"file_sha256","verified":bool,"server":{…}|null}`.
+
+## I4. `dfh-sandbox`
+
+```rust
+pub const WORKER_ARG: &str = "__worker";
+pub fn worker_main(args: &[String]) -> std::process::ExitCode;       // args after WORKER_ARG
+pub fn worker_command(exe: &Path) -> std::process::Command;          // exe WORKER_ARG, stdio piped, process_group(0)
+pub fn probe_command(exe: &Path) -> std::process::Command;           // prints one Applied as JSON on stdout
+
+pub const READ_MAX_LINES: usize = 2000;
+pub const READ_MAX_BYTES: usize = 50 * 1024;
+pub const IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024;
+pub const HEXDUMP_DEFAULT: u64 = 512;
+
+pub struct WorkerRequest {
+    pub tool: ToolRequest, pub call: CallKind, pub level: LevelRequest,
+    pub view: FsView, pub limits: Limits, pub env: BTreeMap<String, String>,
+}
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum ToolRequest {
+    Read { path: PathBuf, offset: Option<u64>, limit: Option<u64> },
+    Write { path: PathBuf, content: String },
+    Edit { path: PathBuf, edits: Vec<TextEdit> },                    // TextEdit { old_text, new_text }
+    Exec { program: PathBuf, argv: Vec<String> },                    // program absolute (D13); argv[0] as given
+    HashTree { roots: Vec<PathBuf> },                                // D18
+}
+pub enum CallKind { Analysis, Network(NetworkRoute) }
+pub struct NetworkRoute { pub proxy_socket: PathBuf, pub port: u16 } // host Unix socket; loopback port inside
+pub enum LevelRequest { Auto, Off }
+pub struct FsView { pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>, pub tools_dir: PathBuf,
+                    pub outputs_dir: Option<PathBuf>, pub system_paths: Vec<PathBuf>, pub tmp_exec: bool }
+pub struct Limits { pub memory_mb: u64, pub pids: u64, pub timeout_s: u64,
+                    pub cgroup: Option<PathBuf> }                 // a call group the worker joins before anything else
+
+pub struct Applied {
+    pub level: String,                 // "full" | "degraded" | "off"
+    pub userns: bool, pub mountns: bool, pub pidns: bool, pub netns: bool, pub ipcns: bool, pub utsns: bool,
+    pub landlock_abi: Option<u8>, pub seccomp: bool, pub cgroup: bool, pub rlimits: bool,
+    pub uid: UidMode,                  // Invoking | RootNoCaps | Unchanged
+    pub net: NetEnforcement,           // None_ | Namespace | LandlockPort | ProxyEnvOnly
+    pub missing: Vec<String>,          // one phrase per layer not applied, for the user
+}
+impl Applied { pub fn summary(&self) -> String; }                    // e.g. "full", "degraded: no user namespace"
+
+pub struct WorkerReport {              // the last line of the worker's stderr
+    pub applied: Applied, pub exit: Option<i32>, pub signal: Option<i32>, pub timed_out: bool,
+    pub duration_ms: u64, pub error: Option<String>,                 // error: the sandbox could not be set up
+}
+
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BuiltinResult {               // stdout of read / write / edit / hash_tree
+    Text { content: String, first_line: u64, lines: u64, next_offset: Option<u64> },   // None at end of file
+    Image { mime: String, data: String, bytes: u64 },                // data: base64
+    Binary { size: u64, detected: String, offset: u64, hexdump: String },
+    Written { bytes: u64, created: bool },
+    Edited { replacements: u32 },
+    Hashed { files: u64, bytes: u64, listing: String },              // lines "<sha256>  <size>  <path>", sorted
+    Error { message: String },
+}
+
+pub fn fixed_path(view: &FsView) -> Vec<PathBuf>;                    // tools dir, then system bin dirs
+pub fn resolve_program(argv0: &str, view: &FsView) -> Option<PathBuf>;
+pub struct Mount { pub source: MountSource, pub target: PathBuf, pub read_only: bool, pub exec: bool }
+pub fn plan_mounts(view: &FsView, call: &CallKind) -> Vec<Mount>;    // the table of spec 5.2, pure
+
+pub mod cgroup {                                                     // cgroup v2 only
+    pub struct Delegation;                                           // a writable subtree with memory and pids
+    pub fn detect() -> Option<Delegation>;                           // moves the calling process into a leaf group
+    impl Delegation { pub fn call_group(&self, name: &str, limits: &Limits) -> Result<CallGroup>; }
+    pub struct CallGroup;                                            // path() -> &Path; kill(); removed on drop
+}
+```
+
+Protocol of one worker process:
+
+- stdin: one `WorkerRequest` as JSON, then end of file.
+- stdout: `exec`: the program's stdout and stderr, combined, raw. Others: one `BuiltinResult` as JSON.
+- stderr: its last line is one `WorkerReport` as JSON. Earlier lines are diagnostics and may be ignored.
+- Processes: a launcher that stays in the host's namespaces (timeout, report, fallback to the degraded level), a
+  namespace stage, and an init stage that is PID 1 of the sandbox. Only the launcher is visible to the harness.
+- `LevelRequest::Auto` tries the full level on every call and falls back by itself; the harness passes no hint.
+- Exit status of the worker: 0 when a report was written; anything else means the worker itself failed.
+- Timeout: at `limits.timeout_s` the worker kills the program's whole tree and reports `timed_out: true`.
+- Abort: the harness sends `SIGKILL` to the worker's process group; no report follows.
+- Environment of the program: `PATH` from `fixed_path`, `HOME` (a directory on the tmpfs), `LANG=C.UTF-8`,
+  `TZ=UTC`, `TERM=dumb`, then `env`; in a network call also `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their
+  lowercase forms, `http://127.0.0.1:<port>`.
+
+## I5. `dfh-provider`
+
+```rust
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Block {
+    Text { text: String },
+    Thinking { text: String, signature: Option<String>, redacted: Option<String> },   // redacted: a `redacted_thinking` payload
+    Image { mime: String, data: String },                            // base64
+    ToolCall { id: String, name: String, arguments: serde_json::Value, recovered: bool },
+}
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum Message {
+    User { content: Vec<Block> },
+    Assistant { content: Vec<Block>, model: String, usage: Usage, stop: StopReason, error: Option<String> },
+    ToolResult { call_id: String, tool: String, content: Vec<Block>, is_error: bool },
+}
+pub struct Usage { pub input: u64, pub output: u64, pub cache_read: u64, pub cache_write: u64, pub reported: bool }
+pub enum StopReason { Stop, Length, ToolUse, Error, Aborted }       // serde: "stop","length","toolUse","error","aborted"
+
+pub enum Api { Openai, Anthropic }                                   // serde: "openai" | "anthropic"
+pub struct ModelConfig { pub name: String, pub api: Api, pub base_url: String, pub model: String,
+    pub context_window: u64, pub max_tokens: u64, pub images: bool, pub api_key: Option<String>,
+    pub idle_timeout_s: u64, pub proxy: Option<String>, pub sampling: serde_json::Map<String, serde_json::Value> }
+pub struct ToolDef { pub name: String, pub description: String, pub parameters: serde_json::Value }
+pub struct Request { pub system: String, pub messages: Vec<Message>, pub tools: Vec<ToolDef> }
+
+pub enum StreamEvent { Text(String), Thinking(String), ToolCallStarted { name: String },
+                       Retry { attempt: u32, delay_ms: u64, reason: String } }
+
+pub struct Client { /* private */ }
+impl Client {
+    pub fn new(model: &ModelConfig) -> Result<Client>;
+    pub fn body(&self, request: &Request) -> serde_json::Value;      // = request_body(model, request)
+    pub async fn send(&self, body: &serde_json::Value, cancel: &CancellationToken,
+                      on_event: &mut (dyn FnMut(StreamEvent) + Send)) -> Result<Message>;   // Message::Assistant
+    pub async fn server_info(&self) -> Option<serde_json::Value>;
+}
+pub enum ProviderError { Overflow(String), Status { code: u16, body: String }, Connect(String),
+                         Protocol(String), Config(String) }
+
+pub fn request_body(model: &ModelConfig, request: &Request) -> serde_json::Value;   // deterministic, no client needed
+pub fn body_bytes(body: &serde_json::Value) -> Vec<u8>;             // the bytes sent and hashed
+
+pub fn repair_json(text: &str) -> std::result::Result<serde_json::Value, String>;
+pub fn validate(schema: &serde_json::Value, arguments: serde_json::Value)
+    -> std::result::Result<serde_json::Value, String>;               // coerced arguments, or one sentence
+pub fn estimate_tokens(text_chars: usize, images: usize) -> u64;     // chars / 3.5 rounded up + 1200 per image
+
+#[cfg(feature = "testkit")]
+pub mod testkit { pub struct FakeServer; /* I5 testkit below */ }
+```
+
+- `send` returns `Ok` with `stop: Aborted` and the partial content when cancelled. It returns `Err` after the retries
+  are used up; the agent turns that into an assistant message with `stop: Error`.
+- A tool call whose arguments cannot be repaired carries `arguments: Value::String(<raw text>)`.
+- `testkit::FakeServer::start(script: Vec<Reply>) -> FakeServer`; `url() -> String` (base URL);
+  `requests() -> Vec<serde_json::Value>` (bodies received, in order). `Reply` variants: `Text(String)`,
+  `ToolCalls(Vec<(String, String)>)` (name, raw argument text), `Raw { status: u16, headers, body: String }`,
+  `Sse(Vec<String>)` (data payloads verbatim), `Stall` (accept and send nothing), `Slow(Vec<String>, Duration)`. It
+  answers `/chat/completions`, `/messages` and `/models`, in the wire format the path implies.
+
+## I6. `dfh-agent`: policy, permissions, proxy, tool runner (stage 2)
+
+```rust
+pub enum Profile { Analysis, Triage }
+pub enum NetworkMode { Off, Public, Ask }
+pub const BUILTIN_PROGRAMS: [&str; 28];                              // spec section 6, in that order
+
+pub struct Rules { pub always: RuleSet, pub dir: RuleSet }
+pub struct RuleSet { pub programs: Vec<String>, pub hosts: Vec<String> }
+pub struct AllowFile { /* path, canonical workdir */ }
+impl AllowFile {
+    pub fn open(path: &Path, workdir: &Path) -> AllowFile;
+    pub fn load(&self) -> Result<Rules>;                             // a missing file is empty rules
+    pub fn add(&self, scope: Scope, rule: Rule) -> Result<()>;       // atomic, comments and formatting kept
+}
+pub enum Scope { Directory, Always }
+pub enum Rule { Program(String), Host(String) }
+
+pub enum PolicyRequest<'a> {
+    Read, Write { inside_workdir: bool }, Edit { inside_workdir: bool },
+    Exec { name: &'a str, resolved: &'a Path, in_tools_dir: bool, network: bool },
+    Connect { host: &'a str, private: bool },
+}
+pub enum Decision { Allow { by: &'static str }, Ask, Deny { by: &'static str, reason: String } }
+pub fn decide(profile: Profile, mode: NetworkMode, rules: &Rules, request: &PolicyRequest) -> Decision;
+
+pub struct Question { pub id: String, pub kind: QuestionKind, pub call: String, pub subject: String,
+                      pub detail: serde_json::Value }
+pub enum QuestionKind { Exec, Connect }
+pub enum Answer { Once, Directory, Always, Deny { note: Option<String> } }
+pub trait Approver: Send + Sync {
+    fn ask(&self, question: Question) -> tokio::sync::oneshot::Receiver<Answer>;
+}
+pub struct DenyAll;                                                  // an Approver that answers Deny at once
+
+pub fn is_private(address: std::net::IpAddr) -> bool;
+
+pub enum ToolCall {
+    Read { path: String, offset: Option<u64>, limit: Option<u64> },
+    Write { path: String, content: String },
+    Edit { path: String, edits: Vec<dfh_sandbox::TextEdit> },
+    Exec { argv: Vec<String>, network: bool, timeout: Option<u64> },
+}
+pub struct RunnerConfig { pub exe: PathBuf, pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>,
+    pub profile: Profile, pub network: NetworkMode, pub sandbox: SandboxSettings, pub allow_file: PathBuf,
+    pub max_stored_output: u64 }                                     // MAX_STORED_OUTPUT unless a test lowers it
+pub struct SandboxSettings { pub level: dfh_sandbox::LevelRequest, pub memory_mb: u64, pub pids: u64,
+    pub timeout_s: u64, pub max_timeout_s: u64, pub tmp_exec: bool, pub tools_dir: PathBuf,
+    pub system_paths: Vec<PathBuf>, pub env: BTreeMap<String, String> }
+pub type SharedSession = std::sync::Arc<std::sync::Mutex<dfh_session::Session>>;
+
+pub struct ToolRunner { /* private */ }
+impl ToolRunner {
+    pub async fn new(config: RunnerConfig, session: SharedSession, approver: Arc<dyn Approver>) -> Result<ToolRunner>;
+    pub fn available(&self) -> &dfh_sandbox::Applied;                // from the startup probe
+    pub async fn run(&self, call: ToolCall, provider_id: Option<String>, cancel: &CancellationToken,
+                     on_output: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ToolOutcome>;
+    /// Logs a call that does not run (D25) and returns its error result.
+    pub fn reject(&self, tool: &str, arguments: serde_json::Value, provider_id: Option<String>,
+                  by: &'static str, message: String) -> Result<ToolOutcome>;
+}
+pub struct ToolOutcome { pub call: String, pub text: String, pub image: Option<(String, String)>,
+    pub is_error: bool, pub exit: Option<i32>, pub duration_ms: u64, pub truncated: bool }
+pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
+```
+
+- `ToolOutcome.text` starts with the header line. `exec`: `[t12 exit=0 2.1s]`, with ` truncated`, ` timeout`,
+  ` signal=9`, ` capped` appended as they apply. Built-ins: `[t12 ok]` or `[t12 error]`. A denied call: `[t12 denied]`.
+- `run` writes the `tool_call` entry before the worker starts and the `tool_result` entry before it returns.
+  A denial still writes both. `Err` is reserved for failures of the harness itself (the log cannot be written).
+- The proxy is private to `dfh-agent`: one listener per network call on a Unix socket in a private runtime
+  directory, removed after the call.
+
+## I7. `dfh-agent`: the agent (stages 3 and 4)
+
+```rust
+pub const CONTEXT_BUILDER_VERSION: u32 = 1;
+pub fn tool_defs(profile: Profile) -> Vec<dfh_provider::ToolDef>;
+pub fn system_prompt(env: &PromptEnv, context_file: Option<&str>) -> String;
+pub struct BuildOptions<'a> { pub system_prompt: &'a str, pub profile: Profile, pub model: &'a ModelConfig,
+                              pub replay_thinking: bool }
+pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> dfh_provider::Request;   // branch: root first
+pub struct Rebuilder;                                                // impl dfh_session::RequestRebuilder
+
+pub struct AgentConfig { pub runner: RunnerConfig, pub models: BTreeMap<String, ModelConfig>, pub model: String,
+    pub model_files: BTreeMap<String, PathBuf>, pub context_file: Option<String>, pub seal_on_idle: bool,
+    pub gpg_key: Option<String>, pub seal_dir: Option<PathBuf>, pub hash_inputs: bool,
+    pub interactive_approvals: bool, pub harness_version: String }
+
+pub struct Agent;
+impl Agent {
+    /// Creates or attaches the session, writes `session` or `resume`, starts the actor.
+    pub async fn start(config: AgentConfig, session: SessionSource)
+        -> Result<(AgentHandle, tokio::sync::mpsc::UnboundedReceiver<Event>)>;
+}
+pub enum SessionSource { New { sessions_root: PathBuf }, Attach { dir: PathBuf } }
+
+#[derive(Clone)] pub struct AgentHandle { /* command sender */ }
+impl AgentHandle {
+    pub fn prompt(&self, text: String, images: Vec<(String, String)>);      // starts a run; queued as follow-up if busy
+    pub fn steer(&self, text: String);                                       // stage 4
+    pub fn follow_up(&self, text: String);                                   // stage 4
+    pub fn abort(&self);                                                     // stage 4
+    pub fn answer(&self, approval_id: String, answer: Answer);
+    pub async fn state(&self) -> State;
+    pub async fn messages(&self) -> Vec<(String, dfh_provider::Message)>;   // (entry id, message) on the branch
+    pub async fn compact(&self) -> Result<()>;                               // stage 4
+    pub async fn set_model(&self, name: String) -> Result<()>;               // stage 4
+    pub async fn tree(&self) -> Vec<TreeNode>;                               // stage 4
+    pub async fn branch(&self, entry_id: String) -> Result<()>;              // stage 4
+    pub async fn label(&self, entry_id: String, label: Option<String>) -> Result<()>;   // stage 4
+    pub async fn seal(&self) -> Result<Option<dfh_session::SealOutcome>>;
+    pub async fn shutdown(self) -> Result<()>;                               // close entry, close seal
+}
+pub struct State { pub session_id: String, pub session_dir: PathBuf, pub model: String, pub busy: bool,
+    pub context_tokens: u64, pub context_window: u64, pub sandbox: String, pub network: NetworkMode,
+    pub profile: Profile, pub steering: usize, pub follow_ups: usize, pub sealed_size: u64, pub tree_size: u64,
+    pub seal_signed: Option<bool> }
+pub struct TreeNode { pub id: String, pub parent: Option<String>, pub ty: EntryType, pub summary: String,
+    pub label: Option<String>, pub on_branch: bool }
+
+#[derive(Serialize)] #[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    RunStart, RunEnd { outcome: RunOutcome },                // RunOutcome: Done | Error | Aborted | Length
+    TurnStart, TurnEnd,
+    MessageStart { role: String },
+    MessageDelta { kind: DeltaKind, text: String },          // DeltaKind: Text | Thinking
+    MessageEnd { entry: String, message: dfh_provider::Message },
+    ToolStart { call: String, tool: String, arguments: serde_json::Value, network: bool },
+    ToolOutput { call: String, text: String },
+    ToolEnd { call: String, is_error: bool, exit: Option<i32>, duration_ms: u64, truncated: bool, text: String },
+    Queue { steering: usize, follow_ups: usize },
+    ApprovalRequest { question: Question }, ApprovalResolved { id: String, answer: String },
+    CompactionStart, CompactionEnd { entry: String, tokens_before: u64, tokens_after: u64 },
+    Retry { attempt: u32, delay_ms: u64, reason: String },
+    Sealed { tree_size: u64, signed: bool, file: String },
+    ModelChanged { model: String },
+    Warning { message: String },
+}
+```
+
+- Every event is emitted after the log entry it reports is durable.
+- A run ends with exactly one `RunEnd`. `RunOutcome` maps to print mode's exit code: `Done` 0, the others 1.
+- With `interactive_approvals: false` the agent uses `DenyAll` and emits no `ApprovalRequest`.
+
+## I8. Binary
+
+```rust
+// config.rs (stage 1): the whole file of spec section 4, with its defaults
+pub struct Config { pub default_model: String, pub models: BTreeMap<String, ModelSection>,
+    pub sandbox: SandboxSection, pub network: NetworkSection, pub log: LogSection }
+pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>;
+```
+
+- `load` reads `<config_dir>/config.toml` (absent: defaults, with no models), applies `DFIR_HARNESS__SECTION__KEY`
+  overrides (`__` separates path parts, case-insensitive), then resolves every `*_file` key that holds a secret
+  (`api_key_file`). Later stages convert sections into `RunnerConfig`, `ModelConfig` and `AgentConfig`.
+- `verify SESSION [--verbose] [--seal-dir DIR | --no-seal-dir]`: the seal copies are checked in `DIR`, else in
+  `log.seal_dir`; `--no-seal-dir` skips the copy check (a colleague's session). `export` prints
+  `ExportOutcome.warnings` on stderr. `seal --sign-unsigned` with nothing to sign prints `No unsigned seals.`.
+- `load` refuses a relative `log.seal_dir`, `sandbox.tools_dir`, `models.*.file` or `models.*.api_key_file` after
+  `~` expansion, naming the key; empty means unset.
+- `main` order (hard constraint, spec section 3): if `argv[1] == dfh_sandbox::WORKER_ARG`, call
+  `dfh_sandbox::worker_main` and exit, before anything creates a thread. Otherwise parse the CLI, load the config,
+  build a `tokio` runtime, run the mode.
+- JSON mode prints `{"type":"session","id","dir","model","sandbox","network","profile"}` first, then one `Event` per
+  line.
+
+## I9. RPC (stage 4)
+
+One JSON object per line. Commands on stdin: `{"id":"…","type":"<command>", …}`. Responses on stdout:
+`{"type":"response","id":"…","command":"<command>","success":true,"data":…}` or `"success":false,"error":"…"`.
+Events as in I7, on the same stream, in the order they occur.
+
+| Command | Fields | `data` |
+|---|---|---|
+| `prompt` | `message`, `images?: [{mime,data}]` | `null`; the run's events follow |
+| `steer`, `follow_up` | `message` | `null` |
+| `abort` | | `null` |
+| `get_state` | | `State` |
+| `get_messages` | | `[{"entry","message"}]` |
+| `set_model` | `model` | `null` |
+| `compact` | | `null` |
+| `get_tree` | | `[TreeNode]` |
+| `branch` | `entry` | `null` |
+| `seal` | | `SealOutcome` or `null` |
+| `approval_response` | `approval`, `answer`: `once`\|`directory`\|`always`\|`deny`, `note?` | `null` |
+
+In RPC mode approvals are interactive: `approval_request` events are answered with `approval_response`.

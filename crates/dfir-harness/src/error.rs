@@ -1,0 +1,16 @@
+use std::path::PathBuf;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CliError {
+    #[error("{0}")]
+    Config(String),
+    #[error("{0}")]
+    Session(#[from] dfh_session::SessionError),
+    /// one complete sentence, shown as it is
+    #[error("{0}")]
+    Message(String),
+    #[error("Could not read {}: {source}.", path.display())]
+    Io { path: PathBuf, source: std::io::Error },
+}
+
+pub type Result<T> = std::result::Result<T, CliError>;

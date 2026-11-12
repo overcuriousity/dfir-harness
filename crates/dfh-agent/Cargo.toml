@@ -1,0 +1,30 @@
+[package]
+name = "dfh-agent"
+description = "Agent loop and tools for dfir-harness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dfh-session = { path = "../dfh-session" }
+dfh-sandbox = { path = "../dfh-sandbox" }
+dfh-provider = { path = "../dfh-provider" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+httparse.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+insta.workspace = true

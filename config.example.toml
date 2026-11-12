@@ -1,0 +1,41 @@
+# dfir-harness configuration: copy to $XDG_CONFIG_HOME/dfir-harness/config.toml
+# (default ~/.config/dfir-harness/config.toml). Nothing is read from the working directory.
+# Any key can be overridden with DFIR_HARNESS__SECTION__KEY, for example DFIR_HARNESS__SANDBOX__MEMORY_MB=1024.
+# Every value below is the default, except the example model, which has no default.
+
+default_model = "local"
+
+[models.local]
+api = "openai"                       # "openai" | "anthropic"
+base_url = "http://127.0.0.1:8080/v1"
+name = "qwen3-coder"
+context_window = 65536
+max_tokens = 8192
+images = false                       # the model accepts image input
+file = ""                            # path to the weights; hashed into the log when set
+api_key_file = ""                    # file holding the API key; its trailing newline is stripped
+idle_timeout_s = 300
+proxy = ""                           # the model client ignores proxy environment variables unless set here
+
+[models.local.sampling]              # passed through as given: temperature, top_p, seed, ...
+
+[sandbox]
+level = "auto"                       # "auto" | "off"
+memory_mb = 4096
+pids = 256
+timeout_s = 600                      # default per call; the model may ask for up to max_timeout_s
+max_timeout_s = 3600
+tmp_exec = false                     # allow execution from /tmp, for toolchains that need it
+tools_dir = "~/.local/share/dfir-harness/tools"
+system_paths = ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt"]
+
+[sandbox.env]                        # extra variables for tool processes
+
+[network]
+mode = "public"                      # "off" | "public" | "ask"
+
+[log]
+gpg_key = ""                         # fingerprint; empty means seals stay unsigned until signed later
+seal = "idle"                        # "idle" | "close"
+seal_dir = ""                        # external folder that receives a copy of every seal
+hash_inputs = false

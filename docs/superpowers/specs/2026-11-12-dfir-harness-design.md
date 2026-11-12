@@ -158,7 +158,7 @@ hosts = []
 dfir-harness [PROMPT] [--ro PATH]... [--profile analysis|triage] [--model NAME]
              [--network off|public|ask] [--sandbox auto|off] [--hash-inputs]
              [--context FILE] [-c | -r [ID]] [-p] [--mode json|rpc]
-dfir-harness verify SESSION [--verbose]
+dfir-harness verify SESSION [--verbose] [--seal-dir DIR | --no-seal-dir]
 dfir-harness export SESSION --out DIR
 dfir-harness seal SESSION [--sign-unsigned]
 dfir-harness sessions
