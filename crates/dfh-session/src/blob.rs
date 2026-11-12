@@ -97,7 +97,6 @@ fn is_digest(text: &str) -> bool {
 }
 
 /// Every `{"blob": <64 hex>, "size": <unsigned>}` object found anywhere in `data` (D2).
-#[allow(dead_code)] // used by sealing and verification
 pub(crate) fn blob_refs(data: &Value) -> Vec<BlobRef> {
     let mut found = Vec::new();
     collect(data, &mut found);

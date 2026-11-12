@@ -9,6 +9,7 @@ mod log;
 pub mod merkle;
 mod paths;
 mod seal;
+mod verify;
 
 #[cfg(feature = "testkit")]
 pub mod testkit;
@@ -20,6 +21,7 @@ pub use gpg::{Gpg, SignatureCheck};
 pub use log::{Session, SessionInfo, list_sessions, read_entries, resolve_session};
 pub use paths::workdir_key;
 pub use seal::{SealOutcome, SealReason, Signing, seal, seal_payload, sign_unsigned};
+pub use verify::{Finding, Level, Report, RequestRebuilder, VerifyOptions, verify};
 
 pub const FORMAT: u32 = 1;
 

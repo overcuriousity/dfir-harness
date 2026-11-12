@@ -1,0 +1,496 @@
+//! Verification of a session directory: every check of spec 8.4, with codes shared with `verify.py`.
+
+use crate::blob::blob_refs;
+use crate::merkle::{self, MerkleAccumulator};
+use crate::seal::{SealFile, read_seals, seal_names};
+use crate::{Entry, EntryType, FORMAT, Gpg, Hash, Result, SessionError};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
+use std::path::Path;
+
+/// A signature made this long after the seal's `created_utc` counts as signed later (D6).
+const SIGNED_LATER_S: i64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    Note,
+    Warn,
+    Fail,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Note => "NOTE",
+            Level::Warn => "WARN",
+            Level::Fail => "FAIL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub level: Level,
+    pub code: &'static str,
+    pub message: String,
+    /// the line index of the entry concerned, which is its expected `seq`
+    pub seq: Option<u64>,
+    /// the file name of the seal concerned
+    pub seal: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Report {
+    pub findings: Vec<Finding>,
+    /// complete lines of `log.jsonl`
+    pub entries: u64,
+    /// seal files read from `seals/`
+    pub seals: u64,
+    /// fingerprints of the keys that made a valid seal signature, in the order found
+    pub signers: Vec<String>,
+    /// seals without a failure, for the verbose `OK seal` lines
+    pub good_seals: Vec<String>,
+}
+
+impl Report {
+    pub fn worst(&self) -> Level {
+        self.findings.iter().map(|finding| finding.level).max().unwrap_or(Level::Note)
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        i32::from(self.worst() == Level::Fail)
+    }
+
+    /// One `<LEVEL> <code>: <message>` line per finding in the order found, notes and `OK seal` lines only when
+    /// `verbose`, then the `RESULT` line.
+    pub fn render(&self, verbose: bool) -> String {
+        let mut out = String::new();
+        for finding in self.findings.iter().filter(|finding| verbose || finding.level != Level::Note) {
+            out.push_str(&format!("{} {}: {}\n", finding.level.as_str(), finding.code, finding.message));
+        }
+        if verbose {
+            for name in &self.good_seals {
+                out.push_str(&format!("OK seal {name}\n"));
+            }
+        }
+        let result = match self.worst() {
+            Level::Note => "OK",
+            Level::Warn => "WARN",
+            Level::Fail => "FAIL",
+        };
+        out.push_str(&format!("RESULT {result} entries={} seals={}\n", self.entries, self.seals));
+        out
+    }
+
+    fn add(&mut self, level: Level, code: &'static str, message: String) -> &mut Finding {
+        self.findings.push(Finding { level, code, message, seq: None, seal: None });
+        let last = self.findings.len() - 1;
+        &mut self.findings[last]
+    }
+
+    fn at_line(&mut self, level: Level, code: &'static str, index: usize, message: String) {
+        self.add(level, code, message).seq = Some(index as u64);
+    }
+
+    fn at_seal(&mut self, level: Level, code: &'static str, seal: &str, message: String) {
+        self.add(level, code, message).seal = Some(seal.to_string());
+    }
+}
+
+pub trait RequestRebuilder {
+    fn builder_version(&self) -> u32;
+    /// SHA-256 of the body the request entry at `index` must have had; None when it cannot be rebuilt.
+    fn rebuild(&self, entries: &[Entry], index: usize) -> Option<Hash>;
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct VerifyOptions<'a> {
+    pub gpg: Option<&'a Gpg>,
+    pub seal_dir: Option<&'a Path>,
+    pub rebuilder: Option<&'a dyn RequestRebuilder>,
+}
+
+/// Verifies a session directory, or the `session/` of an export folder. Tampering is reported as findings;
+/// `Err` only when the log exists but cannot be read.
+pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report> {
+    let session_dir = if target.join("MANIFEST.sha256").is_file() && target.join("session").is_dir() {
+        target.join("session")
+    } else {
+        target.to_path_buf()
+    };
+    let mut report = Report::default();
+    let log_path = session_dir.join("log.jsonl");
+    let bytes = match std::fs::read(&log_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            report.add(Level::Fail, "log_missing", format!("{} does not exist", log_path.display()));
+            return Ok(report);
+        }
+        Err(source) => return Err(SessionError::Io { path: log_path, source }),
+    };
+
+    let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |pos| pos + 1);
+    if complete < bytes.len() {
+        report.add(
+            Level::Warn,
+            "trailing_fragment",
+            format!("{} bytes after the last complete line of log.jsonl", bytes.len() - complete),
+        );
+    }
+    let mut raw_lines: Vec<&[u8]> = bytes[..complete].split(|b| *b == b'\n').collect();
+    // the piece after the final newline is empty
+    raw_lines.pop();
+    report.entries = raw_lines.len() as u64;
+    let leaves: Vec<Hash> = raw_lines.iter().map(|line| merkle::leaf_hash(line)).collect();
+    let entries = check_entries(&raw_lines, &mut report);
+    check_blobs(&session_dir, &entries, &mut report);
+
+    let mut seals = read_seals(&session_dir.join("seals"));
+    report.seals = seals.len() as u64;
+    seals.sort_by_key(|seal| match seal {
+        Ok(seal) => (seal.tree_size, seal.name.clone()),
+        Err((name, _)) => (size_in_name(name), name.clone()),
+    });
+    let expected_id = crate::log::id_of(&session_dir)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        // an export's `session/`, or a renamed copy, has no id in its name; its seals must then agree with each other
+        .or_else(|| seals.iter().find_map(|seal| seal.as_ref().ok()).map(|seal| seal.session_id.clone()));
+    let mut failed: HashSet<String> = HashSet::new();
+    check_seals(&seals, &leaves, expected_id.as_deref(), &mut report, &mut failed);
+    check_signatures(&seals, options.gpg, &mut report, &mut failed);
+    if let (Some(seal_dir), Some(id)) = (options.seal_dir, expected_id.as_deref()) {
+        check_copies(&session_dir.join("seals"), &seal_dir.join(id), &mut report);
+    }
+
+    let newest = seals.iter().filter_map(|seal| seal.as_ref().ok()).map(|seal| seal.tree_size).max();
+    if seals.is_empty() {
+        report.add(Level::Warn, "no_seals", "the session has no seal".into());
+    } else if let Some(unsealed) = report.entries.checked_sub(newest.unwrap_or(0)).filter(|n| *n > 0) {
+        let what = if unsealed == 1 { "entry comes" } else { "entries come" };
+        report.add(Level::Warn, "unsealed_entries", format!("{unsealed} {what} after the newest seal"));
+    }
+
+    check_requests(&entries, options.rebuilder, &mut report);
+    report.good_seals = seals
+        .iter()
+        .map(|seal| match seal {
+            Ok(seal) => &seal.name,
+            Err((name, _)) => name,
+        })
+        .filter(|name| !failed.contains(*name))
+        .cloned()
+        .collect();
+    Ok(report)
+}
+
+/// The leading tree size of a seal file name, so that unreadable seals still sort by size.
+fn size_in_name(name: &str) -> u64 {
+    name.split('_').next().and_then(|size| size.parse().ok()).unwrap_or(u64::MAX)
+}
+
+/// Checks 1 and 2: each line parses, `seq` is its index, `parent` points back, `mono_ms` never decreases within one
+/// attachment. Returns the parsed entries with their line indexes.
+fn check_entries(lines: &[&[u8]], report: &mut Report) -> Vec<(usize, Entry)> {
+    let mut entries = Vec::new();
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut clock: Option<u64> = None;
+    for (index, raw) in lines.iter().enumerate() {
+        let number = index + 1;
+        let Ok(text) = std::str::from_utf8(raw) else {
+            report.at_line(Level::Fail, "entry_malformed", index, format!("line {number} is not UTF-8"));
+            continue;
+        };
+        let entry = match Entry::from_line(text) {
+            Ok(entry) => entry,
+            Err(error) => {
+                let why = match error {
+                    SessionError::Malformed(why) => why,
+                    other => other.to_string(),
+                };
+                report.at_line(Level::Fail, "entry_malformed", index, format!("line {number} is not an entry: {why}"));
+                continue;
+            }
+        };
+        if entry.seq != index as u64 {
+            report.at_line(Level::Fail, "entry_seq", index, format!("line {number} has seq {}", entry.seq));
+        }
+        let parent_ok = match (&entry.parent, index) {
+            (None, 0) => true,
+            (Some(parent), index) if index > 0 => ids.contains(parent),
+            _ => false,
+        };
+        if !parent_ok {
+            let parent = entry.parent.as_deref().unwrap_or("null");
+            report.at_line(
+                Level::Fail,
+                "entry_parent",
+                index,
+                format!("line {number} has parent {parent}, which is not an earlier entry"),
+            );
+        }
+        if matches!(entry.ty, EntryType::Session | EntryType::Resume) {
+            clock = None;
+        }
+        if let Some(previous) = clock.filter(|previous| entry.mono_ms < *previous) {
+            report.at_line(
+                Level::Fail,
+                "entry_time",
+                index,
+                format!("line {number} has mono_ms {} after {previous} in the same attachment", entry.mono_ms),
+            );
+        }
+        clock = Some(entry.mono_ms);
+        ids.insert(entry.id.clone());
+        entries.push((index, entry));
+    }
+    entries
+}
+
+/// Check 3: every blob an entry references exists with its size and SHA-256.
+fn check_blobs(session_dir: &Path, entries: &[(usize, Entry)], report: &mut Report) {
+    let mut checked: HashSet<String> = HashSet::new();
+    for (index, entry) in entries {
+        for blob in blob_refs(&entry.data) {
+            if !checked.insert(blob.blob.clone()) {
+                continue;
+            }
+            let path = session_dir.join("blobs").join(&blob.blob);
+            match file_digest(&path) {
+                Ok((size, digest)) if size == blob.size && digest == blob.blob => {}
+                Ok((size, _)) => report.at_line(
+                    Level::Fail,
+                    "blob_altered",
+                    *index,
+                    format!(
+                        "blob {} of line {} has changed ({size} bytes, {} logged)",
+                        blob.blob,
+                        index + 1,
+                        blob.size
+                    ),
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => report.at_line(
+                    Level::Fail,
+                    "blob_missing",
+                    *index,
+                    format!("blob {} of line {} is missing", blob.blob, index + 1),
+                ),
+                Err(error) => report.at_line(
+                    Level::Fail,
+                    "blob_missing",
+                    *index,
+                    format!("blob {} of line {} cannot be read: {error}", blob.blob, index + 1),
+                ),
+            }
+        }
+    }
+}
+
+/// Size and SHA-256 of a file, read in pieces because a blob can be a gigabyte.
+fn file_digest(path: &Path) -> std::io::Result<(u64, String)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok((size, hex::encode(hasher.finalize())));
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+}
+
+type SealRead = std::result::Result<SealFile, (String, String)>;
+
+/// Check 4: each seal is well formed and its root is the root of the log at its tree size.
+fn check_seals(
+    seals: &[SealRead],
+    leaves: &[Hash],
+    expected_id: Option<&str>,
+    report: &mut Report,
+    failed: &mut HashSet<String>,
+) {
+    let mut roots: BTreeMap<u64, Hash> = seals
+        .iter()
+        .filter_map(|seal| seal.as_ref().ok())
+        .filter(|seal| seal.tree_size <= leaves.len() as u64)
+        // a seal of size 0 keeps the empty root
+        .map(|seal| (seal.tree_size, merkle::empty_root()))
+        .collect();
+    let mut accumulator = MerkleAccumulator::new();
+    for leaf in leaves {
+        accumulator.add(*leaf);
+        if let Some(root) = roots.get_mut(&(accumulator.size as u64)) {
+            *root = accumulator.root();
+        }
+    }
+    for seal in seals {
+        let seal = match seal {
+            Ok(seal) => seal,
+            Err((name, why)) => {
+                report.at_seal(Level::Fail, "seal_malformed", name, format!("{name} cannot be read: {why}"));
+                failed.insert(name.clone());
+                continue;
+            }
+        };
+        let name = &seal.name;
+        let problem = if seal.format != u64::from(FORMAT) {
+            Some(("seal_malformed", format!("{name} has format {}, not {FORMAT}", seal.format)))
+        } else if expected_id.is_some_and(|id| id != seal.session_id) {
+            Some(("seal_malformed", format!("{name} is for session {}", seal.session_id)))
+        } else if seal.tree_size > leaves.len() as u64 {
+            Some((
+                "seal_beyond_log",
+                format!("{name} seals {} entries, but the log has {}", seal.tree_size, leaves.len()),
+            ))
+        } else if roots.get(&seal.tree_size).map(merkle::to_hex).as_deref() != Some(seal.root_hash.as_str()) {
+            Some(("seal_mismatch", format!("{name} does not match the first {} entries of the log", seal.tree_size)))
+        } else {
+            None
+        };
+        if let Some((code, message)) = problem {
+            report.at_seal(Level::Fail, code, name, message);
+            failed.insert(name.clone());
+        }
+    }
+}
+
+/// Check 5: signatures, their keys and their time.
+fn check_signatures(seals: &[SealRead], gpg: Option<&Gpg>, report: &mut Report, failed: &mut HashSet<String>) {
+    let mut gpg_missing = false;
+    for seal in seals.iter().filter_map(|seal| seal.as_ref().ok()) {
+        let name = &seal.name;
+        if !seal.signed {
+            report.at_seal(Level::Warn, "seal_unsigned", name, format!("{name} is not signed"));
+            continue;
+        }
+        let Some(gpg) = gpg else {
+            if !gpg_missing {
+                report.at_seal(
+                    Level::Fail,
+                    "gpg_missing",
+                    name,
+                    "the seals are signed, but gpg is not installed to check them".into(),
+                );
+                gpg_missing = true;
+            }
+            failed.insert(name.clone());
+            continue;
+        };
+        let check = gpg.verify_clearsigned(&seal.raw);
+        let mut fail = |code: &'static str, message: String| {
+            report.at_seal(Level::Fail, code, name, message);
+            failed.insert(name.clone());
+        };
+        if !check.valid {
+            if check.status == "no public key" {
+                let key = check.key_id.as_deref().unwrap_or("unknown");
+                fail("key_unknown", format!("{name} is signed by key {key}, which is not in the keyring"));
+            } else {
+                fail("signature_invalid", format!("the signature of {name} is invalid: {}", check.status));
+            }
+            continue;
+        }
+        if check.signed_text.as_deref().map(str::trim) != Some(seal.payload.trim()) {
+            fail("signature_invalid", format!("the signature of {name} covers other text than its seal"));
+            continue;
+        }
+        let fingerprint = check.fingerprint.clone().unwrap_or_default();
+        if !matches!(check.trust.as_deref(), Some("TRUST_FULLY" | "TRUST_ULTIMATE")) {
+            let trust = check.trust.as_deref().unwrap_or("no trust");
+            fail("key_untrusted", format!("{name} is signed by key {fingerprint}, which is not trusted ({trust})"));
+        }
+        if check.key_expired {
+            report.at_seal(
+                Level::Warn,
+                "key_expired",
+                name,
+                format!("the key {fingerprint} that signed {name} has expired"),
+            );
+        }
+        let created = chrono::DateTime::parse_from_rfc3339(&seal.created_utc).ok().map(|time| time.timestamp());
+        if let (Some(created), Some(signed)) = (created, check.signature_timestamp)
+            && signed - created > SIGNED_LATER_S
+        {
+            report.at_seal(
+                Level::Warn,
+                "seal_signed_later",
+                name,
+                format!("{name} was signed {} s after it was made", signed - created),
+            );
+        }
+        if !report.signers.contains(&fingerprint) {
+            let user = check.username.as_deref().unwrap_or("no user id");
+            report.at_seal(Level::Note, "signer", name, format!("{fingerprint} {user}"));
+            report.signers.push(fingerprint);
+        }
+    }
+}
+
+/// Check 6: every local seal has an identical copy in the seal folder, and every copy a local seal.
+fn check_copies(local: &Path, copies: &Path, report: &mut Report) {
+    let local_names = seal_names(local);
+    for name in &local_names {
+        match (std::fs::read(local.join(name)), std::fs::read(copies.join(name))) {
+            (_, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => report.at_seal(
+                Level::Warn,
+                "seal_copy_missing",
+                name,
+                format!("{name} has no copy in {}", copies.display()),
+            ),
+            (Ok(mine), Ok(copy)) if mine == copy => {}
+            _ => report.at_seal(
+                Level::Fail,
+                "seal_copy_mismatch",
+                name,
+                format!("the copy of {name} in {} differs", copies.display()),
+            ),
+        }
+    }
+    for name in seal_names(copies).iter().filter(|name| !local_names.contains(name)) {
+        report.at_seal(
+            Level::Fail,
+            "seal_removed",
+            name,
+            format!("{name} exists in {} but not in the session", copies.display()),
+        );
+    }
+}
+
+/// Check 8: each `model_request` hash rebuilds from the log when the context builder version matches.
+fn check_requests(entries: &[(usize, Entry)], rebuilder: Option<&dyn RequestRebuilder>, report: &mut Report) {
+    let parsed: Vec<Entry> = entries.iter().map(|(_, entry)| entry.clone()).collect();
+    for (position, (index, entry)) in entries.iter().enumerate() {
+        if entry.ty != EntryType::ModelRequest {
+            continue;
+        }
+        let number = index + 1;
+        let builder = entry.data["builder"].as_u64();
+        let rebuilt = match rebuilder {
+            None => Err("no context builder is available".to_string()),
+            Some(rebuilder) if builder != Some(u64::from(rebuilder.builder_version())) => Err(format!(
+                "it was built by context builder {}, this is {}",
+                builder.map_or("unknown".to_string(), |b| b.to_string()),
+                rebuilder.builder_version()
+            )),
+            Some(rebuilder) => rebuilder.rebuild(&parsed, position).ok_or_else(|| "it cannot be rebuilt".to_string()),
+        };
+        match rebuilt {
+            Ok(hash) if entry.data["body_sha256"].as_str() == Some(merkle::to_hex(&hash).as_str()) => {}
+            Ok(_) => report.at_line(
+                Level::Fail,
+                "request_mismatch",
+                *index,
+                format!("the request of line {number} does not rebuild from the log"),
+            ),
+            Err(why) => report.at_line(
+                Level::Note,
+                "request_unchecked",
+                *index,
+                format!("the request of line {number} was not checked: {why}"),
+            ),
+        }
+    }
+}

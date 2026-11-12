@@ -236,45 +236,48 @@ fn file_names(dir: &Path) -> Result<Vec<String>> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // read by verify in the next task
 pub(crate) struct SealFile {
     pub name: String,
+    pub format: u64,
     pub tree_size: u64,
     pub root_hash: String,
     pub created_utc: String,
     pub reason: String,
     pub session_id: String,
     pub signed: bool,
+    /// the signed or stored JSON text, without a trailing newline
+    pub payload: String,
     pub raw: String,
 }
 
-/// Every seal in `dir`, in file-name order; a file that cannot be parsed is `Err((name, why))`.
-#[allow(dead_code)] // used by verify in the next task
-pub(crate) fn read_seals(dir: &Path) -> Vec<std::result::Result<SealFile, (String, String)>> {
+/// The names of the seal files in `dir`, sorted; none when `dir` cannot be read.
+pub(crate) fn seal_names(dir: &Path) -> Vec<String> {
     let Ok(names) = file_names(dir) else { return Vec::new() };
-    names
-        .into_iter()
-        .filter(|name| name.ends_with(".asc") || name.ends_with(".json"))
-        .map(|name| parse_seal(dir, name))
-        .collect()
+    names.into_iter().filter(|name| name.ends_with(".asc") || name.ends_with(".json")).collect()
+}
+
+/// Every seal in `dir`, in file-name order; a file that cannot be parsed is `Err((name, why))`.
+pub(crate) fn read_seals(dir: &Path) -> Vec<std::result::Result<SealFile, (String, String)>> {
+    seal_names(dir).into_iter().map(|name| parse_seal(dir, name)).collect()
 }
 
 fn parse_seal(dir: &Path, name: String) -> std::result::Result<SealFile, (String, String)> {
     let raw = std::fs::read_to_string(dir.join(&name)).map_err(|e| (name.clone(), e.to_string()))?;
     let signed = name.ends_with(".asc");
     let payload = if signed { clearsigned_text(&raw) } else { Some(raw.trim_end().to_string()) };
-    let parsed = payload
-        .ok_or_else(|| "not a clearsigned message".to_string())
-        .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()));
-    let value = parsed.map_err(|why| (name.clone(), why))?;
+    let payload = payload.ok_or_else(|| (name.clone(), "not a clearsigned message".to_string()))?;
+    let value = serde_json::from_str::<Value>(&payload).map_err(|e| (name.clone(), e.to_string()))?;
     let text = |key: &str| value[key].as_str().map(str::to_string).ok_or_else(|| (name.clone(), format!("no {key}")));
+    let number = |key: &str| value[key].as_u64().ok_or_else(|| (name.clone(), format!("no {key}")));
     Ok(SealFile {
-        tree_size: value["tree_size"].as_u64().ok_or_else(|| (name.clone(), "no tree_size".to_string()))?,
+        format: number("format")?,
+        tree_size: number("tree_size")?,
         root_hash: text("root_hash")?,
         created_utc: text("created_utc")?,
         reason: text("reason")?,
         session_id: text("session_id")?,
         signed,
+        payload,
         raw,
         name: name.clone(),
     })
