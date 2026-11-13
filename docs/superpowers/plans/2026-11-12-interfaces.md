@@ -587,6 +587,12 @@ impl ToolRunner {
     /// refuses and creates the tools directory. Its result goes into the `session` entry and `probed`.
     pub async fn probe(config: &RunnerConfig) -> Result<dfh_sandbox::Applied>;
     pub fn available(&self) -> &dfh_sandbox::Applied;                // from the startup probe
+    pub fn expected(&self) -> &dfh_sandbox::Applied;                 // what a call runs under: the probe, or the
+                                                                     // `off` report at the level `off`
+    pub fn expected_for(level: dfh_sandbox::LevelRequest, available: &dfh_sandbox::Applied) -> dfh_sandbox::Applied;
+    /// Called by `run` right after each `tool_call` entry it writes is synced (allowed, denied or not run);
+    /// `reject` does not call it. The agent emits `ToolStart` from it.
+    pub fn set_call_hook(&mut self, hook: CallHook);
     pub async fn run(&self, call: ToolCall, provider_id: Option<String>, cancel: &CancellationToken,
                      on_output: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ToolOutcome>;
     /// Logs a call that does not run (D25) and returns its error result: a `tool_call` entry with `policy` deny,
@@ -595,6 +601,8 @@ impl ToolRunner {
     pub async fn reject(&self, tool: &str, arguments: serde_json::Value, provider_id: Option<String>,
                         by: &'static str, message: String) -> Result<ToolOutcome>;
 }
+pub struct CallLogged { pub call: String, pub tool: String, pub arguments: serde_json::Value, pub network: bool }
+pub type CallHook = Arc<dyn Fn(&CallLogged) + Send + Sync>;
 pub struct ToolOutcome { pub call: String, pub text: String, pub image: Option<(String, String)>,
     pub is_error: bool, pub exit: Option<i32>, pub duration_ms: u64, pub truncated: bool,
     pub sandbox_change: Option<(String, String)> }                   // D11: (expected, applied) summaries when the
@@ -734,11 +742,13 @@ pub enum Event {
   the summary.
 - Every event is emitted after the log entry it reports is durable.
 - Stage 3: the stage-4 commands return `AgentError::NotYet("stage 4")`. `MessageStart` comes once per turn, after
-  its first `model_request`; `ToolStart` and `ToolEnd` come for every call, a rejected one too (`ToolStart` names
-  the id the runner gives next). `ApprovalResolved` comes from `Approver::resolved`, after the `approval` entry.
-  An overflow ends the run as `Error` with a `Warning` and no assistant message (stage 4 compacts there). At the
-  level `off` the prompt's and `State`'s `sandbox` is `off`, not the probe's summary. Shutdown, or the last handle
-  dropped, ends a running run (cancelled), then appends `close` and seals.
+  its first `model_request`. `ToolStart` comes from the runner's call hook (I6) once the `tool_call` entry is
+  synced, so after any `ApprovalRequest`/`ApprovalResolved` of the call; a rejected call gets `ToolStart` and
+  `ToolEnd` after `reject` returns. `ApprovalResolved` comes from `Approver::resolved`, after the `approval` entry.
+  An overflow ends the run as `Error` with a `Warning` and no assistant message (stage 4 compacts there). The
+  prompt's and `State`'s `sandbox` is the summary of what calls run under (`ToolRunner::expected_for`/`expected`:
+  `off` at the level `off`). Shutdown, or the last handle dropped, ends a running run (cancelled), then appends
+  `close` and seals.
 - A run ends with exactly one `RunEnd`. `RunOutcome` maps to print mode's exit code: `Done` 0, the others 1.
 - With `interactive_approvals: false` the agent uses `DenyAll` and emits no `ApprovalRequest`.
 

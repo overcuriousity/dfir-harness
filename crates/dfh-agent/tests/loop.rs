@@ -5,15 +5,23 @@ mod common;
 use std::fs;
 
 use common::{Rig, kinds, model, types};
+use dfh_agent::{Agent, SessionSource};
 use dfh_agent::{Answer, Event, RunOutcome};
+use dfh_provider::testkit::FakeServer;
 use dfh_provider::testkit::Reply;
 use dfh_provider::{Api, body_bytes};
+use dfh_sandbox::LevelRequest;
 use dfh_session::EntryType;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 fn calls(list: &[(&str, &str)]) -> Reply {
     Reply::ToolCalls(list.iter().map(|(name, args)| (name.to_string(), args.to_string())).collect())
+}
+
+/// One Chat Completions chunk with `delta` and `finish_reason`.
+fn chunk(delta: Value, finish: Option<&str>) -> String {
+    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}).to_string()
 }
 
 fn text(t: &str) -> Reply {
@@ -175,22 +183,21 @@ async fn an_unknown_tool_gets_an_error_result_naming_the_tools() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_duplicate_call_id_is_answered_once_and_rejected_once() {
-    let call = |args: &str| {
-        let value = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":args}}]},"finish_reason":null}]});
-        value.to_string()
-    };
     let start = |index: u32| {
-        json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":index,"id":"call_same","type":"function","function":{"name":"read","arguments":""}}]},"finish_reason":null}]}).to_string()
+        let call = json!({"index": index, "id": "call_same", "type": "function",
+            "function": {"name": "read", "arguments": ""}});
+        chunk(json!({"role": "assistant", "tool_calls": [call]}), None)
     };
-    let second = |args: &str| {
-        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":args}}]},"finish_reason":null}]}).to_string()
+    let arguments = |index: u32| {
+        let call = json!({"index": index, "function": {"arguments": r#"{"path":"note.txt"}"#}});
+        chunk(json!({"tool_calls": [call]}), None)
     };
     let frames = vec![
         start(0),
-        call(r#"{"path":"note.txt"}"#),
+        arguments(0),
         start(1),
-        second(r#"{"path":"note.txt"}"#),
-        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+        arguments(1),
+        chunk(json!({}), Some("tool_calls")),
         "[DONE]".to_string(),
     ];
     let mut rig = Rig::new(vec![Reply::Sse(frames), text("ok")]).await;
@@ -208,7 +215,11 @@ async fn a_duplicate_call_id_is_answered_once_and_rejected_once() {
     );
     let results = of_type(&rig, EntryType::ToolResult);
     assert_eq!(results[0]["is_error"], false);
-    assert!(results[1]["text"].as_str().unwrap().starts_with("[t2 error]\n"), "{}", results[1]["text"]);
+    assert_eq!(
+        results[1]["text"],
+        "[t2 error]\nAnother call in this message already has the id `call_same`, so this one did not run. Issue it \
+         again. The tools are: read, write, edit, exec."
+    );
     // Both answers reach the model, under ids the endpoint can tell apart.
     let messages = rig.server.requests()[1]["messages"].as_array().unwrap().clone();
     let ids: Vec<&str> =
@@ -218,9 +229,11 @@ async fn a_duplicate_call_id_is_answered_once_and_rejected_once() {
 }
 
 fn cut_off_call() -> Reply {
+    let call = json!({"index": 0, "id": "call_1", "type": "function",
+        "function": {"name": "write", "arguments": r#"{"path":"out.txt","content":"par"#}});
     Reply::Sse(vec![
-        json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write","arguments":"{\"path\":\"out.txt\",\"content\":\"par"}}]},"finish_reason":null}]}).to_string(),
-        json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}).to_string(),
+        chunk(json!({"role": "assistant", "tool_calls": [call]}), None),
+        chunk(json!({}), Some("length")),
         "[DONE]".to_string(),
     ])
 }
@@ -242,9 +255,8 @@ async fn a_reply_cut_off_at_the_limit_fails_its_tool_calls_and_asks_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_cut_off_without_tool_calls_ends_the_run_as_length() {
     let frames = vec![
-        json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"The answer is"},"finish_reason":null}]})
-            .to_string(),
-        json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}).to_string(),
+        chunk(json!({"role":"assistant","content":"The answer is"}), None),
+        chunk(json!({}), Some("length")),
         "[DONE]".to_string(),
     ];
     let mut rig = Rig::new(vec![Reply::Sse(frames)]).await;
@@ -257,9 +269,8 @@ async fn a_reply_cut_off_without_tool_calls_ends_the_run_as_length() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_with_only_thinking_ends_the_run_as_done() {
     let frames = vec![
-        json!({"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"hmm"},"finish_reason":null}]})
-            .to_string(),
-        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}).to_string(),
+        chunk(json!({"role":"assistant","reasoning_content":"hmm"}), None),
+        chunk(json!({}), Some("stop")),
         "[DONE]".to_string(),
     ];
     let mut rig = Rig::new(vec![Reply::Sse(frames)]).await;
@@ -297,9 +308,8 @@ async fn what_arrived_before_a_broken_stream_is_kept_in_the_error_message() {
     // Text, then the connection closes before the reply is complete: an error after the content started is
     // not retried.
     let frames = vec![
-        json!({"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"thinking"},"finish_reason":null}]})
-            .to_string(),
-        json!({"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}).to_string(),
+        chunk(json!({"role":"assistant","reasoning_content":"thinking"}), None),
+        chunk(json!({"content":"partial"}), None),
     ];
     let mut rig = Rig::new(vec![Reply::Sse(frames)]).await;
     let events = rig.run("hi").await;
@@ -315,11 +325,17 @@ async fn an_event_is_emitted_only_after_its_entry_is_on_disk() {
     let script =
         vec![calls(&[("exec", r#"{"argv":["cat","note.txt"]}"#), ("nope", "{}"), ("read", "{}")]), text("done")];
     let mut rig = Rig::new(script).await;
-    rig.handle.prompt("hi".into(), vec![]);
-    let (mut messages, mut results) = (0, 0);
+    rig.handle().prompt("hi".into(), vec![]);
+    let (mut messages, mut starts, mut results) = (0, 0, 0);
     loop {
         let event = rig.next().await;
         match &event {
+            Event::ToolStart { call, .. } => {
+                let on_disk =
+                    rig.entries().iter().any(|e| e.ty == EntryType::ToolCall && e.data["call"] == call.as_str());
+                assert!(on_disk, "the call {call} is not on disk");
+                starts += 1;
+            }
             Event::MessageEnd { entry, .. } => {
                 assert!(rig.entries().iter().any(|e| e.id == *entry), "{entry} is not on disk");
                 messages += 1;
@@ -335,7 +351,7 @@ async fn an_event_is_emitted_only_after_its_entry_is_on_disk() {
             _ => {}
         }
     }
-    assert_eq!((messages, results), (2, 3));
+    assert_eq!((messages, starts, results), (2, 3, 3));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -389,17 +405,11 @@ async fn a_model_file_is_hashed_into_the_identity() {
 }
 
 fn seals(rig: &Rig) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(rig.session_dir.join("seals"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
+    common::seals(&rig.session_dir)
 }
 
 fn seal_reason(rig: &Rig, name: &str) -> String {
-    let text = fs::read_to_string(rig.session_dir.join("seals").join(name)).unwrap();
-    serde_json::from_str::<Value>(&text).unwrap()["reason"].as_str().unwrap().to_string()
+    common::seal_reason(&rig.session_dir, name)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -438,7 +448,7 @@ async fn an_idle_seal_follows_each_run_and_seal_close_suppresses_it() {
 async fn shutdown_appends_close_and_seals() {
     let mut rig = Rig::with(vec![text("one")], |config, _| config.seal_on_idle = false).await;
     rig.run("a").await;
-    let handle = rig.handle.clone();
+    let handle = rig.handle().clone();
     handle.shutdown().await.unwrap();
     let entries = rig.entries();
     assert_eq!(entries.last().unwrap().ty, EntryType::Close);
@@ -466,7 +476,7 @@ async fn approvals_are_denied_without_events_when_not_interactive() {
 async fn an_interactive_approval_is_requested_and_answered() {
     let script = vec![calls(&[("exec", r#"{"argv":["python3","-c","print(6 * 7)"]}"#)]), text("42")];
     let mut rig = Rig::with(script, |config, _| config.interactive_approvals = true).await;
-    rig.handle.prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]);
     let mut seen = Vec::new();
     let question = loop {
         let event = rig.next().await;
@@ -476,13 +486,16 @@ async fn an_interactive_approval_is_requested_and_answered() {
         }
     };
     assert_eq!((question.id.as_str(), question.call.as_str(), question.subject.as_str()), ("a1", "t1", "python3"));
-    assert!(rig.handle.state().await.unwrap().busy);
-    rig.handle.answer(question.id.clone(), Answer::Once);
+    assert!(rig.handle().state().await.unwrap().busy);
+    rig.handle().answer(question.id.clone(), Answer::Once);
     let rest = rig.until_run_end().await;
     let resolved =
         rest.iter().position(|e| matches!(e, Event::ApprovalResolved { id, answer } if id == "a1" && answer == "once"));
+    let started = rest.iter().position(|e| matches!(e, Event::ToolStart { .. }));
     let ended = rest.iter().position(|e| matches!(e, Event::ToolEnd { .. }));
-    assert!(resolved.unwrap() < ended.unwrap(), "{rest:?}");
+    // The call is logged once the answer is: its start follows the question.
+    assert!(resolved.unwrap() < started.unwrap() && started < ended, "{rest:?}");
+    assert!(!seen.iter().any(|e| matches!(e, Event::ToolStart { .. })), "{seen:?}");
     let ends = tool_ends(&rest);
     assert!(ends[0].1.starts_with("[t1 exit=0") && ends[0].1.contains("42"), "{ends:?}");
     assert_eq!(of_type(&rig, EntryType::Approval)[0]["answer"], "once");
@@ -493,17 +506,30 @@ fn signed_thinking_reply() -> Reply {
     let frames = [
         json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"fake",
             "content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
-        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+        json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"thinking","thinking":"","signature":""}}),
         json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"let me see"}}),
         json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2lnbmVk"}}),
         json!({"type":"content_block_stop","index":0}),
         json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
         json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"first"}}),
         json!({"type":"content_block_stop","index":1}),
-        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},
+            "usage":{"output_tokens":5}}),
         json!({"type":"message_stop"}),
     ];
     Reply::Sse(frames.iter().map(Value::to_string).collect())
+}
+
+/// The answer of a server that refuses a replayed thinking block (D24).
+fn refused() -> Reply {
+    let error = json!({"type": "invalid_request_error",
+        "message": "messages.1.content.0: Invalid `signature` in `thinking` block. The block was changed."});
+    Reply::Raw {
+        status: 400,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: json!({"type": "error", "error": error}).to_string(),
+    }
 }
 
 fn anthropic(config: &mut dfh_agent::AgentConfig) {
@@ -513,14 +539,7 @@ fn anthropic(config: &mut dfh_agent::AgentConfig) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thinking_binding_error_is_retried_once_without_thinking() {
-    let refused = Reply::Raw {
-        status: 400,
-        headers: vec![("content-type".into(), "application/json".into())],
-        body: json!({"type":"error","error":{"type":"invalid_request_error",
-            "message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block was changed."}})
-        .to_string(),
-    };
-    let mut rig = Rig::with(vec![signed_thinking_reply(), refused, text("ok")], |config, _| anthropic(config)).await;
+    let mut rig = Rig::with(vec![signed_thinking_reply(), refused(), text("ok")], |config, _| anthropic(config)).await;
     assert_eq!(outcome(&rig.run("q1").await), RunOutcome::Done);
     let events = rig.run("q2").await;
     assert_eq!(outcome(&events), RunOutcome::Done);
@@ -564,7 +583,7 @@ async fn the_same_loop_works_against_the_anthropic_format() {
 #[tokio::test(flavor = "multi_thread")]
 async fn state_reports_model_context_use_and_seal_position() {
     let mut rig = Rig::new(vec![text("hello")]).await;
-    let before = rig.handle.state().await.unwrap();
+    let before = rig.handle().state().await.unwrap();
     assert_eq!((before.model.as_str(), before.busy, before.context_window), ("local", false, 65536));
     assert_eq!((before.sealed_size, before.tree_size, before.seal_signed), (0, 1, None));
     assert_eq!(before.session_dir, rig.session_dir);
@@ -572,13 +591,13 @@ async fn state_reports_model_context_use_and_seal_position() {
     assert!(before.sandbox.starts_with(&available), "{} / {available}", before.sandbox);
     assert_eq!((before.steering, before.follow_ups), (0, 0));
     rig.run("hi").await;
-    let after = rig.handle.state().await.unwrap();
+    let after = rig.handle().state().await.unwrap();
     // The fake server reports 100 tokens in and 20 out.
     assert_eq!(after.context_tokens, 120);
     assert_eq!((after.sealed_size, after.tree_size, after.seal_signed), (4, 4, Some(false)));
     let name = rig.session_dir.file_name().unwrap().to_string_lossy().into_owned();
     assert!(name.ends_with(&format!("_{}", after.session_id)), "{name} / {}", after.session_id);
-    let messages = rig.handle.messages().await.unwrap();
+    let messages = rig.handle().messages().await.unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[1].0, rig.entries()[3].id);
 }
@@ -586,8 +605,112 @@ async fn state_reports_model_context_use_and_seal_position() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_commands_of_stage_4_say_so() {
     let rig = Rig::new(vec![]).await;
-    let error = rig.handle.compact().await.unwrap_err();
+    let error = rig.handle().compact().await.unwrap_err();
     assert!(matches!(error, dfh_agent::AgentError::NotYet("stage 4")), "{error}");
-    assert!(rig.handle.steer("x".into()).is_err());
-    assert!(rig.handle.tree().await.is_err());
+    assert!(rig.handle().steer("x".into()).is_err());
+    assert!(rig.handle().tree().await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_thinking_binding_error_is_not_retried_and_ends_the_run_as_an_error() {
+    let script = vec![signed_thinking_reply(), refused(), refused()];
+    let mut rig = Rig::with(script, |config, _| anthropic(config)).await;
+    assert_eq!(outcome(&rig.run("q1").await), RunOutcome::Done);
+    let events = rig.run("q2").await;
+    assert_eq!(outcome(&events), RunOutcome::Error);
+    let replayed: Vec<Value> =
+        of_type(&rig, EntryType::ModelRequest).iter().map(|r| r["thinking_replayed"].clone()).collect();
+    assert_eq!(replayed, [json!(true), json!(true), json!(false)]);
+    assert_eq!(rig.server.requests().len(), 3);
+    let last = rig.entries().last().unwrap().data.clone();
+    assert_eq!(last["stop"], "error");
+    assert!(last["error"].as_str().unwrap().contains("`signature` in `thinking` block"), "{last}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_cut_inside_a_tool_calls_arguments_runs_nothing_and_ends_as_an_error() {
+    let call = json!({"index": 0, "id": "call_1", "type": "function",
+        "function": {"name": "write", "arguments": r#"{"path":"out.txt","con"#}});
+    let frames = vec![chunk(json!({"role": "assistant", "tool_calls": [call]}), None)];
+    let mut rig = Rig::new(vec![Reply::Sse(frames)]).await;
+    let events = rig.run("hi").await;
+    assert_eq!(outcome(&events), RunOutcome::Error);
+    assert!(of_type(&rig, EntryType::ToolCall).is_empty());
+    assert!(of_type(&rig, EntryType::ToolResult).is_empty());
+    let last = rig.entries().last().unwrap().clone();
+    assert_eq!(last.ty, EntryType::Message);
+    assert_eq!((last.data["role"].as_str(), last.data["stop"].as_str()), (Some("assistant"), Some("error")));
+    assert!(!rig.work.join("out.txt").exists());
+    assert_eq!(rig.server.requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_level_off_the_prompt_and_the_state_say_off() {
+    let rig = Rig::with(vec![], |config, _| config.runner.sandbox.level = LevelRequest::Off).await;
+    let data = &rig.entries()[0].data;
+    assert_eq!(data["sandbox"]["requested"], "off");
+    let prompt = data["system_prompt"].as_str().unwrap();
+    assert!(prompt.contains("sandbox: off   network: public"), "{prompt}");
+    assert_eq!(rig.handle().state().await.unwrap().sandbox, "off");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_during_an_open_question_withdraws_it_aborts_the_run_and_closes() {
+    let script = vec![calls(&[("exec", r#"{"argv":["python3","-c","print(1)"]}"#)]), text("never")];
+    let mut rig = Rig::with(script, |config, _| config.interactive_approvals = true).await;
+    rig.handle().prompt("hi".into(), vec![]);
+    while !matches!(rig.next().await, Event::ApprovalRequest { .. }) {}
+    let shutdown = tokio::spawn(rig.handle().clone().shutdown());
+    let rest = rig.until_run_end().await;
+    shutdown.await.unwrap().unwrap();
+    assert!(
+        rest.iter().any(|e| matches!(e, Event::ApprovalResolved { id, answer } if id == "a1" && answer == "withdrawn")),
+        "{rest:?}"
+    );
+    assert_eq!(outcome(&rest), RunOutcome::Aborted);
+    assert_eq!(of_type(&rig, EntryType::Approval)[0]["answer"], "withdrawn");
+    assert_eq!(of_type(&rig, EntryType::ToolCall)[0]["policy"]["by"], "withdrawn");
+    assert_eq!(rig.server.requests().len(), 1);
+    assert_eq!(rig.entries().last().unwrap().ty, EntryType::Close);
+    let names = seals(&rig);
+    assert!(names.iter().any(|name| seal_reason(&rig, name) == "close"), "{names:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_last_handle_closes_and_seals_the_session() {
+    let mut rig = Rig::with(vec![text("one")], |config, _| config.seal_on_idle = false).await;
+    rig.run("a").await;
+    rig.drop_handle();
+    let mut rest = Vec::new();
+    while let Some(event) = rig.next_or_end().await {
+        rest.push(event);
+    }
+    assert!(rest.iter().any(|e| matches!(e, Event::Sealed { .. })), "{rest:?}");
+    let entries = rig.entries();
+    assert_eq!(entries.last().unwrap().ty, EntryType::Close);
+    let names = seals(&rig);
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(seal_reason(&rig, &names[0]), "close");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_fails_after_the_session_exists_closes_and_seals_it() {
+    let dirs = common::dirs();
+    let server = FakeServer::start(vec![]).await;
+    let mut config = common::agent_config(&dirs, &server.url());
+    // The probe skips a hidden path that does not exist; the runner must create it, and a file is in the way.
+    let blocker = dirs.base.join("blocker");
+    fs::write(&blocker, "").unwrap();
+    config.runner.hidden.push(blocker.join("inside"));
+    let started = Agent::start(config, SessionSource::New { sessions_root: dirs.sessions.clone() }).await;
+    assert!(started.is_err());
+    let keyed: Vec<_> = fs::read_dir(&dirs.sessions).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(keyed.len(), 1);
+    let sessions: Vec<_> = fs::read_dir(&keyed[0]).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(sessions.len(), 1);
+    let entries = dfh_session::read_entries(&sessions[0]).unwrap();
+    assert_eq!(types(&entries), ["session", "close"]);
+    let names = common::seals(&sessions[0]);
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(common::seal_reason(&sessions[0], &names[0]), "close");
 }

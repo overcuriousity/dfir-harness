@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dfh_agent::{
-    Answer, Approver, DenyAll, NetworkMode, Profile, Question, RunnerConfig, SandboxSettings, SharedSession, ToolCall,
-    ToolOutcome, ToolRunner,
+    Answer, Approver, CallLogged, DenyAll, NetworkMode, Profile, Question, RunnerConfig, SandboxSettings,
+    SharedSession, ToolCall, ToolOutcome, ToolRunner,
 };
 use dfh_sandbox::LevelRequest;
 use dfh_session::{EntryType, Session};
@@ -655,6 +655,30 @@ async fn a_rejected_call_is_logged_with_its_reason() {
     assert_eq!(case.only(EntryType::ToolResult)["is_error"], true);
     let next = case.run(exec(&["cat", "note.txt"])).await;
     assert_eq!(next.call, "t2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_call_hook_sees_each_call_of_run_once_its_entry_is_on_disk_and_not_a_rejected_one() {
+    let mut case = case(Arc::new(DenyAll)).await;
+    let seen: Arc<Mutex<Vec<(CallLogged, bool)>>> = Arc::default();
+    let (record, session) = (seen.clone(), case.session.clone());
+    case.runner.set_call_hook(Arc::new(move |logged: &CallLogged| {
+        let dir = session.lock().unwrap().dir().to_path_buf();
+        let on_disk = dfh_session::read_entries(&dir)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.ty == EntryType::ToolCall && entry.data["call"] == logged.call.as_str());
+        record.lock().unwrap().push((logged.clone(), on_disk));
+    }));
+    case.run(exec(&["cat", "note.txt"])).await;
+    case.run(exec(&["python3", "-c", "pass"])).await;
+    case.runner.reject("grep", json!({}), None, "unknown_tool", "No tool named grep.".into()).await.unwrap();
+    let seen = seen.lock().unwrap().clone();
+    let calls: Vec<(&str, &str, bool)> =
+        seen.iter().map(|(logged, on_disk)| (logged.call.as_str(), logged.tool.as_str(), *on_disk)).collect();
+    assert_eq!(calls, [("t1", "exec", true), ("t2", "exec", true)]);
+    assert_eq!(seen[0].0.arguments["argv"], json!(["cat", "note.txt"]));
+    assert!(!seen[0].0.network);
 }
 
 #[tokio::test(flavor = "multi_thread")]

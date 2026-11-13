@@ -27,8 +27,8 @@ use crate::facts;
 use crate::policy::{NetworkMode, Profile};
 use crate::prompt::{PromptEnv, system_prompt};
 use crate::proxy::BoxFuture;
-use crate::runner::{RunnerConfig, SharedSession, ToolCall, ToolOutcome, ToolRunner};
-use crate::tools::parse_tool_call;
+use crate::runner::{CallLogged, RunnerConfig, SharedSession, ToolCall, ToolOutcome, ToolRunner};
+use crate::tools::{parse_tool_call, tool_list};
 
 const LATER: &str = "stage 4";
 const CUT_OFF: &str = "The reply was cut off at the output limit before this call was complete. Issue it again.";
@@ -115,16 +115,17 @@ impl Agent {
         let identity = facts::identity(&model, model_files.get(&name).map(PathBuf::as_path), &client).await?;
         // The probe created the tools directory.
         let tools_dir = canonical(&runner.sandbox.tools_dir, "tools directory")?;
-        // At the level `off` no call runs in a sandbox, whatever the probe found.
-        let (requested, sandbox) = match runner.sandbox.level {
-            LevelRequest::Auto => ("auto", available.summary()),
-            LevelRequest::Off => ("off", "off".to_owned()),
+        let requested = match runner.sandbox.level {
+            LevelRequest::Auto => "auto",
+            LevelRequest::Off => "off",
         };
+        // What calls run under: at the level `off` no sandbox, whatever the probe found.
+        let sandbox = ToolRunner::expected_for(runner.sandbox.level, &available).summary();
         let env = PromptEnv {
             workdir: runner.workdir.clone(),
             ro_paths: runner.ro_paths.clone(),
             tools_dir,
-            sandbox: sandbox.clone(),
+            sandbox,
             network: runner.network,
             profile: runner.profile,
         };
@@ -165,16 +166,30 @@ impl Agent {
             None => Arc::new(DenyAll),
         };
         let (profile, network) = (runner.profile, runner.network);
-        let runner = match ToolRunner::new(runner, session.clone(), approver).await {
+        let seal = SealSettings { on_idle: seal_on_idle, gpg_key, seal_dir };
+        let mut runner = match ToolRunner::new(runner, session.clone(), approver).await {
             Ok(runner) => runner,
             Err(error) => {
-                // The session exists already: it is closed, so that it does not look like a crash.
-                if let Err(close) = append(&session, EntryType::Close, &serde_json::json!({})).await {
+                // The session exists already: it is closed and sealed (spec 8.3), so that it does not look like a
+                // crash.
+                if let Err(close) = close_session(&session, &dir, &seal).await {
                     tracing::warn!(error = %close, "the session could not be closed after a failed start");
                 }
                 return Err(error);
             }
         };
+        // `ToolStart` once the call is in the log; from then on its output carries its id.
+        let current_call = Arc::new(Mutex::new(String::new()));
+        let (announce, current) = (events.clone(), current_call.clone());
+        runner.set_call_hook(Arc::new(move |logged: &CallLogged| {
+            logged.call.clone_into(&mut lock(&current));
+            let _ = announce.send(Event::ToolStart {
+                call: logged.call.clone(),
+                tool: logged.tool.clone(),
+                arguments: logged.arguments.clone(),
+                network: logged.network,
+            });
+        }));
         let core = Arc::new(Core {
             session,
             session_id,
@@ -185,9 +200,9 @@ impl Agent {
             system_prompt: prompt,
             profile,
             network,
-            sandbox,
             events,
-            seal: SealSettings { on_idle: seal_on_idle, gpg_key, seal_dir },
+            current_call,
+            seal,
             last_seal: Mutex::new(last_seal),
         });
         let (commands, inbox) = unbounded_channel();
@@ -308,9 +323,9 @@ struct Core {
     system_prompt: String,
     profile: Profile,
     network: NetworkMode,
-    /// What the system prompt says about the sandbox.
-    sandbox: String,
     events: UnboundedSender<Event>,
+    /// The id of the call `run` is running, set by the call hook: what its `ToolOutput` events name.
+    current_call: Arc<Mutex<String>>,
     seal: SealSettings,
     /// Tree size and signature of the newest seal.
     last_seal: Mutex<Option<(u64, bool)>>,
@@ -341,14 +356,20 @@ async fn actor(core: Arc<Core>, mut inbox: UnboundedReceiver<Command>, asking: O
                 },
                 Some(Command::State(reply)) => {
                     let (core, busy, follow_ups) = (core.clone(), running.is_some(), queue.len());
-                    if let Ok(state) = tokio::task::spawn_blocking(move || core.state(busy, follow_ups)).await {
-                        let _ = reply.send(state);
+                    match tokio::task::spawn_blocking(move || core.state(busy, follow_ups)).await {
+                        Ok(state) => {
+                            let _ = reply.send(state);
+                        }
+                        Err(error) => tracing::warn!(%error, "the state could not be read"),
                     }
                 }
                 Some(Command::Messages(reply)) => {
                     let core = core.clone();
-                    if let Ok(messages) = tokio::task::spawn_blocking(move || core.messages()).await {
-                        let _ = reply.send(messages);
+                    match tokio::task::spawn_blocking(move || core.messages()).await {
+                        Ok(messages) => {
+                            let _ = reply.send(messages);
+                        }
+                        Err(error) => tracing::warn!(%error, "the messages could not be read"),
                     }
                 }
                 Some(Command::Seal(reply)) => {
@@ -395,10 +416,12 @@ impl Core {
     async fn run(self: Arc<Core>, prompt: Prompt, cancel: CancellationToken) {
         let mut content = vec![Block::Text { text: prompt.text }];
         content.extend(prompt.images.into_iter().map(|(mime, data)| Block::Image { mime, data }));
-        let appended = append(&self.session, EntryType::Message, &Message::User { content }).await;
-        self.emit(Event::RunStart);
-        let outcome = match appended {
-            Ok(_) => self.turns(&cancel).await,
+        // `RunStart` reports the prompt's entry: a prompt that could not be logged has no run to start.
+        let outcome = match append(&self.session, EntryType::Message, &Message::User { content }).await {
+            Ok(_) => {
+                self.emit(Event::RunStart);
+                self.turns(&cancel).await
+            }
             Err(error) => Err(error),
         };
         let outcome = outcome.unwrap_or_else(|error| {
@@ -527,8 +550,10 @@ impl Core {
             }
             if !answered.insert(call.id) {
                 let message = format!(
-                    "Another call in this message already has the id `{}`, so this one did not run. Issue it again.",
-                    call.id
+                    "Another call in this message already has the id `{}`, so this one did not run. Issue it again. \
+                     {}",
+                    call.id,
+                    tool_list(self.profile)
                 );
                 self.reject(call, "invalid", message).await?;
                 continue;
@@ -541,41 +566,36 @@ impl Core {
         Ok(())
     }
 
-    /// Logs a call that does not run (D25).
+    /// Logs a call that does not run (D25); both of its events follow its entries.
     async fn reject(&self, call: &Call<'_>, by: &'static str, message: String) -> Result<()> {
+        let outcome =
+            self.runner.reject(call.name, call.arguments.clone(), Some(call.id.to_owned()), by, message).await?;
         self.emit(Event::ToolStart {
-            call: self.runner.next_call_id(),
+            call: outcome.call.clone(),
             tool: call.name.to_owned(),
             arguments: call.arguments.clone(),
             network: false,
         });
-        let outcome =
-            self.runner.reject(call.name, call.arguments.clone(), Some(call.id.to_owned()), by, message).await?;
         self.tool_end(&outcome);
         Ok(())
     }
 
+    /// Runs a call; its `ToolStart` comes from the runner's call hook once the `tool_call` entry is written, which
+    /// is also when the call has its id (output only flows after that).
     async fn execute(&self, call: &Call<'_>, parsed: ToolCall, cancel: &CancellationToken) -> Result<()> {
-        let id = self.runner.next_call_id();
-        self.emit(Event::ToolStart {
-            call: id.clone(),
-            tool: call.name.to_owned(),
-            arguments: call.arguments.clone(),
-            network: matches!(parsed, ToolCall::Exec { network: true, .. }),
-        });
         let mut decoder = Utf8Stream::default();
         let outcome = {
             let mut on_output = |bytes: &[u8]| {
                 let text = decoder.push(bytes);
                 if !text.is_empty() {
-                    self.emit(Event::ToolOutput { call: id.clone(), text });
+                    self.emit(Event::ToolOutput { call: lock(&self.current_call).clone(), text });
                 }
             };
             self.runner.run(parsed, Some(call.id.to_owned()), cancel, &mut on_output).await?
         };
         let rest = decoder.finish();
         if !rest.is_empty() {
-            self.emit(Event::ToolOutput { call: id, text: rest });
+            self.emit(Event::ToolOutput { call: outcome.call.clone(), text: rest });
         }
         self.tool_end(&outcome);
         if let Some((expected, applied)) = &outcome.sandbox_change {
@@ -599,18 +619,9 @@ impl Core {
         });
     }
 
-    /// Seals on a blocking thread through `dfh_session::seal` (D26: gpg without a terminal), and reports it.
+    /// Seals and reports it.
     async fn seal(&self, reason: SealReason) -> Result<Option<SealOutcome>> {
-        let dir = self.dir.clone();
-        let key = self.seal.gpg_key.clone();
-        let seal_dir = self.seal.seal_dir.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            let gpg = key.as_ref().and_then(|_| Gpg::find(None));
-            let signing = Signing { gpg: gpg.as_ref(), key: key.as_deref(), seal_dir: seal_dir.as_deref() };
-            dfh_session::seal(&dir, reason, &signing)
-        })
-        .await
-        .map_err(AgentError::Task)??;
+        let outcome = seal(&self.dir, reason, &self.seal).await?;
         if let Some(outcome) = &outcome {
             *lock(&self.last_seal) = Some((outcome.tree_size, outcome.signed));
             self.emit(Event::Sealed {
@@ -625,11 +636,12 @@ impl Core {
         Ok(outcome)
     }
 
-    /// Appends `close` and seals over it (spec 8.3: on close in either seal mode).
+    /// Appends `close` and seals over it (spec 8.3: on close in either seal mode). A failed append still gets a
+    /// seal over what is there; the first error is returned.
     async fn close(&self) -> Result<()> {
-        append(&self.session, EntryType::Close, &serde_json::json!({})).await?;
-        self.seal(SealReason::Close).await?;
-        Ok(())
+        let closed = append(&self.session, EntryType::Close, &serde_json::json!({})).await;
+        let sealed = self.seal(SealReason::Close).await;
+        closed.and(sealed).map(drop)
     }
 
     /// Reads the session; called on a blocking thread, since an append may hold the lock while it syncs.
@@ -646,7 +658,7 @@ impl Core {
             busy,
             context_tokens: context_tokens(&session.branch()),
             context_window: self.model.context_window,
-            sandbox: self.sandbox.clone(),
+            sandbox: self.runner.expected().summary(),
             network: self.network,
             profile: self.profile,
             steering: 0,
@@ -663,7 +675,13 @@ impl Core {
             .branch()
             .into_iter()
             .filter(|entry| entry.ty == EntryType::Message)
-            .filter_map(|entry| Some((entry.id.clone(), serde_json::from_value(entry.data.clone()).ok()?)))
+            .filter_map(|entry| match serde_json::from_value(entry.data.clone()) {
+                Ok(message) => Some((entry.id.clone(), message)),
+                Err(error) => {
+                    tracing::warn!(entry = %entry.id, %error, "a message entry does not parse and is left out");
+                    None
+                }
+            })
             .collect()
     }
 }
@@ -798,6 +816,28 @@ async fn append(session: &SharedSession, ty: EntryType, data: &impl Serialize) -
     let entry =
         tokio::task::spawn_blocking(move || lock(&session).append(ty, value)).await.map_err(AgentError::LogTask)??;
     Ok(entry)
+}
+
+/// Seals on a blocking thread through `dfh_session::seal` (D26: gpg without a terminal).
+async fn seal(dir: &Path, reason: SealReason, settings: &SealSettings) -> Result<Option<SealOutcome>> {
+    let dir = dir.to_path_buf();
+    let key = settings.gpg_key.clone();
+    let seal_dir = settings.seal_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let gpg = key.as_ref().and_then(|_| Gpg::find(None));
+        let signing = Signing { gpg: gpg.as_ref(), key: key.as_deref(), seal_dir: seal_dir.as_deref() };
+        dfh_session::seal(&dir, reason, &signing)
+    })
+    .await
+    .map_err(AgentError::Task)?
+    .map_err(AgentError::from)
+}
+
+/// `close` and a seal over it, for a session the agent never started on; the first error is returned.
+async fn close_session(session: &SharedSession, dir: &Path, settings: &SealSettings) -> Result<()> {
+    let closed = append(session, EntryType::Close, &serde_json::json!({})).await;
+    let sealed = seal(dir, SealReason::Close, settings).await;
+    closed.and(sealed).map(drop)
 }
 
 fn canonical(path: &Path, what: &'static str) -> Result<PathBuf> {

@@ -72,12 +72,17 @@ fn object(required: &[&str], properties: Value) -> Value {
     json!({"type": "object", "additionalProperties": false, "required": required, "properties": properties})
 }
 
+/// The sentence naming the tools a profile offers, for error results that send the model back to them.
+pub(crate) fn tool_list(profile: Profile) -> String {
+    let names: Vec<&str> = offered(profile).map(|(name, _)| *name).collect();
+    format!("The tools are: {}.", names.join(", "))
+}
+
 /// A model's tool call, validated and coerced, or the `policy.by` value and the message of its rejection.
 pub fn parse_tool_call(name: &str, arguments: Value, profile: Profile) -> Result<ToolCall, (&'static str, String)> {
     let defs = tool_defs(profile);
     let Some(def) = defs.iter().find(|def| def.name == name) else {
-        let names: Vec<&str> = defs.iter().map(|def| def.name.as_str()).collect();
-        return Err(("unknown_tool", format!("No tool named `{name}`. The tools are: {}.", names.join(", "))));
+        return Err(("unknown_tool", format!("No tool named `{name}`. {}", tool_list(profile))));
     };
     let arguments = validate(&def.parameters, arguments).map_err(|message| ("invalid", message))?;
     let call = match name {

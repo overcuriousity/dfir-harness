@@ -103,7 +103,8 @@ impl Asked {
 }
 
 /// Asks, waits (up to `timeout`, or until `cancel`), writes the `approval` entry through `record` and waits for it,
-/// tells the approver it is settled (`Approver::resolved`), returns the outcome (D27). A token that is already cancelled withdraws the question without showing it.
+/// tells the approver it is settled (`Approver::resolved`), returns the outcome (D27). A token that is already
+/// cancelled withdraws the question without showing it.
 pub async fn ask_and_log(
     approver: &dyn Approver,
     question: Question,

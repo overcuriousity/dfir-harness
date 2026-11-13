@@ -158,7 +158,20 @@ pub struct ToolRunner {
     /// Where each network call gets the private directory of its proxy socket; `None` when no candidate lies
     /// outside what a call may write.
     runtime_dir: Option<PathBuf>,
+    call_hook: Option<CallHook>,
 }
+
+/// A `tool_call` entry that `run` has written, as the call hook sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallLogged {
+    pub call: String,
+    pub tool: String,
+    pub arguments: Value,
+    pub network: bool,
+}
+
+/// See [`ToolRunner::set_call_hook`].
+pub type CallHook = Arc<dyn Fn(&CallLogged) + Send + Sync>;
 
 impl ToolRunner {
     pub async fn new(config: RunnerConfig, session: SharedSession, approver: Arc<dyn Approver>) -> Result<ToolRunner> {
@@ -199,10 +212,7 @@ impl ToolRunner {
             Some(probed) => probed.clone(),
             None => run_probe(&config.exe, &view).await?,
         };
-        let expected = match config.sandbox.level {
-            LevelRequest::Off => Applied { level: "off".into(), ..Applied::default() },
-            LevelRequest::Auto => available.clone(),
-        };
+        let expected = ToolRunner::expected_for(config.sandbox.level, &available);
         let delegation = match config.sandbox.level {
             LevelRequest::Off => None,
             LevelRequest::Auto => cgroup::detect(),
@@ -222,6 +232,7 @@ impl ToolRunner {
             guarded,
             ids,
             runtime_dir,
+            call_hook: None,
         })
     }
 
@@ -264,10 +275,23 @@ impl ToolRunner {
         &self.available
     }
 
-    /// The id the next `run` or `reject` will give its call, for a caller that announces the call first. Exact
-    /// while that caller is the only one making calls.
-    pub(crate) fn next_call_id(&self) -> String {
-        self.ids.peek(EntryType::ToolCall, "t")
+    /// What a call is expected to run under: the probe's layers, or the `off` report at the level `off`.
+    pub fn expected(&self) -> &Applied {
+        &self.expected
+    }
+
+    /// The layers a call is expected to run under at `level`, given the startup probe: what `expected` returns.
+    pub fn expected_for(level: LevelRequest, available: &Applied) -> Applied {
+        match level {
+            LevelRequest::Off => Applied { level: "off".into(), ..Applied::default() },
+            LevelRequest::Auto => available.clone(),
+        }
+    }
+
+    /// Called by `run` right after each `tool_call` entry it writes is synced, so that a caller can announce the
+    /// call once it is in the log. `reject` does not call it: its caller has the outcome when it returns.
+    pub fn set_call_hook(&mut self, hook: CallHook) {
+        self.call_hook = Some(hook);
     }
 
     pub async fn run(
@@ -292,18 +316,18 @@ impl ToolRunner {
         // Before the policy and any question: the user is not asked about a call that cannot run, and an answer
         // is not remembered for it.
         if let Some(message) = self.guarded.iter().find_map(Guarded::changed) {
-            return self.not_run(entry, "view_changed", message, "error").await;
+            return self.not_run(entry, "view_changed", message, "error", true).await;
         }
         let prepared = match self.prepare(call, &mut entry, cancel).await {
             Ok(prepared) => prepared,
-            Err(NotRun::Refused(by, message)) => return self.not_run(entry, by, message, "error").await,
+            Err(NotRun::Refused(by, message)) => return self.not_run(entry, by, message, "error", true).await,
             Err(NotRun::Aborted) => {
                 entry.policy = PolicyEntry {
                     outcome: "deny",
                     by: "withdrawn",
                     reason: Some("The call was aborted before it ran.".into()),
                 };
-                self.append(EntryType::ToolCall, &entry).await?;
+                self.log_call(&entry, true).await?;
                 let text = format!("[{} aborted]", entry.call);
                 return self.finish(entry.call, Finished { text, is_error: true, ..Finished::default() }).await;
             }
@@ -315,14 +339,14 @@ impl ToolRunner {
         };
         let by = match decided {
             Ok(by) => by,
-            Err((by, reason)) => return self.not_run(entry, by, reason, "denied").await,
+            Err((by, reason)) => return self.not_run(entry, by, reason, "denied", true).await,
         };
         let mut expected = self.expected.clone();
         // A delegated subtree promises a call group; a call that got none differs from what was expected (R4).
         expected.cgroup = self.delegation.is_some();
         entry.policy = PolicyEntry { outcome: "allow", by, reason: None };
         entry.sandbox = Some(expected.clone());
-        self.append(EntryType::ToolCall, &entry).await?;
+        self.log_call(&entry, true).await?;
         let group = self.call_group(&id, &entry.limits);
         let limits = Limits {
             memory_mb: entry.limits.memory_mb,
@@ -354,7 +378,7 @@ impl ToolRunner {
             limits: self.default_limits(self.config.sandbox.timeout_s),
             policy: PolicyEntry { outcome: "deny", by, reason: None },
         };
-        self.not_run(entry, by, message, "error").await
+        self.not_run(entry, by, message, "error", false).await
     }
 
     fn default_limits(&self, timeout_s: u64) -> LimitsEntry {
@@ -569,9 +593,10 @@ impl ToolRunner {
         by: &'static str,
         message: String,
         word: &str,
+        announce: bool,
     ) -> Result<ToolOutcome> {
         entry.policy = PolicyEntry { outcome: "deny", by, reason: Some(message.clone()) };
-        self.append(EntryType::ToolCall, &entry).await?;
+        self.log_call(&entry, announce).await?;
         let text = format!("[{} {word}]\n{message}", entry.call);
         let result = Finished { text, is_error: true, ..Finished::default() };
         self.finish(entry.call, result).await
@@ -905,6 +930,20 @@ impl ToolRunner {
 
     async fn append(&self, ty: EntryType, data: &impl Serialize) -> Result<()> {
         append_to(&self.session, ty, data).await
+    }
+
+    /// Writes the `tool_call` entry and, with `announce`, tells the call hook once it is synced.
+    async fn log_call(&self, entry: &ToolCallEntry, announce: bool) -> Result<()> {
+        self.append(EntryType::ToolCall, entry).await?;
+        if announce && let Some(hook) = &self.call_hook {
+            hook(&CallLogged {
+                call: entry.call.clone(),
+                tool: entry.tool.clone(),
+                arguments: entry.arguments.clone(),
+                network: entry.network,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1346,23 +1385,11 @@ struct Issued {
 
 impl Ids {
     fn next(&self, ty: EntryType, prefix: &str) -> String {
-        let logged = self.logged(ty);
+        let logged = lock(&self.session).entries().iter().filter(|entry| entry.ty == ty).count() as u64;
         let mut issued = lock(&self.issued);
         let counter = if ty == EntryType::ToolCall { &mut issued.calls } else { &mut issued.approvals };
         *counter = (*counter).max(logged) + 1;
         format!("{prefix}{counter}")
-    }
-
-    /// What `next` would return, without handing it out.
-    fn peek(&self, ty: EntryType, prefix: &str) -> String {
-        let logged = self.logged(ty);
-        let issued = lock(&self.issued);
-        let counter = if ty == EntryType::ToolCall { issued.calls } else { issued.approvals };
-        format!("{prefix}{}", counter.max(logged) + 1)
-    }
-
-    fn logged(&self, ty: EntryType) -> u64 {
-        lock(&self.session).entries().iter().filter(|entry| entry.ty == ty).count() as u64
     }
 }
 

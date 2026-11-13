@@ -64,9 +64,15 @@ pub(crate) async fn identity(model: &ModelConfig, file: Option<&Path>, client: &
     })
 }
 
-/// The kernel's host name; empty when it cannot be read.
+/// The kernel's host name; empty, with a warning, when it cannot be read.
 fn host() -> String {
-    std::fs::read_to_string(HOSTNAME).map(|name| name.trim().to_owned()).unwrap_or_default()
+    match std::fs::read_to_string(HOSTNAME) {
+        Ok(name) => name.trim().to_owned(),
+        Err(error) => {
+            tracing::warn!(%error, "the host name could not be read; the session records none");
+            String::new()
+        }
+    }
 }
 
 /// `$USER`, else the numeric uid.
