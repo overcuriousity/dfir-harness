@@ -152,6 +152,44 @@ fn a_session_that_is_open_cannot_be_attached_a_second_time() {
     assert_eq!(std::fs::read(session.dir().join("log.jsonl")).unwrap(), before);
 }
 
+/// Holds the lock of the session log through an open file description of its own, as a child that shares one
+/// until it execs would.
+fn hold_lock(dir: &Path) -> std::fs::File {
+    let file = std::fs::OpenOptions::new().read(true).open(dir.join("log.jsonl")).unwrap();
+    file.try_lock().unwrap();
+    file
+}
+
+#[test]
+fn a_lock_released_within_a_moment_is_waited_for_and_the_attach_succeeds() {
+    let (root, work) = dirs();
+    let dir = Session::create(root.path(), work.path(), json!({})).unwrap().dir().to_path_buf();
+    let held = hold_lock(&dir);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(held);
+    });
+    let attached = Session::attach(&dir, json!({}));
+    release.join().unwrap();
+    assert_eq!(attached.unwrap().entries().last().unwrap().ty, EntryType::Resume);
+}
+
+#[test]
+fn a_lock_held_past_the_wait_is_still_reported_as_locked() {
+    let (root, work) = dirs();
+    let dir = Session::create(root.path(), work.path(), json!({})).unwrap().dir().to_path_buf();
+    let _held = hold_lock(&dir);
+    let started = std::time::Instant::now();
+    let error = Session::attach(&dir, json!({})).unwrap_err();
+    assert!(matches!(error, SessionError::Locked(_)), "{error:?}");
+    assert_eq!(error.to_string(), "The session is open in another process.");
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_millis(900) && waited < std::time::Duration::from_secs(3),
+        "{waited:?}"
+    );
+}
+
 #[test]
 fn a_closed_session_releases_its_lock() {
     let (root, work) = dirs();
