@@ -27,10 +27,24 @@ pub enum AgentError {
     Probe(String),
     #[error("The session log could not be written: {}.", sentence_tail(.0.to_string()))]
     Session(#[from] dfh_session::SessionError),
+    #[error("The session log could not be written: {}.", sentence_tail(.0.to_string()))]
+    LogTask(tokio::task::JoinError),
     #[error("The output of the tool call could not be stored: {}.", sentence_tail(.0.to_string()))]
     Output(std::io::Error),
     #[error("A session entry could not be encoded: {}.", sentence_tail(.0.to_string()))]
     Encode(#[from] serde_json::Error),
+    #[error("The read-only inputs could not be hashed: {}.", sentence_tail(.0.clone()))]
+    HashInputs(String),
+    #[error("No model named `{0}` is configured; add a [models.{0}] table or choose another model.")]
+    UnknownModel(String),
+    #[error("The model client could not be set up: {}.", sentence_tail(.0.to_string()))]
+    Model(dfh_provider::ProviderError),
+    #[error("A background task of the agent failed: {}.", sentence_tail(.0.to_string()))]
+    Task(tokio::task::JoinError),
+    #[error("The agent has stopped, so it takes no more commands.")]
+    Stopped,
+    #[error("This is not available yet; it comes with {0}.")]
+    NotYet(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, AgentError>;

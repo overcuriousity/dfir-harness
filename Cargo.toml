@@ -18,6 +18,10 @@ unsafe_code = "forbid"
 unwrap_used = "deny"
 expect_used = "deny"
 
+# Every agent start hashes the running binary; unoptimised sha2 takes seconds on a debug build.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

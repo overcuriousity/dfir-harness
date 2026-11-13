@@ -541,6 +541,7 @@ dependencies = [
 name = "dfh-provider"
 version = "2026.11.0"
 dependencies = [
+ "dfh-provider",
  "reqwest",
  "rustls",
  "serde",
@@ -550,6 +551,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

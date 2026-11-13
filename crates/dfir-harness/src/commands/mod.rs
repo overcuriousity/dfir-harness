@@ -4,8 +4,10 @@ mod seal;
 mod verify;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
+use dfh_sandbox::Applied;
 use dfh_session::{Gpg, SessionError, Signing};
 
 use crate::cli::{Cli, Command};
@@ -33,8 +35,53 @@ pub fn run(cli: Cli, context: &Context) -> Result<i32> {
         Some(Command::Seal { session, sign_unsigned }) => seal::run(context, &session, sign_unsigned),
         Some(Command::Sessions) => later("sessions", 4),
         Some(Command::RunTool(flags)) => run_tool::run(context, &flags),
-        None => later("The agent", 3),
+        None => crate::modes::run(context, &cli.agent),
     }
+}
+
+/// Writes `text` to stdout. A reader that has gone away (`… | head -1`) is no error: `Ok(false)` tells the caller
+/// to stop writing and end quietly. Any other failure is one sentence.
+pub(crate) fn print(text: &str) -> Result<bool> {
+    let mut stdout = io::stdout().lock();
+    match stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(CliError::Message(format!("The output could not be written: {error}."))),
+    }
+}
+
+/// R40: below the full level, the harness directories a call can reach, as one sentence (without `warning: `).
+/// Those inside the working directory or an input; all of them when neither Landlock nor a mount namespace confines
+/// the call (the level `off` included). `layers` is what calls run under (`ToolRunner::expected`).
+pub(crate) fn exposure_warning(
+    layers: &Applied,
+    dirs: &[Option<PathBuf>],
+    workdir: &Path,
+    ro_paths: &[PathBuf],
+) -> Option<String> {
+    if layers.level == "full" {
+        return None;
+    }
+    let unconfined = layers.landlock_abi.is_none() && !layers.mountns;
+    let exposed: Vec<String> = dirs
+        .iter()
+        .flatten()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .filter(|dir| {
+            unconfined
+                || std::iter::once(workdir)
+                    .chain(ro_paths.iter().map(PathBuf::as_path))
+                    .any(|seen| dir.starts_with(seen))
+        })
+        .map(|dir| dir.display().to_string())
+        .collect();
+    (!exposed.is_empty()).then(|| {
+        format!(
+            "at the level {} the sandbox cannot hide {}, so tool calls could read or change them.",
+            layers.level,
+            exposed.join(" and ")
+        )
+    })
 }
 
 fn later(name: &str, stage: u8) -> Result<i32> {

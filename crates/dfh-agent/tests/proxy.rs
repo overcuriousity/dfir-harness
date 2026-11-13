@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dfh_agent::testkit::{ApprovalRecord, NetRecord, Proxy, ProxyConfig, Resolver, system_resolver};
+use dfh_agent::testkit::{ApprovalRecord, BoxFuture, NetRecord, Proxy, ProxyConfig, Resolver, system_resolver};
 use dfh_agent::{AllowFile, Answer, Approver, DenyAll, NetworkMode, Profile, Question, QuestionKind, is_private};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
@@ -200,11 +200,17 @@ impl Harness {
             approver: setup.approver,
             log: {
                 let net = net.clone();
-                Arc::new(move |record| net.lock().unwrap().push(record))
+                Arc::new(move |record| -> BoxFuture<'static, ()> {
+                    net.lock().unwrap().push(record);
+                    Box::pin(async {})
+                })
             },
             approvals: {
                 let approvals = approvals.clone();
-                Arc::new(move |record| approvals.lock().unwrap().push(record))
+                Arc::new(move |record| -> BoxFuture<'static, ()> {
+                    approvals.lock().unwrap().push(record);
+                    Box::pin(async {})
+                })
             },
             cancel: setup.cancel,
             resolver: setup.resolver,

@@ -24,7 +24,7 @@ The spec leaves these open. They are decided here so the plans agree; each is th
 | D5 | Sealing reads the log and writes a seal file; it appends no entry. `seal`, `export` and `verify` therefore work on a session without attaching to it. | Sealing a closed session must not change it. |
 | D6 | "Signed later" is detected from gpg's signature time being more than 300 s after the seal's `created_utc`. The unsigned `.json` is removed once its `.asc` is written. | No second file that can be deleted to hide the fact. |
 | D7 | A trailing fragment is the bytes after the last newline of `log.jsonl`. It is moved to `fragments/<sha256>`. A complete line that does not parse is a verification failure, not a recovery. | A crash can only leave an unterminated line. |
-| D8 | A session directory is locked with `File::try_lock` on `log.jsonl` while attached. A second attach fails with an actionable message. | Two writers would corrupt `seq`. |
+| D8 | A session directory is locked with `File::try_lock` on `log.jsonl` while attached. A lock held elsewhere is retried every 10 ms for up to 1 s (`create` and `attach`); then a second attach fails with an actionable message (`Locked`). | Two writers would corrupt `seq`. The lock belongs to the open file description, which a process that spawns children shares with each child until its exec: a session dropped a moment ago can still read as locked. |
 | D9 | Working-directory key: last path component (non `[A-Za-z0-9._-]` replaced by `_`, at most 40 bytes), `-`, first 12 hex of SHA-256 of the canonical path. | Readable and collision-free. |
 | D10 | Tool-call ids are `t<N>`, N counting `tool_call` entries in the session from 1, across resumes and branches. Approval ids are `a<N>` likewise. | Unique within a session; short enough to cite. |
 | D11 | The `tool_call` entry records the sandbox layers expected from the startup probe; the `tool_result` entry records the layers the worker reports as applied. A difference raises a warning event. | The call is logged before the worker runs. |
@@ -271,7 +271,7 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 | `tool_result` | agent, 2 | `{"call","exit","signal","timed_out","duration_ms","output":BlobRef\|null,"output_capped":bool,"truncated":bool,"applied":Applied\|null,"is_error":bool,"text","image":{"mime","data"}\|null}` |
 | `approval` | agent, 2 | `{"id":"a3","kind":"exec"\|"connect","call","subject","detail":{…},"answer":"once"\|"directory"\|"always"\|"deny"\|"timeout"\|"withdrawn","note"}` |
 | `net` | agent, 2 | `{"call","host","port","address","decision":"allow"\|"deny","by","bytes_up","bytes_down","duration_ms"}` |
-| `inputs` | agent, 3 | `{"phase":"start"\|"close","listing":BlobRef,"files","bytes","matches":bool\|null,"changed":[…]}` |
+| `inputs` | agent, 3 | `{"phase":"start"\|"close","listing":BlobRef\|null,"files"\|null,"bytes"\|null,"matches":bool\|null,"changed":[…],"error":string\|null}`; `start`: matches null, changed []; `close`: null too when the start hash failed; changed: at most 20 escaped paths; a hash that did not complete (worker error, timeout, refusal, view changed, cancelled) still writes its entry: listing, files, bytes and matches null, changed [], `error` one sentence (null on success) |
 | `compaction` | agent, 4 | `{"summary","first_kept":"<entry id>","tokens_before"}` |
 | `model_change` | agent, 4 | `{"model":ModelIdentity}` |
 | `label` | agent, 4 | `{"target":"<entry id>","label":string\|null}` |
@@ -280,8 +280,22 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 
 - `policy.by`: `builtin`, `rule_always`, `rule_dir`, `approval_once`, `approval_directory`, `approval_always`,
   `default`, `profile`, `mode_off`, `denied`, `timeout`, `withdrawn`, `no_approver`, `unknown_tool`, `invalid`, `length`,
-  `not_found`.
+  `not_found`, `view_changed` (an input, masked path or a directory above one changed since the start; I6).
+  The tool runner itself writes `invalid` (arguments that fail the call's own checks) and `not_found`; `unknown_tool`,
+  `length` and `invalid` (a call id answered twice in one message) come from the agent's `reject` calls (stage 3).
+- `net.by`: the `policy.by` value that decided the connection, or one of three the proxy writes itself: `invalid`
+  (a request it cannot read), `not_found` (the host name does not resolve) and `withdrawn` (the call ended before
+  the connection was decided).
+- `session`: `model`, `system_prompt` and `builder` are `null` exactly when the session has no model (`run-tool`):
+  there are no requests to rebuild. `verify` reads `builder` only from `model_request` entries.
+- `tool_result.image.data` is inline base64 on purpose, though the blob holds the same bytes: `build_request` and
+  `verify`'s rebuilder rebuild request bodies from the entries alone (D17, I7), and a `BlobRef` would make them read
+  blobs. Cost: a log line of up to ~6.7 MB per image.
 - `ModelIdentity`: `{"name","api","base_url","model","context_window","max_tokens","images":bool,"sampling":{…},"file_sha256","verified":bool,"server":{…}|null}`.
+  `base_url` is recorded without user name and password (`dfh_provider::without_userinfo`): the log is signed and
+  exported, so a secret in it could not be taken out again. The client still sends to the configured URL.
+- `model_request.model` is the configured name of the model (`ModelConfig.name`); its identity is in the newest
+  `session`, `resume` or `model_change` entry on the branch.
 
 ## I4. `dfh-sandbox`
 
@@ -348,11 +362,23 @@ pub enum BuiltinResult {               // stdout of read / write / edit / hash_t
     Binary { size: u64, detected: String, offset: u64, hexdump: String },
     Written { bytes: u64, created: bool },
     Edited { replacements: u32 },
-    Hashed { files: u64, bytes: u64, listing: String },              // lines "<sha256>  <size>  <path>", sorted;
-                                                                     // a link "link  0  <path> -> <target>", any
-                                                                     // other non-regular file "special  0  <path>"
+    Hashed { files: u64, bytes: u64, errors: u64, mounts: u64, listing: String }, // see the line kinds below
     Error { message: String },
 }
+
+// Hashed: one line per entry, sorted by path, the path last (a link: then " -> <target>"):
+//   "<sha256>  <size>  <path>"     a regular file; counted in `files` and `bytes`
+//   "link  0  <path> -> <target>"  a symbolic link, not followed
+//   "special  0  <path>"           any other non-regular file (fifo, socket, device)
+//   "mount  0  <path>"             a directory on another st_dev than its root, not entered (a root that is
+//                                  a mount point itself is walked); counted in `mounts` (serde default 0)
+//                                  unless that directory is walked as a root of its own
+//   "error  <errno name>  <path>"  an entry that could not be read (e.g. "error  EACCES  /e/x"), counted in
+//                                  `errors` only (serde default 0); the walk goes on
+// A path (and a link target) is escaped: `\` as `\\`, each control byte (0x00-0x1f, 0x7f) and each byte that is
+// not part of valid UTF-8 as `\xHH` (lowercase hex); other UTF-8 is kept. Roots are taken at their real paths, and
+// one that the walk of another reaches (equal to it, or under it with no other device on the way) is dropped, so
+// each file is listed once; a root that is a mount point inside another root is walked as a root of its own.
 
 pub fn fixed_path(view: &FsView) -> Vec<PathBuf>;                    // tools dir, then system bin dirs
 pub fn resolve_program(argv0: &str, view: &FsView) -> Result<Program, Unresolved>;
@@ -457,13 +483,20 @@ impl Client {
 pub enum ProviderError { Overflow(String), Status { code: u16, body: String }, Connect(String),
                          Protocol(String), Config(String) }
 
+pub fn is_overflow(status: u16, body: &str) -> bool;                // 413, or a 4xx (not 429) with a known overflow message
+pub fn is_thinking_binding_error(status: u16, body: &str) -> bool;  // 400 and "`signature` in `thinking` block" (D24)
+
 pub fn request_body(model: &ModelConfig, request: &Request) -> serde_json::Value;   // deterministic, no client needed
 pub fn body_bytes(body: &serde_json::Value) -> Vec<u8>;             // the bytes sent and hashed
 
 pub fn repair_json(text: &str) -> std::result::Result<serde_json::Value, String>;
 pub fn validate(schema: &serde_json::Value, arguments: serde_json::Value)
-    -> std::result::Result<serde_json::Value, String>;               // coerced arguments, or one sentence
+    -> std::result::Result<serde_json::Value, String>;               // coerced arguments, or one sentence;
+                                                                     // a named argument that is null is absent
 pub fn estimate_tokens(text_chars: usize, images: usize) -> u64;     // chars / 3.5 rounded up + 1200 per image
+pub fn without_userinfo(url: &str) -> String;                        // user name and password removed, the rest as
+                                                                     // given; `ModelConfig`'s Debug shows `base_url`
+                                                                     // and `proxy` so, and never the API key
 
 #[cfg(feature = "testkit")]
 pub mod testkit { pub struct FakeServer; /* I5 testkit below */ }
@@ -471,12 +504,27 @@ pub mod testkit { pub struct FakeServer; /* I5 testkit below */ }
 
 - `send` returns `Ok` with `stop: Aborted` and the partial content when cancelled. It returns `Err` after the retries
   are used up; the agent turns that into an assistant message with `stop: Error`.
+- Retry: three attempts; connection errors, the idle timeout, 408, 429 and 5xx (also as an in-stream error) are
+  retried after 2 s, then 4 s, or after `Retry-After` whole seconds (at most 60 s; an HTTP date is ignored). Each
+  retry first emits `Retry { attempt, delay_ms, reason }`, `reason` one phrase: "HTTP 503", "connection failed",
+  "no data for 30 s", "no answer within 37 s". Nothing is retried once a content event was emitted. An overflow
+  answer (`is_overflow`) is `Overflow`, not retried; a Chat Completions in-stream error without a numeric code counts
+  as 400 when its text is an overflow, 429 for a rate limit, else 500. The response headers may take
+  `idle_timeout_s + ceil(body_len / 32 KiB)` seconds (the body upload happens inside that wait); body reads get
+  `idle_timeout_s`. Once the stop reason has arrived, a stream that goes quiet or breaks is complete. A `Connect`
+  message names the endpoint URL (no user name or password) and the error's source chain.
+- The client follows no redirect, in `send` and in `server_info` (`reqwest::redirect::Policy::none()`): a hop would
+  carry the key and the conversation to a host that was not configured. A 3xx answer is `Status`, not retried.
 - A tool call whose arguments cannot be repaired carries `arguments: Value::String(<raw text>)`.
-- `testkit::FakeServer::start(script: Vec<Reply>) -> FakeServer`; `url() -> String` (base URL);
-  `requests() -> Vec<serde_json::Value>` (bodies received, in order). `Reply` variants: `Text(String)`,
+- `testkit::FakeServer::start(script: Vec<Reply>) -> FakeServer` (async); `url() -> String` (base URL);
+  `requests() -> Vec<serde_json::Value>` (bodies received, in order, `GET /models` excluded);
+  `raw_requests() -> Vec<RecordedRequest { method, path, headers: Vec<(String, String)>, body: Vec<u8> }>` (all requests,
+  exact body bytes; `header(name)` is case-insensitive). `start` is `async`. `Reply` variants: `Text(String)`,
   `ToolCalls(Vec<(String, String)>)` (name, raw argument text), `Raw { status: u16, headers, body: String }`,
   `Sse(Vec<String>)` (data payloads verbatim), `Stall` (accept and send nothing), `Slow(Vec<String>, Duration)`. It
-  answers `/chat/completions`, `/messages` and `/models`, in the wire format the path implies.
+  routes strictly: a POST to a path ending `/chat/completions` or `/messages` is served from the script, in the wire
+  format the path implies (the first Chat Completions chunk carries `"role":"assistant"`); a GET to a path ending
+  `/models` gets `{"data":[{"id":"fake"}]}`; anything else is a 404 that consumes nothing from the script.
 
 ## I6. `dfh-agent`: policy, permissions, proxy, tool runner (stage 2)
 
@@ -511,6 +559,7 @@ pub enum Answer { Once, Directory, Always, Deny { note: Option<String> } }
 pub trait Approver: Send + Sync {
     fn ask(&self, question: Question) -> tokio::sync::oneshot::Receiver<Answer>;
     fn can_answer(&self) -> bool { true }                            // false: a denial is `no_approver`
+    fn resolved(&self, _id: &str, _answer: &'static str) {}          // after the `approval` entry is written
 }
 pub struct DenyAll;                                                  // an Approver that answers Deny at once
 
@@ -526,10 +575,16 @@ pub enum ToolCall {
 pub struct RunnerConfig { pub exe: PathBuf, pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>,
     pub profile: Profile, pub network: NetworkMode, pub sandbox: SandboxSettings, pub allow_file: PathBuf,
     pub max_stored_output: u64,                                      // MAX_STORED_OUTPUT unless a test lowers it
-    pub hidden: Vec<PathBuf> }                                       // config dir, sessions root, seal dir, model and
+    pub hidden: Vec<PathBuf>,                                        // config dir, sessions root, seal dir, model and
                                                                      // key files; a missing one is created as a
                                                                      // directory; the session's own dir and
                                                                      // allow_file are hidden without being listed
+    pub probed: Option<dfh_sandbox::Applied> }                       // a startup probe the caller already ran (it
+                                                                     // wrote `sandbox.available` into the `session`
+                                                                     // entry before the runner existed): `new` takes
+                                                                     // it as `available` and probes no more (from
+                                                                     // `ToolRunner::probe`); `None`: `new` probes
+                                                                     // with the session's view
 pub struct SandboxSettings { pub level: dfh_sandbox::LevelRequest, pub memory_mb: u64, pub pids: u64,
     pub timeout_s: u64, pub max_timeout_s: u64, pub tmp_exec: bool, pub tools_dir: PathBuf,
     pub system_paths: Vec<PathBuf>, pub env: BTreeMap<String, String> }
@@ -538,13 +593,35 @@ pub type SharedSession = std::sync::Arc<std::sync::Mutex<dfh_session::Session>>;
 pub struct ToolRunner { /* private */ }
 impl ToolRunner {
     pub async fn new(config: RunnerConfig, session: SharedSession, approver: Arc<dyn Approver>) -> Result<ToolRunner>;
+    /// The startup probe before a session exists (run-tool, `Agent::start`): the view `new` builds, without the
+    /// session's own directory and stored outputs, the harness's files that exist masked; refuses what `new`
+    /// refuses and creates the tools directory. Its result goes into the `session` entry and `probed`.
+    pub async fn probe(config: &RunnerConfig) -> Result<dfh_sandbox::Applied>;
     pub fn available(&self) -> &dfh_sandbox::Applied;                // from the startup probe
+    pub fn expected(&self) -> &dfh_sandbox::Applied;                 // what a call runs under: the probe, or the
+                                                                     // `off` report at the level `off`
+    pub fn expected_for(level: dfh_sandbox::LevelRequest, available: &dfh_sandbox::Applied) -> dfh_sandbox::Applied;
+    /// Called by `run` right after each `tool_call` entry it writes is synced (allowed, denied or not run);
+    /// `reject` does not call it. The agent emits `ToolStart` from it.
+    pub fn set_call_hook(&mut self, hook: CallHook);
     pub async fn run(&self, call: ToolCall, provider_id: Option<String>, cancel: &CancellationToken,
                      on_output: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ToolOutcome>;
-    /// Logs a call that does not run (D25) and returns its error result.
-    pub fn reject(&self, tool: &str, arguments: serde_json::Value, provider_id: Option<String>,
-                  by: &'static str, message: String) -> Result<ToolOutcome>;
+    /// Lists and hashes the `--ro` paths in a worker (`ToolRequest::HashTree`, D18) for the `inputs` entries; not a
+    /// tool call (no id, no `tool_call`/`tool_result`, no hook). Refuses (`AgentError::HashInputs`) when the view
+    /// check fails; the timeout is `max_timeout_s`; with no `--ro` paths no worker runs and the listing is empty.
+    pub async fn hash_inputs(&self, cancel: &CancellationToken) -> Result<InputsHashed>;
+    /// Logs a call that does not run (D25) and returns its error result: a `tool_call` entry with `policy` deny,
+    /// `by` and `reason` = `message`, `sandbox` null, `network` false and the default limits, then the `tool_result`;
+    /// the text is `[t12 error]` and `message`. It does not check the view (nothing is going to run).
+    pub async fn reject(&self, tool: &str, arguments: serde_json::Value, provider_id: Option<String>,
+                        by: &'static str, message: String) -> Result<ToolOutcome>;
 }
+pub struct InputsHashed { pub files: u64, pub bytes: u64,
+    pub listing: Vec<u8>,                                            // the worker's listing bytes (I4)
+    pub errors: u64, pub mounts: u64,                                // `error` lines; `mount` lines not walked (I4)
+    pub sandbox_change: Option<(String, String)> }
+pub struct CallLogged { pub call: String, pub tool: String, pub arguments: serde_json::Value, pub network: bool }
+pub type CallHook = Arc<dyn Fn(&CallLogged) + Send + Sync>;
 pub struct ToolOutcome { pub call: String, pub text: String, pub image: Option<(String, String)>,
     pub is_error: bool, pub exit: Option<i32>, pub duration_ms: u64, pub truncated: bool,
     pub sandbox_change: Option<(String, String)> }                   // D11: (expected, applied) summaries when the
@@ -561,11 +638,13 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
 - `new` canonicalises the working directory, the `--ro` paths and the tools directory (created if absent); a missing
   one is an error naming it. It refuses, in one sentence naming the path, a working directory, `--ro` path, tools
   directory or stored outputs directory that is `/` or lies at or under `/tmp`, `/dev/shm`, `/dev` or `/proc` (the
-  sandbox's own mounts would cover it), and a working directory at or inside a `--ro` path. It makes the harness process non-dumpable, runs the probe once with the session's view
-  and calls `cgroup::detect()` once. A call group that cannot be made leaves that call under rlimits, and its
-  `applied.missing` names `cgroup limits` and the report is graded again (`Applied::grade`); with a delegation the
-  expected `cgroup` is true, so the difference shows. A kernel without `memory.swap.max` (no swap accounting) gets
-  no swap limit and nothing more is recorded.
+  sandbox's own mounts would cover it), a working directory at or inside a `--ro` path, and one at or inside a hidden
+  path; every refusal comes before `new` creates anything (the tools directory, hidden directories, allow file), so a
+  refused start leaves nothing behind. It makes the harness process non-dumpable, runs the probe once with the
+  session's view (unless `probed` carries one) and calls `cgroup::detect()` once. A call group that cannot be made
+  leaves that call under rlimits, and its `applied.missing` names `cgroup limits` and the report is graded again
+  (`Applied::grade`); with a delegation the expected `cgroup` is true, so the difference shows. A kernel without
+  `memory.swap.max` (no swap accounting) gets no swap limit and nothing more is recorded.
 - `new` creates every hidden directory (0700), the allow file's directory, the allow file and its `.lock` (0600)
   where they are missing (`create_new`; an existing one is never opened for writing), so that each mask has a real
   target, and refuses a hidden path that is or holds the
@@ -573,19 +652,25 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
   and every directory above one of them up to the innermost path of the view that holds it. A call does not run
   (`[t12 error]` naming the path) when one of them has become a link, gone, changed kind or become another file
   (the allow file itself, which every append replaces, only by kind): the full level pins those directories, the
-  flat level cannot. `AllowFile::open` keeps the allow file's directory open, so a directory swapped in later is
-  never read or written as the user's rules.
+  flat level cannot. The check runs first in `run`, before the policy and any question, so nothing is asked or
+  remembered for such a call; its `tool_call` has `policy` deny with `by` `view_changed`. It runs again right
+  before the worker starts (after the hash, the question and the `tool_call` entry): a change found then is a
+  `[t12 error]` result whose `tool_call` was already written as allowed. `AllowFile::open` keeps
+  the allow file's directory open, so a directory swapped in later is never read or written as the user's rules.
 - An approver whose `can_answer()` is false makes a denial `no_approver`, for programs and connections alike.
-- `exec` resolves its program with `resolve_program`; `Unresolved::NotRunnable` is an `[t12 error]` result
-  (`policy.by` `not_found`): "`<argv0>` is not a program the sandbox can run; …", with nothing read. The question,
-  the rule remembered for a path or tools-directory program, `program.path` and the worker's `program` are the
-  canonical `Program::path`. The hash races the call's cancellation: an abort while hashing is `[t12 aborted]`
-  (`policy` deny, `by` `withdrawn`) and stops the hashing.
+- `exec` resolves its program with `resolve_program`; either `Unresolved` is an `[t12 error]` result (`policy.by`
+  `not_found`) with the same sentence, "`<argv0>` is not a program the sandbox can run; …", so that a call cannot
+  learn whether a host path exists; nothing is read. The question, the rule remembered for a path or tools-directory
+  program, `program.path` and the worker's `program` are the canonical `Program::path`. The hash races the call's
+  cancellation: an abort while hashing is `[t12 aborted]` (`policy` deny, `by` `withdrawn`) and stops the hashing.
 - The `tool_call` entry's `sandbox` is the probe's `Applied` (`cgroup` set when a subtree is delegated; at the level
   `off`, the `off` report); `null` for a call that does not run. The comparison behind `sandbox_change` ignores
   `net` and `missing`, which depend on the call.
 - `run` writes the `tool_call` entry before the worker starts and the `tool_result` entry before it returns.
   A denial still writes both. `Err` is reserved for failures of the harness itself (the log cannot be written).
+  Every append (which syncs the log), including the proxy's `net` and the `approval` entries, runs on a blocking
+  thread (`spawn_blocking`) and is awaited before what it records is used; the call group is dropped (killed,
+  waited for, removed) on a blocking thread as well.
 - The proxy is private to `dfh-agent`: one listener per network call on a Unix socket in a private runtime
   directory, removed after the call: a `0700` directory under `$XDG_RUNTIME_DIR`, else the temporary directory,
   whichever lies outside the working and tools directories. The loopback port is one free on the host's loopback.
@@ -595,20 +680,31 @@ pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
 ```rust
 pub const CONTEXT_BUILDER_VERSION: u32 = 1;
 pub fn tool_defs(profile: Profile) -> Vec<dfh_provider::ToolDef>;
-pub fn system_prompt(env: &PromptEnv, context_file: Option<&str>) -> String;
+pub fn system_prompt(env: &PromptEnv, context_file: Option<&str>) -> String;   // context file after a blank line;
+                                                                     // `<tools>` lists only the profile's tools
+pub struct PromptEnv { pub workdir: PathBuf, pub ro_paths: Vec<PathBuf>, pub tools_dir: PathBuf,
+                       pub sandbox: String,                                // Applied::summary() of the probe
+                       pub network: NetworkMode, pub profile: Profile }
+pub fn parse_tool_call(name: &str, arguments: serde_json::Value, profile: Profile)
+    -> std::result::Result<ToolCall, (&'static str, String)>;       // validated and coerced, or (policy.by, message):
+                                                                     // "unknown_tool" or "invalid"
 pub struct BuildOptions<'a> { pub system_prompt: &'a str, pub profile: Profile, pub model: &'a ModelConfig,
                               pub replay_thinking: bool }
 pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> dfh_provider::Request;   // branch: root first
+pub fn context_tokens(branch: &[&Entry]) -> u64;                     // last reported usage + estimate of the rest
 pub struct Rebuilder;                                                // impl dfh_session::RequestRebuilder
 
 pub struct AgentConfig { pub runner: RunnerConfig, pub models: BTreeMap<String, ModelConfig>, pub model: String,
     pub model_files: BTreeMap<String, PathBuf>, pub context_file: Option<String>, pub seal_on_idle: bool,
     pub gpg_key: Option<String>, pub seal_dir: Option<PathBuf>, pub hash_inputs: bool,
+    pub cancel_start: CancellationToken,                             // cancels the start hash only
     pub interactive_approvals: bool, pub harness_version: String }
 
 pub struct Agent;
 impl Agent {
-    /// Creates or attaches the session, writes `session` or `resume`, starts the actor.
+    /// Creates or attaches the session, writes `session` or `resume`, starts the actor. Probes once with
+    /// `ToolRunner::probe` before the entry exists (as `run-tool` does) and passes the result on as
+    /// `RunnerConfig.probed`.
     pub async fn start(config: AgentConfig, session: SessionSource)
         -> Result<(AgentHandle, tokio::sync::mpsc::UnboundedReceiver<Event>)>;
 }
@@ -617,22 +713,24 @@ pub enum SessionSource { New { sessions_root: PathBuf }, Attach { dir: PathBuf }
 #[derive(Clone)] pub struct AgentHandle { /* command sender */ }
 impl AgentHandle {
     pub fn prompt(&self, text: String, images: Vec<(String, String)>);      // starts a run; queued as follow-up if busy
-    pub fn steer(&self, text: String);                                       // stage 4
-    pub fn follow_up(&self, text: String);                                   // stage 4
-    pub fn abort(&self);                                                     // stage 4
+    pub fn steer(&self, text: String) -> Result<()>;                         // stage 4
+    pub fn follow_up(&self, text: String) -> Result<()>;                     // stage 4
+    pub fn abort(&self) -> Result<()>;                                       // stage 4
     pub fn answer(&self, approval_id: String, answer: Answer);
-    pub async fn state(&self) -> State;
-    pub async fn messages(&self) -> Vec<(String, dfh_provider::Message)>;   // (entry id, message) on the branch
+    pub async fn state(&self) -> Result<State>;                              // Err(Stopped) once the agent stopped
+    pub async fn messages(&self) -> Result<Vec<(String, dfh_provider::Message)>>;   // `message` entries on the branch
     pub async fn compact(&self) -> Result<()>;                               // stage 4
     pub async fn set_model(&self, name: String) -> Result<()>;               // stage 4
-    pub async fn tree(&self) -> Vec<TreeNode>;                               // stage 4
+    pub async fn tree(&self) -> Result<Vec<TreeNode>>;                       // stage 4
     pub async fn branch(&self, entry_id: String) -> Result<()>;              // stage 4
     pub async fn label(&self, entry_id: String, label: Option<String>) -> Result<()>;   // stage 4
     pub async fn seal(&self) -> Result<Option<dfh_session::SealOutcome>>;
     pub async fn shutdown(self) -> Result<()>;                               // close entry, close seal
 }
 pub struct State { pub session_id: String, pub session_dir: PathBuf, pub model: String, pub busy: bool,
-    pub context_tokens: u64, pub context_window: u64, pub sandbox: String, pub network: NetworkMode,
+    pub context_tokens: u64, pub context_window: u64, pub sandbox: String,
+    pub layers: dfh_sandbox::Applied,                       // ToolRunner::expected(); `sandbox` is its summary
+    pub network: NetworkMode,
     pub profile: Profile, pub steering: usize, pub follow_ups: usize, pub sealed_size: u64, pub tree_size: u64,
     pub seal_signed: Option<bool> }
 pub struct TreeNode { pub id: String, pub parent: Option<String>, pub ty: EntryType, pub summary: String,
@@ -658,9 +756,30 @@ pub enum Event {
 }
 ```
 
+- `build_request` (builder version 1): a tool call without a `tool_result` on the branch gets the result
+  "Aborted before this call ran." (`is_error`); a call id repeated within one assistant message is sent as `<id>~2`,
+  `<id>~3` … in the call and its result (the log keeps the model's id); for a model without image input an image
+  becomes `[<mime>, <n> bytes: this model does not accept images]`, a line of the tool result's text or a Text
+  block of a user message; after a compaction the context starts with "Summary of the earlier conversation:\n" and
+  the summary.
 - Every event is emitted after the log entry it reports is durable.
+- Stage 3: the stage-4 commands return `AgentError::NotYet("stage 4")`. `MessageStart` comes once per turn, after
+  its first `model_request`. `ToolStart` comes from the runner's call hook (I6) once the `tool_call` entry is
+  synced, so after any `ApprovalRequest`/`ApprovalResolved` of the call; a rejected call gets `ToolStart` and
+  `ToolEnd` after `reject` returns. `ApprovalResolved` comes from `Approver::resolved`, after the `approval` entry.
+  An overflow ends the run as `Error` with a `Warning` and no assistant message (stage 4 compacts there). The
+  prompt's and `State`'s `sandbox` is the summary of what calls run under (`ToolRunner::expected_for`/`expected`:
+  `off` at the level `off`). Shutdown, or the last handle dropped, ends a running run (cancelled), then appends
+  `close` and seals.
 - A run ends with exactly one `RunEnd`. `RunOutcome` maps to print mode's exit code: `Done` 0, the others 1.
 - With `interactive_approvals: false` the agent uses `DenyAll` and emits no `ApprovalRequest`.
+- With `hash_inputs` the start (after `session`, before any prompt) and the close each write an `inputs` entry
+  (I3), also when the hash did not complete. `Warning` events, after the entry: a hash that did not complete (its
+  `error`), entries that could not be read, mount points below an input that were not entered ("N mount points
+  under the read-only inputs were not entered at the <phase>, so nothing below them is hashed; pass each as its own
+  --ro path."), a listing that changed since the start, and a sandbox other than the probe's. `cancel_start`
+  cancels the start hash (the worker is killed): its entry's `error` is "The read-only inputs could not be hashed:
+  it was cancelled.", `start` still returns the agent, and the close is not hashed.
 
 ## I8. Binary
 
@@ -677,13 +796,24 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
 - `Config::runner_config(&self, flags: &RunFlags, exe: PathBuf, workdir: PathBuf) -> RunnerConfig` (stage 2):
   `RunFlags` is `--ro`, `--profile`, `--network`, `--sandbox`, shared by the agent and `run-tool`, and overrides the
   file; `hidden` is the config directory, the sessions root (not the data directory, which holds the default tools
-  directory), `log.seal_dir`, and each `models.*.file` and `models.*.api_key_file` that exists (a missing file is
-  left out: the runner would create it as a directory); `allow_file` is `<config dir>/allow.toml`. `load` records both directories on the `Config`.
+  directory), and the `log.seal_dir`, each `models.*.file` and each `models.*.api_key_file` that exists (a missing
+  one is left out: the runner would create it as a directory, and a missing seal folder is usually an unmounted drive,
+  which stage 1 never creates either); `allow_file` is `<config dir>/allow.toml`. `load` records both directories on the `Config`.
 - `run-tool`: one `ToolCall` as JSON on stdin; stderr `session: <dir>`, then `sandbox: <summary>` (`sandbox: off`
   and a sentence at the level `off`); below the full level a warning names the session and config directories a call
   can reach: those inside the working directory or an input, or all of them when neither Landlock nor a mount
-  namespace confines the call (the level `off` included) (R40); the result text on stdout; exit 1 when the result is an error. Questions go
-  to `/dev/tty` when it opens, else `DenyAll`. The `session` entry has `model`, `system_prompt` and `builder` null.
+  namespace confines the call (the level `off` included) (R40); the result text on stdout; exit 1 when the result
+  is an error. The result is printed before a failure to close or seal the session is reported, as one sentence on
+  stderr with exit 1. Questions go to `/dev/tty` when it opens, else `DenyAll`. The `session` entry has `model`,
+  `system_prompt` and `builder` null (I3). run-tool probes once, with `ToolRunner::probe`, and passes the result as `RunnerConfig.probed`.
+- `RunFlags` given before a subcommand name still select it: `dfir-harness --sandbox off run-tool` runs run-tool
+  with them (a flag after `run-tool` wins, `--ro` paths add up). Any other argument of the agent before a
+  subcommand, or run flags before one other than `run-tool`, is a usage error (exit 2); a word that is not a
+  subcommand stays the prompt.
+- Every command writes stdout through one helper (`commands::print`): a closed pipe (`verify … | head -1`) ends
+  the command quietly, with exit 0 for `export` and `seal`, the verification's own code for `verify` (1 on a
+  failure: the exit code is the verdict, whoever reads the report) and run-tool's own code; any other write error is
+  one sentence on stderr, exit 1.
 - `verify SESSION [--verbose] [--seal-dir DIR | --no-seal-dir]`: the seal copies are checked in `DIR`, else in
   `log.seal_dir`; `--no-seal-dir` skips the copy check (a colleague's session). `export` prints
   `ExportOutcome.warnings` on stderr. `seal --sign-unsigned` with nothing to sign prints `No unsigned seals.`.
@@ -693,7 +823,28 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
   `dfh_sandbox::worker_main` and exit, before anything creates a thread. Otherwise parse the CLI, load the config,
   build a `tokio` runtime, run the mode.
 - JSON mode prints `{"type":"session","id","dir","model","sandbox","network","profile"}` first, then one `Event` per
-  line.
+  line, up to and including the run's `RunEnd`.
+- Print and JSON mode (stage 3, `modes/`): `setup::agent_config(&Config, &AgentArgs, exe, workdir) -> Result<AgentConfig>`
+  makes every refusal before a session exists, each one sentence with exit 1: no model ("config.toml names no model;
+  add a [models.<name>] table and default_model."), an unknown `--model` ("No model named `X`. The models are: a,
+  b."), a `default_model` naming no table ("config.toml: default_model names `X`, which is no [models.*] table. The
+  models are: a, b."), a context file or `--ro` path that cannot be read; an unreadable `models.<name>.api_key_file`
+  is refused by `load`, naming that key. The prompt is the argument, else stdin when it is not a terminal; an empty one
+  is "No prompt given." (exit 2, `CliError::Usage`). The context file is `--context FILE`, else `<config dir>/AGENTS.md`
+  when it exists. stderr: `session: <dir>`, `sandbox: <summary>`, then run-tool's R40 warning from the same helper
+  (`commands::exposure_warning(State.layers, …)`, the session and config directories), and `warning: <message>` per
+  `Warning` event. Print mode writes the text blocks of the last assistant `MessageEnd`, joined by newlines, plus a
+  newline, for `Done` and `Length` (stdout stays empty for `Error` and `Aborted`); for any outcome but `Done` one
+  sentence on stderr, whatever became of the stdout write, and exit 1 (`Error`: "The request to model `<name>` at
+  <base_url> failed: <error>.", without " at <base_url>" when the error text names the URL already; the URL without
+  user name and password). SIGINT or SIGTERM:
+  `shutdown` (close and seal), exit 130; a signal that arrives during `Agent::start` cancels its input hash
+  (`AgentConfig.cancel_start`) and is seen before the prompt is sent, so the session gets none. With `--hash-inputs`
+  (or `log.hash_inputs`) and `--ro` paths, `inputs: hashing the read-only inputs` is printed on stderr before the
+  start. Any signal while `shutdown` is closing exits 130 at once with "A signal arrived while the
+  session <dir> was closing, so it is not closed; the next attach recovers it." A closed stdout in JSON mode shuts the
+  agent down quietly, exit 1. Without `-p` or `--mode`: "The terminal interface arrives in stage 5; use -p or --mode
+  json until then." (exit 2); `--mode rpc` and `-c`/`-r` likewise name stage 4.
 
 ## I9. RPC (stage 4)
 

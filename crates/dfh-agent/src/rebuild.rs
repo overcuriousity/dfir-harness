@@ -1,0 +1,95 @@
+//! `verify`'s rebuilder (I7): the hash of the body a `model_request` entry must have had, from the log alone (D17).
+//!
+//! The request at `index` was built from the branch at the time it was logged: the path from its `parent` to the
+//! root. The system prompt, profile and model come from the newest `session`, `resume` or `model_change` entry on
+//! that path, whether thinking was replayed from the entry itself (D24). The model's `ModelConfig` is filled from
+//! the logged identity alone: `request_body` reads neither the API key, the proxy nor the idle timeout.
+
+use std::collections::HashMap;
+
+use dfh_provider::{ModelConfig, body_bytes, request_body};
+use dfh_session::{Entry, EntryType, Hash, RequestRebuilder};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::context::{BuildOptions, CONTEXT_BUILDER_VERSION, build_request};
+use crate::entries::{ModelIdentity, ModelRequestEntry, Purpose};
+use crate::policy::Profile;
+
+/// Rebuilds the requests of context builder [`CONTEXT_BUILDER_VERSION`].
+pub struct Rebuilder;
+
+/// What a `session`, `resume` or `model_change` entry says about the requests after it. `model` is null in the
+/// `session` entry of `run-tool`; a `model_change` entry has neither prompt nor profile (I3).
+#[derive(Deserialize)]
+struct Basis {
+    #[serde(default)]
+    model: Option<ModelIdentity>,
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    profile: Option<Profile>,
+}
+
+impl RequestRebuilder for Rebuilder {
+    fn builder_version(&self) -> u32 {
+        CONTEXT_BUILDER_VERSION
+    }
+
+    /// `None` for an entry that is not a turn's request of this builder version, a request with no model before it,
+    /// and a broken parent chain (which `verify` reports by itself).
+    fn rebuild(&self, entries: &[Entry], index: usize) -> Option<Hash> {
+        let entry = entries.get(index).filter(|entry| entry.ty == EntryType::ModelRequest)?;
+        let request = ModelRequestEntry::deserialize(&entry.data).ok()?;
+        // A compaction's request is rebuilt from stage 4 on.
+        if request.builder != CONTEXT_BUILDER_VERSION || request.purpose != Purpose::Turn {
+            return None;
+        }
+        let branch = branch(&entries[..index], entry.parent.as_deref())?;
+        let bases = branch
+            .iter()
+            .rev()
+            .filter(|entry| matches!(entry.ty, EntryType::Session | EntryType::Resume | EntryType::ModelChange))
+            .map(|entry| Basis::deserialize(&entry.data))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let identity = bases.first()?.model.clone()?;
+        let system_prompt = bases.iter().find_map(|basis| basis.system_prompt.as_deref())?;
+        let profile = bases.iter().find_map(|basis| basis.profile)?;
+        let model = ModelConfig {
+            name: identity.name,
+            api: identity.api,
+            base_url: identity.base_url,
+            model: identity.model,
+            context_window: identity.context_window,
+            max_tokens: identity.max_tokens,
+            images: identity.images,
+            api_key: None,
+            idle_timeout_s: 0,
+            proxy: None,
+            sampling: identity.sampling,
+        };
+        let options =
+            BuildOptions { system_prompt, profile, model: &model, replay_thinking: request.thinking_replayed };
+        let body = request_body(&model, &build_request(&branch, &options));
+        Some(Sha256::digest(body_bytes(&body)).into())
+    }
+}
+
+/// The entries from the root to `leaf`, root first, following `parent` within `entries`; `None` when a parent is
+/// missing or does not come before its child.
+fn branch<'a>(entries: &'a [Entry], leaf: Option<&str>) -> Option<Vec<&'a Entry>> {
+    let positions: HashMap<&str, usize> =
+        entries.iter().enumerate().map(|(position, entry)| (entry.id.as_str(), position)).collect();
+    let mut path = Vec::new();
+    let mut before = entries.len();
+    let mut next = leaf;
+    while let Some(id) = next {
+        let position = *positions.get(id).filter(|&&position| position < before)?;
+        path.push(&entries[position]);
+        before = position;
+        next = entries[position].parent.as_deref();
+    }
+    path.reverse();
+    Some(path)
+}

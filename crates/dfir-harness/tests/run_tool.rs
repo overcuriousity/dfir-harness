@@ -218,6 +218,41 @@ fn the_session_entry_has_every_key_of_its_interface() {
 }
 
 #[test]
+fn a_seal_directory_that_does_not_exist_is_not_created_by_run_tool() {
+    let env = Env::new();
+    // As on an unplugged drive: the folder above it exists, the seal folder does not.
+    let seals = env.data.path().join("usb/seals");
+    std::fs::create_dir(env.data.path().join("usb")).unwrap();
+    std::fs::create_dir_all(env.harness_config_dir()).unwrap();
+    std::fs::write(
+        env.harness_config_dir().join("config.toml"),
+        format!("[log]\nseal_dir = \"{}\"\n", seals.display()),
+    )
+    .unwrap();
+    std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
+    let ran = env.run_tool(&[], r#"{"tool":"read","path":"note.txt"}"#);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.starts_with("[t1 ok]\n"), "{}", ran.stdout);
+    assert!(!seals.exists(), "{}", ran.stderr);
+}
+
+#[test]
+fn a_result_is_printed_before_a_failed_close_is_reported() {
+    let env = Env::new();
+    env.allow(&["sh"]);
+    // At the level `off` the call can reach its own session: it puts a file where the seals go.
+    let sessions = env.data.path().join("dfir-harness/sessions");
+    let script = format!("for d in {}/*/*/seals; do rmdir \"$d\" && : > \"$d\"; done; echo done", sessions.display());
+    let call = serde_json::json!({"tool": "exec", "argv": ["sh", "-c", script]}).to_string();
+    let ran = env.run_tool(&["--sandbox", "off"], &call);
+    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.stdout.starts_with("[t1 exit=0 ") && ran.stdout.ends_with("\ndone\n"), "{}", ran.stdout);
+    let last = ran.stderr.lines().last().unwrap();
+    assert!(last.contains("seals") && last.ends_with('.') && !ran.stderr.contains("panicked"), "{}", ran.stderr);
+    assert_eq!(ran.entries().last().unwrap()["type"], "close");
+}
+
+#[test]
 fn sandbox_off_is_announced() {
     let env = Env::new();
     std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
@@ -282,6 +317,38 @@ fn without_landlock_or_namespaces_every_harness_directory_is_warned_about() {
             assert!(warnings[0].contains(dir.to_str().unwrap()), "{}: {}", dir.display(), ran.stderr);
         }
     }
+}
+
+#[test]
+fn at_the_degraded_level_the_startup_probe_names_an_input_inside_the_working_directory() {
+    const NAME: &str = "at_the_degraded_level_the_startup_probe_names_an_input_inside_the_working_directory";
+    if !cfg!(debug_assertions) {
+        let line = format!("SKIPPED {NAME}: a debug build, to deny user namespaces\n");
+        return eprint!("{line}");
+    }
+    let env = Env::new();
+    let input = env.work.path().join("evidence");
+    std::fs::create_dir(&input).unwrap();
+    std::fs::write(env.work.path().join("note.txt"), "hello\n").unwrap();
+    let args = [OsStr::new("run-tool"), OsStr::new("--ro"), input.as_os_str()];
+    let mut child = env
+        .command(&args)
+        .env("DFH_TEST_DENY", "userns")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(br#"{"tool":"read","path":"note.txt"}"#).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let (stdout, stderr) = (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap());
+    let ran = Ran { stdout, stderr, code: output.status.code().unwrap() };
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    const RO_INSIDE: &str = "read-only inputs inside the working directory";
+    let sandbox = ran.stderr.lines().find(|line| line.starts_with("sandbox: ")).unwrap_or_default();
+    assert!(sandbox.starts_with("sandbox: degraded") && sandbox.contains(RO_INSIDE), "{}", ran.stderr);
+    let available = &ran.entry("session")["data"]["sandbox"]["available"];
+    assert!(available["missing"].as_array().unwrap().iter().any(|m| m == RO_INSIDE), "{available}");
 }
 
 #[test]

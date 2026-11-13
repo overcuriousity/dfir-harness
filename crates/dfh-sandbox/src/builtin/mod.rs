@@ -52,11 +52,19 @@ pub enum BuiltinResult {
     Edited {
         replacements: u32,
     },
-    /// One line per regular file (`<sha256>  <size>  <path>`), link (`link  0  <path> -> <target>`) or other special
-    /// file such as a fifo (`special  0  <path>`), sorted by path. `files` and `bytes` count regular files only.
+    /// One line per regular file (`<sha256>  <size>  <path>`), link (`link  0  <path> -> <target>`), other special
+    /// file such as a fifo (`special  0  <path>`), directory on another device than its root, not entered
+    /// (`mount  0  <path>`), and entry that could not be read (`error  <errno name>  <path>`), sorted by path. A path
+    /// has `\` written `\\` and each control byte or byte that is not valid UTF-8 written `\xHH`. `files` and
+    /// `bytes` count regular files only; `errors` counts the error lines; `mounts` the mount lines of directories
+    /// that are not walked as a root of their own, whose contents are not hashed.
     Hashed {
         files: u64,
         bytes: u64,
+        #[serde(default)]
+        errors: u64,
+        #[serde(default)]
+        mounts: u64,
         listing: String,
     },
     Error {
@@ -70,7 +78,7 @@ pub(crate) fn run(tool: &ToolRequest) -> Option<BuiltinResult> {
         ToolRequest::Read { path, offset, limit } => read::read(path, *offset, *limit),
         ToolRequest::Write { path, content } => write::write(path, content),
         ToolRequest::Edit { path, edits } => edit::edit(path, edits),
-        ToolRequest::HashTree { roots } => hash_tree::hash_tree(roots),
+        ToolRequest::HashTree { roots } => Ok(hash_tree::hash_tree(roots)),
         ToolRequest::Exec { .. } => return None,
     };
     Some(outcome.unwrap_or_else(|message| BuiltinResult::Error { message }))

@@ -67,6 +67,7 @@ has it: the Anthropic wire format in that task was checked against it on 2026-11
   `ToolOutcome`, `RunnerConfig`, `SandboxSettings`, `Approver`, `Question`, `Answer`, `DenyAll`, `Profile`,
   `NetworkMode`, `SharedSession`, the `tool_call` and `tool_result` payloads, `ToolRequest::HashTree`,
   `BuiltinResult::Hashed`. If `reject` does not exist yet, it is added in task 9 of this plan; note that here.
+  Checked 2026-11-12: `reject` exists (`runner.rs`), so task 9 adds nothing to `runner.rs`.
 
 Run: `cargo test --workspace 2>&1 | tail -3` — Expected: green.
 
@@ -505,7 +506,7 @@ fn schema() -> Value { json!({"type":"object","additionalProperties":false,"requ
 
 **Files:**
 - Create: `crates/dfh-agent/src/{agent,events,facts}.rs`
-- Modify: `crates/dfh-agent/src/runner.rs` (`reject`, if stage 2 did not add it), `crates/dfh-agent/Cargo.toml`
+- Modify: `crates/dfh-agent/Cargo.toml`
   (dev: `dfh-provider` with `testkit`)
 - Test: `crates/dfh-agent/tests/loop.rs`, `crates/dfh-agent/tests/common/mod.rs`
 
@@ -517,6 +518,10 @@ fn schema() -> Value { json!({"type":"object","additionalProperties":false,"requ
   `tests/common`: `pub struct Rig` (temporary config, data and working directories, a `FakeServer`, an
   `AgentHandle`, the event receiver) with `Rig::new(script).await`, `rig.run(prompt).await -> Vec<Event>` (collects
   until `RunEnd`), `rig.entries()`.
+
+`ToolRunner::reject` exists since stage 2 (I6). `Agent::start` probes once with `ToolRunner::probe` before it
+creates the session, writes the result into the `session` entry's `sandbox.available` and passes it on as
+`RunnerConfig.probed`.
 
 The actor is one task that owns the session (behind `SharedSession`), the runner and the client, and receives
 commands on an unbounded channel. One run:

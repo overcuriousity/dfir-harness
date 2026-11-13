@@ -42,5 +42,6 @@ tempfile.workspace = true
 [dev-dependencies]
 dfh-agent = { path = ".", features = ["testkit"] }
 dfh-session = { path = "../dfh-session", features = ["testkit"] }
+dfh-provider = { path = "../dfh-provider", features = ["testkit"] }
 base64.workspace = true
 insta.workspace = true

@@ -3,6 +3,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use dfh_agent::{MAX_STORED_OUTPUT, Profile, RunnerConfig, SandboxSettings};
+use dfh_provider::{Api, ModelConfig, without_userinfo};
 use dfh_sandbox::LevelRequest;
 use serde::Deserialize;
 
@@ -19,6 +20,7 @@ macro_rules! choice {
         }
 
         impl $name {
+            #[cfg(test)]
             pub fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $text),+ }
             }
@@ -57,6 +59,44 @@ pub struct ModelSection {
     pub api_key: Option<String>,
 }
 
+impl ModelSection {
+    /// The model client's settings for the model this section configures as `name`.
+    pub fn model_config(&self, name: &str) -> ModelConfig {
+        ModelConfig {
+            name: name.to_string(),
+            api: match self.api {
+                ApiKind::Openai => Api::Openai,
+                ApiKind::Anthropic => Api::Anthropic,
+            },
+            base_url: self.base_url.clone(),
+            model: self.name.clone(),
+            context_window: self.context_window,
+            max_tokens: self.max_tokens,
+            images: self.images,
+            api_key: self.api_key.clone(),
+            idle_timeout_s: self.idle_timeout_s,
+            proxy: (!self.proxy.is_empty()).then(|| self.proxy.clone()),
+            sampling: self.sampling.iter().map(|(key, value)| (key.clone(), json_of(value))).collect(),
+        }
+    }
+}
+
+/// A TOML value as JSON; a date becomes its text and a float JSON cannot hold (NaN, infinity) becomes null.
+fn json_of(value: &toml::Value) -> serde_json::Value {
+    use serde_json::Value as Json;
+    match value {
+        toml::Value::String(text) => Json::String(text.clone()),
+        toml::Value::Integer(n) => Json::from(*n),
+        toml::Value::Float(x) => serde_json::Number::from_f64(*x).map_or(Json::Null, Json::Number),
+        toml::Value::Boolean(b) => Json::Bool(*b),
+        toml::Value::Datetime(date) => Json::String(date.to_string()),
+        toml::Value::Array(items) => Json::Array(items.iter().map(json_of).collect()),
+        toml::Value::Table(table) => {
+            Json::Object(table.iter().map(|(key, value)| (key.clone(), json_of(value))).collect())
+        }
+    }
+}
+
 fn default_max_tokens() -> u64 {
     8192
 }
@@ -69,7 +109,7 @@ impl fmt::Debug for ModelSection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ModelSection")
             .field("api", &self.api)
-            .field("base_url", &self.base_url)
+            .field("base_url", &without_userinfo(&self.base_url))
             .field("name", &self.name)
             .field("context_window", &self.context_window)
             .field("max_tokens", &self.max_tokens)
@@ -77,7 +117,7 @@ impl fmt::Debug for ModelSection {
             .field("file", &self.file)
             .field("api_key_file", &self.api_key_file)
             .field("idle_timeout_s", &self.idle_timeout_s)
-            .field("proxy", &self.proxy)
+            .field("proxy", &without_userinfo(&self.proxy))
             .field("sampling", &self.sampling)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -203,16 +243,18 @@ impl Config {
             allow_file: self.config_dir.join(ALLOW_FILE),
             max_stored_output: MAX_STORED_OUTPUT,
             hidden: self.hidden(),
+            probed: None,
         }
     }
 
-    /// What no tool call may see: the config directory, the sessions root rather than the whole data directory
-    /// (which holds the default tools directory) and the seal directory, each created where it is missing; and
-    /// every model's weights and key file that exists, a file the runner must not turn into a directory.
+    /// What no tool call may see: the config directory and the sessions root rather than the whole data directory
+    /// (which holds the default tools directory), each created where it is missing; and the seal directory and
+    /// every model's weights and key file that exists. A missing seal directory is usually an unmounted drive, which
+    /// the runner must not create on the local disk; a missing file must not become a directory.
     fn hidden(&self) -> Vec<PathBuf> {
-        let dirs = [self.config_dir.clone(), self.sessions_root.clone(), PathBuf::from(&self.log.seal_dir)]
-            .into_iter()
-            .filter(|dir| !dir.as_os_str().is_empty());
+        let dirs = [self.config_dir.clone(), self.sessions_root.clone()].into_iter();
+        let seal_dir =
+            Some(PathBuf::from(&self.log.seal_dir)).filter(|dir| !dir.as_os_str().is_empty() && dir.exists());
         let files = self
             .models
             .values()
@@ -220,7 +262,7 @@ impl Config {
             .filter(|file| !file.is_empty())
             .map(PathBuf::from)
             .filter(|file| file.exists());
-        dirs.chain(files).collect()
+        dirs.chain(seal_dir).chain(files).collect()
     }
 }
 
@@ -281,7 +323,11 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
         model.api_key_file = absolute_path(&model.api_key_file, home, &format!("models.{name}.api_key_file"))?;
         if !model.api_key_file.is_empty() {
             let text = std::fs::read_to_string(&model.api_key_file).map_err(|e| {
-                bad(format!("cannot read api_key_file `{}` of model `{name}`: {}.", model.api_key_file, e.kind()))
+                bad(format!(
+                    "models.{name}.api_key_file names {}, which cannot be read ({}); fix the path or its permissions.",
+                    model.api_key_file,
+                    e.kind()
+                ))
             })?;
             model.api_key = Some(text.trim_end_matches(['\n', '\r']).to_string());
         }
@@ -538,11 +584,47 @@ context_window = 65536
     }
 
     #[test]
+    fn the_debug_output_of_a_model_section_shows_its_urls_without_user_name_or_password() {
+        let e = env(&[
+            ("DFIR_HARNESS__MODELS__LOCAL__BASE_URL", "http://user:hunter2@127.0.0.1:8080/v1"),
+            ("DFIR_HARNESS__MODELS__LOCAL__PROXY", "http://squid:proxypass@10.0.0.1:3128"),
+        ]);
+        let c = load(dir_with(MINIMUM).path(), &e).unwrap();
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("hunter2") && !shown.contains("proxypass"), "{shown}");
+        assert!(
+            shown.contains("\"http://127.0.0.1:8080/v1\"") && shown.contains("\"http://10.0.0.1:3128\""),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn an_unreadable_key_file_is_refused_by_name() {
         let d = dir_with(MINIMUM);
         let e = env(&[("DFIR_HARNESS__MODELS__LOCAL__API_KEY_FILE", "/nonexistent/key-file")]);
         let err = load(d.path(), &e).unwrap_err().to_string();
-        assert!(err.contains("/nonexistent/key-file"), "{err}");
+        assert_eq!(
+            err,
+            "config.toml: models.local.api_key_file names /nonexistent/key-file, which cannot be read (entity not \
+             found); fix the path or its permissions."
+        );
+    }
+
+    #[test]
+    fn a_model_section_becomes_the_client_settings_with_its_sampling_as_json() {
+        let d = dir_with(&format!(
+            "{MINIMUM}proxy = \"http://proxy:3128\"\n[models.local.sampling]\ntemperature = 0.5\nseed = 7\nstop = [\"x\"]\n"
+        ));
+        let config = load(d.path(), &BTreeMap::new()).unwrap();
+        let model = config.models["local"].model_config("local");
+        assert_eq!((model.name.as_str(), model.model.as_str(), model.api), ("local", "qwen3-coder", Api::Openai));
+        assert_eq!(model.proxy.as_deref(), Some("http://proxy:3128"));
+        assert_eq!(
+            serde_json::Value::Object(model.sampling),
+            serde_json::json!({"temperature": 0.5, "seed": 7, "stop": ["x"]})
+        );
+        let config = load(dir_with(MINIMUM).path(), &BTreeMap::new()).unwrap();
+        assert_eq!(config.models["local"].model_config("local").proxy, None);
     }
 
     #[test]
@@ -712,6 +794,7 @@ context_window = 65536
         let d = tempfile::tempdir().unwrap();
         let base = d.path().canonicalize().unwrap();
         let (seals, key, weights) = (base.join("seals"), base.join("key"), base.join("w.gguf"));
+        std::fs::create_dir(&seals).unwrap();
         std::fs::write(&key, "secret\n").unwrap();
         std::fs::write(&weights, "gguf").unwrap();
         let toml = format!(
@@ -730,6 +813,9 @@ context_window = 65536
             assert!(r.hidden.contains(hidden), "{} not in {:?}", hidden.display(), r.hidden);
         }
         assert!(!r.hidden.contains(&base.join("missing.gguf")), "{:?}", r.hidden);
+        std::fs::remove_dir(&seals).unwrap();
+        let r = c.runner_config(&none, "/bin/h".into(), "/w".into());
+        assert!(!r.hidden.contains(&seals), "a missing seal directory is not hidden: {:?}", r.hidden);
     }
 
     #[test]

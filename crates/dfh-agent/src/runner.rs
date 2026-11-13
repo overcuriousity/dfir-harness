@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use dfh_sandbox::cgroup::{self, CallGroup, Delegation};
 use dfh_sandbox::{
-    Applied, BuiltinResult, CallKind, FsView, LevelRequest, Limits, NetworkRoute, TextEdit, ToolRequest, Unresolved,
-    WorkerReport, WorkerRequest, probe_command, resolve_program, worker_command,
+    Applied, BuiltinResult, CallKind, FsView, LevelRequest, Limits, NetworkRoute, TextEdit, ToolRequest, WorkerReport,
+    WorkerRequest, probe_command, resolve_program, worker_command,
 };
 use dfh_session::{BlobWriter, EntryType, Session};
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ use crate::entries::{
 use crate::error::{AgentError, Result};
 use crate::netclass::is_private;
 use crate::policy::{Decision, NetworkMode, PolicyRequest, Profile, Rules, decide};
-use crate::proxy::{Proxy, ProxyConfig, system_resolver};
+use crate::proxy::{BoxFuture, Proxy, ProxyConfig, system_resolver};
 use crate::truncate::Tail;
 
 pub const MAX_STORED_OUTPUT: u64 = 1 << 30;
@@ -106,6 +106,9 @@ pub struct RunnerConfig {
     /// directory, the model files and key files. One that does not exist is created as a directory. The running
     /// session's directory and `allow_file` are hidden as well without being listed.
     pub hidden: Vec<PathBuf>,
+    /// The layers [`ToolRunner::probe`] found for the caller; `None`: `new` runs the probe. The caller probes when
+    /// it writes `sandbox.available` into the `session` entry before the runner exists, so that it runs once.
+    pub probed: Option<Applied>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +141,22 @@ pub struct ToolOutcome {
     pub sandbox_change: Option<(String, String)>,
 }
 
+/// What [`ToolRunner::hash_inputs`] returns: the counts and the listing as the worker produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputsHashed {
+    pub files: u64,
+    pub bytes: u64,
+    /// One line per entry (I4); empty with no `--ro` paths.
+    pub listing: Vec<u8>,
+    /// Entries that could not be read (`error` lines of the listing).
+    pub errors: u64,
+    /// Directories on another device below an input that is not an input itself (`mount` lines): not entered,
+    /// so nothing below them is hashed.
+    pub mounts: u64,
+    /// D11: (expected, applied) summaries when the layers the worker applied differ from the expected ones.
+    pub sandbox_change: Option<(String, String)>,
+}
+
 pub struct ToolRunner {
     config: RunnerConfig,
     view: FsView,
@@ -155,7 +174,20 @@ pub struct ToolRunner {
     /// Where each network call gets the private directory of its proxy socket; `None` when no candidate lies
     /// outside what a call may write.
     runtime_dir: Option<PathBuf>,
+    call_hook: Option<CallHook>,
 }
+
+/// A `tool_call` entry that `run` has written, as the call hook sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallLogged {
+    pub call: String,
+    pub tool: String,
+    pub arguments: Value,
+    pub network: bool,
+}
+
+/// See [`ToolRunner::set_call_hook`].
+pub type CallHook = Arc<dyn Fn(&CallLogged) + Send + Sync>;
 
 impl ToolRunner {
     pub async fn new(config: RunnerConfig, session: SharedSession, approver: Arc<dyn Approver>) -> Result<ToolRunner> {
@@ -167,34 +199,21 @@ impl ToolRunner {
         let mut config = config;
         config.workdir = real(&config.workdir, "working directory")?;
         config.ro_paths = config.ro_paths.iter().map(|path| real(path, "read-only path")).collect::<Result<_>>()?;
-        let tools = &config.sandbox.tools_dir;
-        fs::create_dir_all(tools).map_err(|source| AgentError::Path {
-            what: "tools directory",
-            path: tools.clone(),
-            source,
-        })?;
-        config.sandbox.tools_dir = real(tools, "tools directory")?;
         let (session_dir, blobs) = {
             let session = lock(&session);
             (session.dir().to_path_buf(), session.blobs_dir())
         };
+        let outputs = real(&blobs, "stored outputs directory")?;
+        let tools = planned(&config.sandbox.tools_dir);
+        let hidden = config.hidden.iter().map(|path| planned(path)).chain([session_dir.clone()]);
+        refuse(&config.workdir, &config.ro_paths, &tools, Some(&outputs), hidden)?;
+        config.sandbox.tools_dir = tools_dir(&config.sandbox.tools_dir, tools)?;
         let (mut masked, allow_file) = harness_files(&config, session_dir)?;
         let allow = AllowFile::open(&allow_file, &config.workdir);
         masked.sort();
         masked.dedup();
         if let Some(path) = masked.iter().find(|path| config.workdir.starts_with(path)) {
             return Err(AgentError::MaskedWorkdir { workdir: config.workdir.clone(), path: path.clone() });
-        }
-        let outputs = real(&blobs, "stored outputs directory")?;
-        let shown = [(&config.workdir, "working directory"), (&config.sandbox.tools_dir, "tools directory")]
-            .into_iter()
-            .chain(config.ro_paths.iter().map(|path| (path, "read-only path")))
-            .chain([(&outputs, "stored outputs directory")]);
-        for (path, what) in shown {
-            outside_fresh_mounts(path, what)?;
-        }
-        if let Some(input) = config.ro_paths.iter().find(|input| config.workdir.starts_with(input)) {
-            return Err(AgentError::WorkdirInInput { workdir: config.workdir.clone(), input: input.clone() });
         }
         let view = FsView {
             workdir: config.workdir.clone(),
@@ -205,11 +224,11 @@ impl ToolRunner {
             tmp_exec: config.sandbox.tmp_exec,
             masked,
         };
-        let available = probe(&config.exe, &view).await?;
-        let expected = match config.sandbox.level {
-            LevelRequest::Off => Applied { level: "off".into(), ..Applied::default() },
-            LevelRequest::Auto => available.clone(),
+        let available = match &config.probed {
+            Some(probed) => probed.clone(),
+            None => run_probe(&config.exe, &view).await?,
         };
+        let expected = ToolRunner::expected_for(config.sandbox.level, &available);
         let delegation = match config.sandbox.level {
             LevelRequest::Off => None,
             LevelRequest::Auto => cgroup::detect(),
@@ -229,12 +248,66 @@ impl ToolRunner {
             guarded,
             ids,
             runtime_dir,
+            call_hook: None,
         })
+    }
+
+    /// The startup probe before a session exists, for its `session` entry; the caller passes the result on as
+    /// [`RunnerConfig::probed`]. The view is the one `new` builds without the session's own directory and stored
+    /// outputs, with the harness's files that exist already masked. It refuses what `new` refuses and creates the
+    /// tools directory as `new` would.
+    pub async fn probe(config: &RunnerConfig) -> Result<Applied> {
+        let workdir = real(&config.workdir, "working directory")?;
+        let ro_paths: Vec<PathBuf> =
+            config.ro_paths.iter().map(|path| real(path, "read-only path")).collect::<Result<_>>()?;
+        let tools = planned(&config.sandbox.tools_dir);
+        refuse(&workdir, &ro_paths, &tools, None, config.hidden.iter().map(|path| planned(path)))?;
+        let tools_dir = tools_dir(&config.sandbox.tools_dir, tools)?;
+        let allow = fs::canonicalize(&config.allow_file).ok();
+        let lock = allow.as_ref().map(|allow| {
+            let mut lock = allow.clone().into_os_string();
+            lock.push(".lock");
+            PathBuf::from(lock)
+        });
+        // Only what exists: the worker refuses a mask whose target is missing.
+        let mut masked: Vec<PathBuf> = config.hidden.iter().filter_map(|path| fs::canonicalize(path).ok()).collect();
+        masked.extend(allow.into_iter().chain(lock).filter(|path| path.exists()));
+        masked.sort();
+        masked.dedup();
+        let view = FsView {
+            workdir,
+            ro_paths,
+            tools_dir,
+            outputs_dir: None,
+            system_paths: config.sandbox.system_paths.clone(),
+            tmp_exec: config.sandbox.tmp_exec,
+            masked,
+        };
+        run_probe(&config.exe, &view).await
     }
 
     /// The layers the startup probe found.
     pub fn available(&self) -> &Applied {
         &self.available
+    }
+
+    /// What a call is expected to run under: the probe's layers, or the `off` report at the level `off`.
+    pub fn expected(&self) -> &Applied {
+        &self.expected
+    }
+
+    /// The layers a call is expected to run under at `level`, given the startup probe: what `expected` returns.
+    pub fn expected_for(level: LevelRequest, available: &Applied) -> Applied {
+        match level {
+            LevelRequest::Off => Applied { level: "off".into(), ..Applied::default() },
+            LevelRequest::Auto => available.clone(),
+        }
+    }
+
+    /// Called by `run` right after each `tool_call` entry it writes is synced, so that a caller can announce the
+    /// call once it is in the log. `reject` does not call it: its caller has the outcome when it returns.
+    pub fn set_call_hook(&mut self, hook: CallHook) {
+        self.call_hook = Some(hook);
     }
 
     pub async fn run(
@@ -256,18 +329,23 @@ impl ToolRunner {
             limits: self.limits(&call),
             policy: PolicyEntry { outcome: "allow", by: "default", reason: None },
         };
+        // Before the policy and any question: the user is not asked about a call that cannot run, and an answer
+        // is not remembered for it.
+        if let Some(message) = self.guarded.iter().find_map(Guarded::changed) {
+            return self.not_run(entry, "view_changed", message, "error", true).await;
+        }
         let prepared = match self.prepare(call, &mut entry, cancel).await {
             Ok(prepared) => prepared,
-            Err(NotRun::Refused(by, message)) => return self.not_run(entry, by, message, "error"),
+            Err(NotRun::Refused(by, message)) => return self.not_run(entry, by, message, "error", true).await,
             Err(NotRun::Aborted) => {
                 entry.policy = PolicyEntry {
                     outcome: "deny",
                     by: "withdrawn",
                     reason: Some("The call was aborted before it ran.".into()),
                 };
-                self.append(EntryType::ToolCall, &entry)?;
+                self.log_call(&entry, true).await?;
                 let text = format!("[{} aborted]", entry.call);
-                return self.finish(entry.call, Finished { text, is_error: true, ..Finished::default() });
+                return self.finish(entry.call, Finished { text, is_error: true, ..Finished::default() }).await;
             }
         };
         let decided = match &prepared.policy {
@@ -277,27 +355,96 @@ impl ToolRunner {
         };
         let by = match decided {
             Ok(by) => by,
-            Err((by, reason)) => return self.not_run(entry, by, reason, "denied"),
+            Err((by, reason)) => return self.not_run(entry, by, reason, "denied", true).await,
         };
-        let group = self.call_group(&id, &entry.limits);
         let mut expected = self.expected.clone();
         // A delegated subtree promises a call group; a call that got none differs from what was expected (R4).
         expected.cgroup = self.delegation.is_some();
         entry.policy = PolicyEntry { outcome: "allow", by, reason: None };
         entry.sandbox = Some(expected.clone());
+        self.log_call(&entry, true).await?;
+        let group = self.call_group(&id, &entry.limits);
         let limits = Limits {
             memory_mb: entry.limits.memory_mb,
             pids: entry.limits.pids,
             timeout_s: entry.limits.timeout_s,
             cgroup: group.as_ref().map(|group| group.path().to_path_buf()),
         };
-        self.append(EntryType::ToolCall, &entry)?;
         let run = Run { id, request: prepared.request, limits, network: entry.network, expected, group };
         self.execute(run, cancel, on_output).await
     }
 
+    /// Lists and hashes every `--ro` path in a worker (D18), for the `inputs` entries. It is not a tool call: no
+    /// id, no `tool_call` entry. It refuses when an input or a directory above one changed since the start, runs
+    /// under the sandbox's limits with `max_timeout_s` as its timeout, and fails with the reason when the worker
+    /// does. With no `--ro` paths it starts no worker.
+    pub async fn hash_inputs(&self, cancel: &CancellationToken) -> Result<InputsHashed> {
+        if self.view.ro_paths.is_empty() {
+            let listing = Vec::new();
+            return Ok(InputsHashed { files: 0, bytes: 0, listing, errors: 0, mounts: 0, sandbox_change: None });
+        }
+        let fail = |reason: String| Err(AgentError::HashInputs(reason));
+        if let Some(message) = self.guarded.iter().find_map(Guarded::changed) {
+            return fail(message);
+        }
+        let settings = &self.config.sandbox;
+        let limits = self.default_limits(settings.max_timeout_s.max(1));
+        let group = self.call_group("inputs", &limits);
+        let grouped = group.is_some();
+        let mut expected = self.expected.clone();
+        expected.cgroup = self.delegation.is_some();
+        let limits = Limits {
+            memory_mb: limits.memory_mb,
+            pids: limits.pids,
+            timeout_s: limits.timeout_s,
+            cgroup: group.as_ref().map(|group| group.path().to_path_buf()),
+        };
+        let request = WorkerRequest {
+            tool: ToolRequest::HashTree { roots: self.view.ro_paths.clone() },
+            call: CallKind::Analysis,
+            level: settings.level,
+            view: self.view.clone(),
+            limits,
+            env: settings.env.clone(),
+        };
+        let mut sink = Sink {
+            writer: None,
+            answer_max: usize::try_from(self.config.max_stored_output).unwrap_or(usize::MAX),
+            stored: 0,
+            cap: 0,
+            tail: Tail::default(),
+            answer: Some(Vec::new()),
+            on_output: None,
+            failed: None,
+        };
+        let waited = self.wait_worker(&request, &mut sink, cancel, group.as_ref()).await;
+        release(group).await;
+        let report = match waited {
+            Waited::Aborted => return fail("it was cancelled".into()),
+            Waited::Failed(message) => {
+                return fail(format!("the sandbox worker failed: {}", message.trim_end_matches('.')));
+            }
+            Waited::Reported(report) => report,
+        };
+        if report.timed_out {
+            return fail(format!("it did not end within {} seconds", settings.max_timeout_s));
+        }
+        if let (None, Some(error)) = (report.exit, &report.error) {
+            return fail(error.trim_end_matches('.').to_owned());
+        }
+        let sandbox_change = layer_change(&expected, report.applied, self.delegation.is_some(), grouped);
+        let answer = sink.answer.unwrap_or_default();
+        match serde_json::from_slice::<BuiltinResult>(answer.trim_ascii()) {
+            Ok(BuiltinResult::Hashed { files, bytes, errors, mounts, listing }) => {
+                Ok(InputsHashed { files, bytes, listing: listing.into_bytes(), errors, mounts, sandbox_change })
+            }
+            Ok(BuiltinResult::Error { message }) => fail(message.trim_end_matches('.').to_owned()),
+            _ => fail("the sandbox worker gave no answer that could be read".into()),
+        }
+    }
+
     /// Logs a call that does not run (D25) and returns its error result.
-    pub fn reject(
+    pub async fn reject(
         &self,
         tool: &str,
         arguments: Value,
@@ -316,7 +463,7 @@ impl ToolRunner {
             limits: self.default_limits(self.config.sandbox.timeout_s),
             policy: PolicyEntry { outcome: "deny", by, reason: None },
         };
-        self.not_run(entry, by, message, "error")
+        self.not_run(entry, by, message, "error", false).await
     }
 
     fn default_limits(&self, timeout_s: u64) -> LimitsEntry {
@@ -373,25 +520,30 @@ impl ToolRunner {
                     let message = "The argv list is empty; give the program as its first element.".into();
                     return Err(NotRun::Refused("invalid", message));
                 };
-                let resolved = resolve_program(&name, &self.view).map_err(|unresolved| {
-                    let message = match unresolved {
-                        Unresolved::Missing if name.contains('/') => format!("No program `{name}` in the working directory."),
-                        Unresolved::Missing => format!("No program named `{name}` on the sandbox PATH."),
-                        Unresolved::NotRunnable => format!(
-                            "`{name}` is not a program the sandbox can run; run one from the tools directory or a system \
-                             path, or a script through its interpreter."
-                        ),
-                    };
+                // One message whether the file is missing or cannot run, so that a call cannot learn which host
+                // paths exist.
+                let resolved = resolve_program(&name, &self.view).map_err(|_| {
+                    let message = format!(
+                        "`{name}` is not a program the sandbox can run; run one from the tools directory or a system \
+                         path, or a script through its interpreter."
+                    );
                     NotRun::Refused("not_found", message)
                 })?;
+                // The cancel first: the hash stops because of it, so once both are ready the call is aborted (F4).
                 let hashed = tokio::select! {
-                    hashed = hash_file(&resolved.host, cancel) => hashed,
+                    biased;
                     () = cancel.cancelled() => return Err(NotRun::Aborted),
+                    hashed = hash_file(&resolved.host, cancel) => hashed,
                 };
-                let sha256 = hashed.map_err(|error| {
-                    let message = format!("The program {} could not be read: {error}.", resolved.path.display());
-                    NotRun::Refused("not_found", message)
-                })?;
+                let sha256 = match hashed {
+                    Ok(Some(sha256)) => sha256,
+                    // Cancelled after the select looked at the token, before it looked at the hash.
+                    Ok(None) => return Err(NotRun::Aborted),
+                    Err(error) => {
+                        let message = format!("The program {} could not be read: {error}.", resolved.path.display());
+                        return Err(NotRun::Refused("not_found", message));
+                    }
+                };
                 let (program, in_tools_dir) = (resolved.path, resolved.in_tools_dir);
                 entry.program = Some(ProgramEntry { path: program.to_string_lossy().into_owned(), sha256 });
                 let request = PolicyRequest::Exec { name: &name, resolved: &program, in_tools_dir, network };
@@ -527,12 +679,19 @@ impl ToolRunner {
     }
 
     /// Writes both entries of a call that does not run, and returns its result.
-    fn not_run(&self, mut entry: ToolCallEntry, by: &'static str, message: String, word: &str) -> Result<ToolOutcome> {
+    async fn not_run(
+        &self,
+        mut entry: ToolCallEntry,
+        by: &'static str,
+        message: String,
+        word: &str,
+        announce: bool,
+    ) -> Result<ToolOutcome> {
         entry.policy = PolicyEntry { outcome: "deny", by, reason: Some(message.clone()) };
-        self.append(EntryType::ToolCall, &entry)?;
+        self.log_call(&entry, announce).await?;
         let text = format!("[{} {word}]\n{message}", entry.call);
         let result = Finished { text, is_error: true, ..Finished::default() };
-        self.finish(entry.call, result)
+        self.finish(entry.call, result).await
     }
 
     async fn execute(
@@ -542,11 +701,21 @@ impl ToolRunner {
         on_output: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<ToolOutcome> {
         let exec = matches!(run.request, ToolRequest::Exec { .. });
+        // Again right before the worker: the question and the hash took time, and a process left from an earlier
+        // call at the flat level could have moved a path meanwhile.
         if let Some(message) = self.guarded.iter().find_map(Guarded::changed) {
+            release(run.group).await;
             let text = format!("[{} error]\n{message}", run.id);
-            return self.finish(run.id, Finished { text, is_error: true, ..Finished::default() });
+            return self.finish(run.id, Finished { text, is_error: true, ..Finished::default() }).await;
         }
-        let writer = lock(&self.session).blob_writer()?;
+        let writer = lock(&self.session).blob_writer();
+        let writer = match writer {
+            Ok(writer) => writer,
+            Err(error) => {
+                release(run.group).await;
+                return Err(error.into());
+            }
+        };
         let call_cancel = cancel.child_token();
         let failure = Failure::default();
         let mut network = None;
@@ -557,8 +726,9 @@ impl ToolRunner {
                     CallKind::Network(route)
                 }
                 Err(message) => {
+                    release(run.group).await;
                     let text = format!("[{} error]\n{message}", run.id);
-                    return self.finish(run.id, Finished { text, is_error: true, ..Finished::default() });
+                    return self.finish(run.id, Finished { text, is_error: true, ..Finished::default() }).await;
                 }
             }
         } else {
@@ -574,7 +744,8 @@ impl ToolRunner {
         };
         let started = Instant::now();
         let mut sink = Sink {
-            writer,
+            writer: Some(writer),
+            answer_max: BUILTIN_MAX,
             stored: 0,
             cap: if exec {
                 self.config.max_stored_output
@@ -592,9 +763,10 @@ impl ToolRunner {
             drop(dir);
         }
         let grouped = run.group.is_some();
-        drop(run.group);
+        release(run.group).await;
         failure.check()?;
         let Sink { writer, stored, tail, answer, .. } = sink;
+        let Some(writer) = writer else { return Err(AgentError::Output(io::Error::other("the output has no writer"))) };
         let output = tokio::task::spawn_blocking(move || writer.finish())
             .await
             .map_err(|error| AgentError::Output(io::Error::other(error)))??;
@@ -631,13 +803,12 @@ impl ToolRunner {
                     builtin_text(&mut finished, id, answer.as_deref().unwrap_or_default(), &request.tool);
                 }
                 let mut applied = report.applied;
+                finished.change = layer_change(&run.expected, applied.clone(), self.delegation.is_some(), grouped);
                 note_missing_group(&mut applied, self.delegation.is_some(), grouped);
-                let differs = !same_layers(&run.expected, &applied);
-                finished.change = differs.then(|| (run.expected.summary(), applied.summary()));
                 finished.applied = Some(applied);
             }
         }
-        self.finish(run.id, finished)
+        self.finish(run.id, finished).await
     }
 
     /// Starts the call's proxy on a socket in a private directory; the message of an error result otherwise.
@@ -667,11 +838,14 @@ impl ToolRunner {
         let socket = dir.path().join("proxy.sock");
         let net_log = {
             let (session, failure, cancel) = (self.session.clone(), failure.clone(), cancel.clone());
-            Arc::new(move |record: NetRecord| {
-                if let Err(error) = append_to(&session, EntryType::Net, &record) {
-                    failure.set(error);
-                    cancel.cancel();
-                }
+            Arc::new(move |record: NetRecord| -> BoxFuture<'static, ()> {
+                let (session, failure, cancel) = (session.clone(), failure.clone(), cancel.clone());
+                Box::pin(async move {
+                    if let Err(error) = append_to(&session, EntryType::Net, &record).await {
+                        failure.set(error);
+                        cancel.cancel();
+                    }
+                })
             })
         };
         let ids = self.ids.clone();
@@ -694,27 +868,29 @@ impl ToolRunner {
         Ok((NetworkRoute { proxy_socket: socket, port }, proxy, dir))
     }
 
-    fn approval_log(&self, failure: &Failure) -> Arc<dyn Fn(ApprovalRecord) + Send + Sync> {
+    fn approval_log(&self, failure: &Failure) -> Log<ApprovalRecord> {
         let (session, failure) = (self.session.clone(), failure.clone());
-        Arc::new(move |record: ApprovalRecord| {
-            if let Err(error) = append_to(&session, EntryType::Approval, &record) {
-                failure.set(error);
-            }
+        Arc::new(move |record: ApprovalRecord| -> BoxFuture<'static, ()> {
+            let (session, failure) = (session.clone(), failure.clone());
+            Box::pin(async move {
+                if let Err(error) = append_to(&session, EntryType::Approval, &record).await {
+                    failure.set(error);
+                }
+            })
         })
     }
 
     /// A connection's approval that cannot be logged ends the call: its answer must not be used unlogged.
-    fn approval_log_cancelling(
-        &self,
-        failure: &Failure,
-        cancel: &CancellationToken,
-    ) -> Arc<dyn Fn(ApprovalRecord) + Send + Sync> {
+    fn approval_log_cancelling(&self, failure: &Failure, cancel: &CancellationToken) -> Log<ApprovalRecord> {
         let (log, failure, cancel) = (self.approval_log(failure), failure.clone(), cancel.clone());
-        Arc::new(move |record: ApprovalRecord| {
-            log(record);
-            if failure.is_set() {
-                cancel.cancel();
-            }
+        Arc::new(move |record: ApprovalRecord| -> BoxFuture<'static, ()> {
+            let (log, failure, cancel) = (log.clone(), failure.clone(), cancel.clone());
+            Box::pin(async move {
+                log(record).await;
+                if failure.is_set() {
+                    cancel.cancel();
+                }
+            })
         })
     }
 
@@ -817,7 +993,7 @@ impl ToolRunner {
         }
     }
 
-    fn finish(&self, id: String, finished: Finished) -> Result<ToolOutcome> {
+    async fn finish(&self, id: String, finished: Finished) -> Result<ToolOutcome> {
         let entry = ToolResultEntry {
             call: id.clone(),
             exit: finished.exit,
@@ -832,7 +1008,7 @@ impl ToolRunner {
             text: finished.text.clone(),
             image: finished.image.clone().map(|(mime, data)| ImageEntry { mime, data }),
         };
-        self.append(EntryType::ToolResult, &entry)?;
+        self.append(EntryType::ToolResult, &entry).await?;
         Ok(ToolOutcome {
             call: id,
             text: finished.text,
@@ -845,8 +1021,22 @@ impl ToolRunner {
         })
     }
 
-    fn append(&self, ty: EntryType, data: &impl Serialize) -> Result<()> {
-        append_to(&self.session, ty, data)
+    async fn append(&self, ty: EntryType, data: &impl Serialize) -> Result<()> {
+        append_to(&self.session, ty, data).await
+    }
+
+    /// Writes the `tool_call` entry and, with `announce`, tells the call hook once it is synced.
+    async fn log_call(&self, entry: &ToolCallEntry, announce: bool) -> Result<()> {
+        self.append(EntryType::ToolCall, entry).await?;
+        if announce && let Some(hook) = &self.call_hook {
+            hook(&CallLogged {
+                call: entry.call.clone(),
+                tool: entry.tool.clone(),
+                arguments: entry.arguments.clone(),
+                network: entry.network,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1093,6 +1283,13 @@ fn builtin_text(finished: &mut Finished, id: &str, answer: &[u8], tool: &ToolReq
     finished.text = format!("[{id} {}]\n{body}", if ok { "ok" } else { "error" });
 }
 
+/// D11: the summaries of the expected layers and of those a call applied (after `note_missing_group`), when they
+/// differ.
+fn layer_change(expected: &Applied, mut applied: Applied, delegated: bool, grouped: bool) -> Option<(String, String)> {
+    note_missing_group(&mut applied, delegated, grouped);
+    (!same_layers(expected, &applied)).then(|| (expected.summary(), applied.summary()))
+}
+
 /// The layers of two reports, without what depends on the call (`net`, the phrases of `missing`).
 fn same_layers(a: &Applied, b: &Applied) -> bool {
     let layers = |x: &Applied| {
@@ -1134,7 +1331,45 @@ fn runtime_dir(view: &FsView) -> Option<PathBuf> {
         .find(|dir| !dir.starts_with(&view.workdir) && !dir.starts_with(&view.tools_dir))
 }
 
-async fn probe(exe: &Path, view: &FsView) -> Result<Applied> {
+/// The refusals of `new` (I6), made before anything is created, so that a refused start leaves nothing behind.
+/// `tools` and `hidden` are where those paths will be ([`planned`]).
+fn refuse(
+    workdir: &Path,
+    ro_paths: &[PathBuf],
+    tools: &Path,
+    outputs: Option<&Path>,
+    mut hidden: impl Iterator<Item = PathBuf>,
+) -> Result<()> {
+    let shown = [(workdir, "working directory"), (tools, "tools directory")]
+        .into_iter()
+        .chain(ro_paths.iter().map(|path| (path.as_path(), "read-only path")))
+        .chain(outputs.map(|path| (path, "stored outputs directory")));
+    for (path, what) in shown {
+        outside_fresh_mounts(path, what)?;
+    }
+    if let Some(input) = ro_paths.iter().find(|input| workdir.starts_with(input)) {
+        return Err(AgentError::WorkdirInInput { workdir: workdir.to_path_buf(), input: input.clone() });
+    }
+    if let Some(path) = hidden.find(|path| workdir.starts_with(path)) {
+        return Err(AgentError::MaskedWorkdir { workdir: workdir.to_path_buf(), path });
+    }
+    Ok(())
+}
+
+/// Creates the tools directory at `planned` and returns its real path, checked again: a link created meanwhile
+/// could have moved it.
+fn tools_dir(configured: &Path, planned: PathBuf) -> Result<PathBuf> {
+    fs::create_dir_all(&planned).map_err(|source| AgentError::Path {
+        what: "tools directory",
+        path: planned,
+        source,
+    })?;
+    let real = real(configured, "tools directory")?;
+    outside_fresh_mounts(&real, "tools directory")?;
+    Ok(real)
+}
+
+async fn run_probe(exe: &Path, view: &FsView) -> Result<Applied> {
     let bytes = serde_json::to_vec(view)?;
     let mut command = tokio::process::Command::from(probe_command(exe));
     command.kill_on_drop(true);
@@ -1159,8 +1394,9 @@ async fn probe(exe: &Path, view: &FsView) -> Result<Applied> {
     }
 }
 
-/// Stops reading once `cancel` fires, so that an aborted call leaves no hashing behind.
-async fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<String> {
+/// The SHA-256 of the file, or `None` when `cancel` fired: it stops reading then, so that an aborted call leaves no
+/// hashing behind. A stop for the cancel is never an error, so that it cannot read as one.
+async fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<Option<String>> {
     let (path, cancel) = (path.to_path_buf(), cancel.clone());
     tokio::task::spawn_blocking(move || {
         let mut file = fs::File::open(path)?;
@@ -1168,11 +1404,15 @@ async fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<String
         let mut buf = vec![0u8; CHUNK];
         loop {
             if cancel.is_cancelled() {
-                return Err(io::Error::from(io::ErrorKind::Interrupted));
+                return Ok(None);
             }
-            let n = io::Read::read(&mut file, &mut buf)?;
+            let n = match io::Read::read(&mut file, &mut buf) {
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             if n == 0 {
-                return Ok(hex::encode(hasher.finalize()));
+                return Ok(Some(hex::encode(hasher.finalize())));
             }
             hasher.update(&buf[..n]);
         }
@@ -1193,10 +1433,45 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn append_to(session: &SharedSession, ty: EntryType, data: &impl Serialize) -> Result<()> {
+/// Appends on a blocking thread, since an append syncs the log; awaited, so that an entry is durable before what
+/// it records is used.
+async fn append_to(session: &SharedSession, ty: EntryType, data: &impl Serialize) -> Result<()> {
     let value = serde_json::to_value(data)?;
-    lock(session).append(ty, value)?;
+    let session = session.clone();
+    tokio::task::spawn_blocking(move || lock(&session).append(ty, value).map(drop))
+        .await
+        .map_err(AgentError::LogTask)??;
     Ok(())
+}
+
+/// A log callback for the proxy and the approvals: it returns once the entry is written.
+type Log<T> = Arc<dyn Fn(T) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Drops a call group on a blocking thread: the drop kills its processes and waits for the group to empty.
+async fn release(group: Option<CallGroup>) {
+    if let Some(group) = group
+        && let Err(error) = tokio::task::spawn_blocking(move || drop(group)).await
+    {
+        tracing::warn!(%error, "the call group could not be removed");
+    }
+}
+
+/// Where `path` will be once it is created: its deepest existing ancestor at its real place, then the rest.
+fn planned(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(real) = fs::canonicalize(current) {
+            return rest.iter().rev().fold(real, |path, name| path.join(name));
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// The `t<N>` and `a<N>` counters (D10): the next number after both the session's entries of that type and the
@@ -1245,7 +1520,10 @@ type OnOutput<'a> = &'a mut (dyn FnMut(&[u8]) + Send);
 
 /// Where the worker's stdout goes: the blob up to the cap (D4), the tail, the caller, and for a built-in its answer.
 struct Sink<'a> {
-    writer: BlobWriter,
+    /// `None` for the hash of the inputs, whose answer is stored by the caller as the listing.
+    writer: Option<BlobWriter>,
+    /// The most of a built-in's answer that is kept.
+    answer_max: usize,
     stored: u64,
     cap: u64,
     tail: Tail,
@@ -1258,17 +1536,17 @@ impl Sink<'_> {
     fn push(&mut self, bytes: &[u8]) {
         let room = usize::try_from(self.cap.saturating_sub(self.stored)).unwrap_or(usize::MAX);
         let kept = &bytes[..bytes.len().min(room)];
-        if !kept.is_empty() {
-            match self.writer.write_all(kept) {
+        if let (false, Some(writer)) = (kept.is_empty(), &mut self.writer) {
+            match writer.write_all(kept) {
                 Ok(()) => self.stored += kept.len() as u64,
                 Err(error) => self.failed = Some(error),
             }
         }
         self.tail.push(bytes);
         if let Some(answer) = &mut self.answer
-            && answer.len() < BUILTIN_MAX
+            && answer.len() < self.answer_max
         {
-            answer.extend_from_slice(&bytes[..bytes.len().min(BUILTIN_MAX - answer.len())]);
+            answer.extend_from_slice(&bytes[..bytes.len().min(self.answer_max - answer.len())]);
         }
         if let Some(on_output) = &mut self.on_output {
             on_output(bytes);
@@ -1358,6 +1636,16 @@ fn line(body: &mut String, text: &str) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layer_change_names_both_summaries_only_when_the_layers_differ() {
+        let full = Applied { level: "full".into(), userns: true, ..Applied::default() };
+        assert_eq!(layer_change(&full, full.clone(), false, false), None);
+        let less = Applied { level: "degraded".into(), userns: false, ..full.clone() };
+        let (expected, applied) = layer_change(&full, less, false, false).unwrap();
+        assert_eq!(expected, "full");
+        assert!(applied.starts_with("degraded"), "{applied}");
+    }
 
     #[test]
     fn a_delegated_call_without_a_group_names_the_missing_cgroup_limits_once() {

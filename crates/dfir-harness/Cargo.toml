@@ -36,3 +36,4 @@ crossterm.workspace = true
 tempfile.workspace = true
 insta.workspace = true
 dfh-session = { path = "../dfh-session", features = ["testkit"] }
+dfh-provider = { path = "../dfh-provider", features = ["testkit"] }

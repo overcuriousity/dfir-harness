@@ -11,6 +11,9 @@ pub enum CliError {
     /// one complete sentence, shown as it is
     #[error("{0}")]
     Message(String),
+    /// one complete sentence about the command line, shown as it is; exit code 2
+    #[error("{0}")]
+    Usage(String),
     #[error("Could not read {}: {source}.", path.display())]
     Io { path: PathBuf, source: std::io::Error },
 }

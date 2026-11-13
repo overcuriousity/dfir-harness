@@ -52,8 +52,10 @@ pub struct ProxyConfig {
     pub profile: Profile,
     pub allow: AllowFile,
     pub approver: Arc<dyn Approver>,
-    pub log: Arc<dyn Fn(NetRecord) + Send + Sync>,
-    pub approvals: Arc<dyn Fn(ApprovalRecord) + Send + Sync>,
+    /// Writes a connection's `net` entry; the future ends once it is written.
+    pub log: Arc<dyn Fn(NetRecord) -> BoxFuture<'static, ()> + Send + Sync>,
+    /// Writes an `approval` entry; the future ends once it is written, before the answer is used.
+    pub approvals: Arc<dyn Fn(ApprovalRecord) -> BoxFuture<'static, ()> + Send + Sync>,
     pub cancel: CancellationToken,
     pub resolver: Resolver,
     pub classify: fn(IpAddr) -> bool,
@@ -170,7 +172,8 @@ async fn serve(mut client: UnixStream, shared: Arc<Shared>) {
         bytes_up: meter.up,
         bytes_down: meter.down,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    });
+    })
+    .await;
 }
 
 /// A refusal: the status line, the `policy.by` and the one-line body.

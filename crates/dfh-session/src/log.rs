@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const LOG: &str = "log.jsonl";
 
@@ -202,11 +202,22 @@ fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
 }
 
+/// How long a lock held elsewhere is waited for before the session counts as open in another process (D8).
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+const LOCK_RETRY: Duration = Duration::from_millis(10);
+
+/// D8. A held lock can be transient: the lock belongs to the log's open file description, and a process that
+/// spawns children shares that description with each child from the fork until its exec closes it. A session
+/// dropped a moment ago may therefore still read as locked, so the lock is retried for `LOCK_WAIT` first.
 fn lock(file: &File, dir: &Path) -> Result<()> {
-    match file.try_lock() {
-        Ok(()) => Ok(()),
-        Err(TryLockError::WouldBlock) => Err(SessionError::Locked(dir.to_path_buf())),
-        Err(TryLockError::Error(source)) => Err(SessionError::Io { path: dir.join(LOG), source }),
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(LOCK_RETRY),
+            Err(TryLockError::WouldBlock) => return Err(SessionError::Locked(dir.to_path_buf())),
+            Err(TryLockError::Error(source)) => return Err(SessionError::Io { path: dir.join(LOG), source }),
+        }
     }
 }
 

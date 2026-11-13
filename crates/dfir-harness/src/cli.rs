@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::error::ErrorKind;
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(name = "dfir-harness", version, about = "Sandboxed agent harness for forensic examiners.")]
-#[command(args_conflicts_with_subcommands = true)]
+#[command(subcommand_precedence_over_arg = true)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -47,8 +48,55 @@ pub enum Command {
     RunTool(RunFlags),
 }
 
+impl Cli {
+    /// The command line, with the run flags given before `run-tool` applied to it. Any other option of the agent
+    /// before a subcommand is a usage error rather than ignored.
+    pub fn parse_settled() -> Cli {
+        let mut cli = Cli::parse();
+        if let Err(message) = cli.settle() {
+            Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
+        }
+        cli
+    }
+
+    fn settle(&mut self) -> Result<(), String> {
+        let Some(command) = &mut self.command else { return Ok(()) };
+        let agent = &self.agent;
+        let agent_only = agent.prompt.is_some()
+            || agent.model.is_some()
+            || agent.hash_inputs
+            || agent.context.is_some()
+            || agent.continue_last
+            || agent.resume.is_some()
+            || agent.print
+            || agent.mode.is_some();
+        match command {
+            Command::RunTool(flags) if !agent_only => {
+                *flags = agent.run.clone().then(flags.clone());
+                Ok(())
+            }
+            _ if agent_only || agent.run != RunFlags::default() => {
+                Err(format!("the agent's arguments cannot come before `{}`", command.name()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Command {
+    fn name(&self) -> &'static str {
+        match self {
+            Command::Verify { .. } => "verify",
+            Command::Export { .. } => "export",
+            Command::Seal { .. } => "seal",
+            Command::Sessions => "sessions",
+            Command::RunTool(_) => "run-tool",
+        }
+    }
+}
+
 /// The flags that shape the sandbox and the policy, shared by the agent and `run-tool`.
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
 pub struct RunFlags {
     #[arg(long, value_name = "PATH")]
     pub ro: Vec<PathBuf>,
@@ -60,9 +108,19 @@ pub struct RunFlags {
     pub sandbox: Option<Sandbox>,
 }
 
-// Parsed now so the grammar is fixed; the agent that reads them arrives in stage 3.
+impl RunFlags {
+    /// These flags, then `later`'s: a later value wins, and the `--ro` paths of both count.
+    fn then(self, later: RunFlags) -> RunFlags {
+        RunFlags {
+            ro: self.ro.into_iter().chain(later.ro).collect(),
+            profile: later.profile.or(self.profile),
+            network: later.network.or(self.network),
+            sandbox: later.sandbox.or(self.sandbox),
+        }
+    }
+}
+
 #[derive(Debug, Args)]
-#[allow(dead_code)]
 pub struct AgentArgs {
     pub prompt: Option<String>,
     #[command(flatten)]
@@ -85,20 +143,20 @@ pub struct AgentArgs {
     pub mode: Option<Mode>,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Profile {
     Analysis,
     Triage,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Network {
     Off,
     Public,
     Ask,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Sandbox {
     Auto,
     Off,

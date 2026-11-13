@@ -1,147 +1,108 @@
-# Handoff: dfir-harness, stage 2 to stage 3
+# Handoff: dfir-harness, stage 3 to stage 4
 
-Written 2026-11-12 at the end of the stage-2 session (branch `claude/vigilant-fermat-9afslk`).
+Written 2026-11-13 at the end of the stage-3 session (branch `claude/admiring-clarke-h0t939`, not yet merged).
 
 ## State
 
-- Stage 1 (session log) is on main. Stage 2 (sandbox and policy) is complete on the branch: all 14 tasks of
-  `plans/2026-11-12-stage-2-sandbox-policy.md` built, each with a task review and fix rounds; CI green on all 9 jobs at
-  `144ddc8` (run 43293974459), including the unprivileged and cgroup v2 steps.
-- The final whole-branch review found one Critical and five Important issues. They are written up, with binding
-  rulings F1-F14, in `plans/2026-11-12-stage-2-final-findings.md`. All fourteen were fixed in one wave (`a3f1318`,
-  `215de25`, `5dd1e52`, `b3cdab9`), each with a regression test; CI green on all 9 jobs (run 43304501520). The
-  scoped re-review of that wave did **not** run: it is the first work of the next session. Residuals the fix
-  implementer named:
-  - F3: run-tool leaves an empty, closed session behind when it refuses a working directory.
-  - F4: programs run and are logged at their real path, so existing `allow.toml` path rules written for a link stop
-    matching and ask again; `./script` in the working directory is refused before the worker (`sh ./script` works).
-  - F1: `allow.toml` is checked by kind only (every append replaces it). Below the full level a call can still rename
-    a file over it, or plant a `config.toml` that persists into the next session; the next call is refused instead.
-  - F11: a model or key file that is missing at start is not hidden.
-- Proof results (spec 15): all intended routes, no fallback. See the plan's *Proof results* table.
-- Stage 3 plan: `plans/2026-11-12-stage-3-first-agent.md`. Its task 1 checks `interfaces.md` against the code; I3, I4,
-  I6 and I8 were amended during stage 2 (see "Interface changes" below).
+- Stage 2's fix wave (F1-F14) got its scoped re-review at the start of this session: all fourteen addressed; one
+  regression (the harness created a missing `log.seal_dir`) and five minors were fixed in task 0b together with the
+  handoff's "first thing in stage 3" list.
+- Stage 3 is complete: all 12 tasks of `plans/2026-11-12-stage-3-first-agent.md`, each with a task review and fix
+  rounds, then a whole-branch review (0 Critical, 8 Important) and one fix wave (`c1e1595`..`b34f2b0`) whose scoped
+  re-review found everything addressed. CHANGELOG has the stage-3 entry.
+- CI: green through `572c399`; the fix wave's run was in progress at writing. Two CI flakes were found and fixed
+  (`e3504b8` an unbiased select between the program hash and the cancel; `d302eef` a session lock shared with a child
+  until its exec — `create`/`attach` now retry for up to 1 s, D8).
+- Not done: plan task 12 step 5, a run against a real model endpoint (none reachable here). Neither wire format has
+  met a real server; do that first when one is available.
 
-## Open questions for the user (not decided; bring up when relevant)
+## Open questions for the user (not decided)
 
-From stage 1, unchanged:
-- (a) removing `MANIFEST.sha256.asc` from an export gives only WARN `manifest_unsigned`;
-- (b) exporting a session that is open in another process is not refused;
-- (c) recording the session id in the `session` entry — recommended for stage 3;
-- (d) verify does not check `v == FORMAT`, unique entry ids, or that the first entry is `session`.
+From stages 1 and 2, unchanged: (a)-(h) of the previous handoff — `MANIFEST.sha256.asc` removal is only a WARN;
+exporting an open session; (c) the session id in the `session` entry (decided 2026-11-13: record it, see stage 4); verify not checking `v`, unique ids, first entry;
+(e) R28 built-ins with `network=true` run unasked; (f) listed hosts pass before resolving, CONNECT to any port;
+(g) below the full level harness dirs inside the working directory are reachable (warned, R40); (h) degraded
+Landlock limits the port only.
 
-New in stage 2:
-- (e) R28: a built-in program with `network=true` runs without a question (spec 6 table: built-ins allow). With
-  `find -exec` a built-in can start anything, so this is an unasked network call. Recommendation: ask unless a rule
-  lists the program, built-ins included. Cost of the current rule: question-free network calls.
-- (f) A listed host passes before resolving (spec 5.5), so a later DNS change of that name to a private address passes
-  without a question; CONNECT is allowed to any port. Both follow the spec.
-- (g) Below the full level, Landlock cannot hide a subtree: when the config dir, `allow.toml` or the sessions root lie
-  inside the working directory (e.g. working directory = `$HOME`), a degraded call can read and change them.
-  run-tool warns (R40); refusing instead would contradict "auto never refuses".
-- (h) At the degraded level Landlock limits TCP to the proxy port, not the address (R34, recorded in `missing`).
+New in stage 3:
+- (i) Decided 2026-11-13: `docs/superpowers/` stays in the tree until the first PoC release, which is cut on a proper
+  main branch without it.
+- (j) Print mode leaves stdout empty on an error or abort (the partial text is only in the log). Ruled so that a
+  script never takes a partial answer as the answer.
+- (k) A model behind a redirect now fails (redirects are never followed, so the key and body cannot leave for
+  another host).
 
-## Rulings I made in stage 2 (each is the user's to overturn; cost if wrong)
+## Rulings made in stage 3 (each is the user's to overturn; cost if wrong)
 
 | # | Ruling | Cost if wrong |
 |---|---|---|
-| R1 | Proof root also provides `/lib`, `/lib64`, `/bin` so dynamic binaries run | none |
-| R2 | init always clears every capability set and the bounding set (`caps` crate) before the program | one dependency |
-| R3 | `Limits` created in task 4 in `protocol.rs` | none |
-| R4 | A failing call group → no cgroup for that call, rlimits, recorded; never refuse | a call without cgroup limits |
-| R5 | Home-absent test tolerates the path component towards a mount (CI checkout is under `$HOME`) | weaker home test on CI |
-| R6 | Proof sub-modes are hidden worker modes; `probe-userns` kept | dead code |
-| R7 | `plan_mounts` filters only system paths and credential masks by existence | none |
-| R8 | A masked file is an empty read-only regular file, not `/dev/null` (nodev) | none |
-| R9 | Flat-level timeout: launcher as subreaper kills its group and reparented children, never itself | rework of the flat timeout |
-| R10 | Probe sends a `Read` of `/proc/self/status`, not an `Exec` of the worker | probe does not exercise exec |
-| R11 | Runner test sets `DFH_TEST_DENY` through a wrapper script + flag file (`set_var` is unsafe) | none |
-| R12 | Test worker `dfh-worker` stays in dfh-sandbox, not shipped | none |
-| R13 | `run-tool` takes `RunFlags` flattened into `AgentArgs` | a rename |
-| R14 | `probe-userns` tries unshare + id maps + private mount, so AppArmor-restricted hosts skip, not fail | none |
-| R15 | Worker pivots into the tmpfs root first and binds from `/.old` | none |
-| R16 | Config dir, sessions root and `allow.toml` inside the view are masked (`FsView.masked`) | one field |
-| R17 | init `setsid`; `/dev` binds without nodev; 126/127 with `error: None` for a program that cannot start | small |
-| R18 | Landlock TCP rules only without a network namespace | none at full level |
-| R19 | "resource limits" is a `missing` phrase | a rename |
-| R20 | `open_tree_attr` denied; musl `ST_RELATIME` fix | none |
-| R21 | init checks the namespace stage is alive after `PR_SET_PDEATHSIG` (polls its stderr for POLLERR) | small |
-| R22 | Probe reads an optional `FsView` on stdin; `TIOCSTI`/`TIOCLINUX` denied | small |
-| R23 | Landlock scoping (abstract Unix, signals) everywhere; flat analysis calls record "network namespace" / "process isolation" when not enforced | two phrases |
-| R24 | `TIOCSTI` deny wherever seccomp applies, not at `off` | none |
-| R25 | `hash_tree` lists fifos, sockets, devices as `special  0  <path>` | one line kind |
-| R26 | `write`/`edit` refuse a final-component symlink, naming the target | model retries with the target |
-| R27 | Overlapping occurrences count as several for `edit` | none |
-| R28 | Built-in with `network=true` allowed by `builtin` (see open question e) | question-free network calls |
-| R29 | `write`/`edit` outside the working directory is `deny:default`, not ask | none |
-| R30 | `allow.toml` behind a symlink: the target is edited, the link kept | none |
-| R31 | `ProxyConfig.question_id` closure over the session's `a<N>` counter | one field |
-| R32 | `testkit` feature on dfh-agent for the proxy tests | none |
-| R33 | Flat level: no Landlock rule for host `/tmp`, `/dev/shm`; private `TMPDIR` | tools that hard-code `/tmp` fail when degraded |
-| R34 | Flat `LandlockPort` records "destination address (Landlock limits the port only)" | a phrase |
-| R35 | `listen`/`accept`/`accept4` denied in network calls without a netns | local listeners fail when degraded |
-| R36 | Full-level network calls: only `AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK` | an exotic tool fails |
-| R37 | D11 difference as `ToolOutcome.sandbox_change`, no new I3 key | stage 3 adds a key |
-| R38 | Timeout header `[t1 timeout 1.0s]`; I6 amended | none |
-| R39 | DenyAll's connection denials log `no_approver` | none |
-| R40 | run-tool warns when harness dirs lie inside the view below the full level | none |
-| R41 | (F1) Pin ancestors of nested mounts by self-binds; dev/ino check before every call | a call refused after a legitimate rename |
-| R42 | (F3) Refuse view paths equal to or under `/tmp`, `/dev/shm`, `/dev`, `/proc`, or `/` | evidence under `/tmp` must be moved |
-| R43 | (F4) Only programs under an executable mount of the view; canonical path everywhere | programs elsewhere go to the tools dir |
-| R44 | (F13) Refuse a working directory inside a `--ro` path | another workdir needed |
+| S1 | Tool-call validation messages: "Argument `<loc>` must be a/an <type>.", "… must be one of: a, b.", nested "Missing required argument `edits[0].newText`."; coercion only where the schema type asks | message rewording |
+| S2 | Known arguments listed alphabetically (no serde_json `preserve_order`, which would reorder every request body) | message order |
+| S3 | `repair_json` keeps `\u` only before 4 hex digits (lowercase Windows paths) | none |
+| S4 | A `null` optional argument counts as absent | none |
+| S5 | Fake server: strict routing, `Sse` data-only frames, `Slow`/`Stall` semantics | none |
+| S6 | Proxy-env test re-executes the test binary (no `set_var`, `unsafe` is forbidden) | indirect test |
+| S7 | A stream cut after content (also mid tool call) is not retried and ends as an error | one more failed turn |
+| S8 | The header wait allows `idle + body_len / 32 KiB/s`; body reads keep the plain idle timeout | slow servers detected later |
+| S9 | No redirects; user name and password stripped from every logged or displayed URL | a redirecting server fails |
+| S10 | An error `message` entry keeps the text and thinking that already arrived | none |
+| S11 | Synthetic "Aborted before this call ran." also for complete calls in replies that ended error/aborted | none |
+| S12 | Builder v1: repeated call ids renamed `<id>~2` in the request only; user images become the placeholder for text-only models; reported usage only in `context_tokens` | a builder rule each |
+| S13 | Triage system prompt lists only `read` and `exec` | prompt differs from spec text by two lines |
+| S14 | `model_request.model` is `ModelConfig.name` | none |
+| S15 | `ToolStart` comes from a runner hook after the `tool_call` entry is synced, so after the approval events | the TUI shows the question before the start |
+| S16 | `[profile.dev.package.sha2] opt-level = 3` (every start hashes the binary) | slightly longer first build |
+| S17 | `inputs`: changed paths in listing order, at most 20; a failed hash writes an entry with `error`; unreadable entries and mount points below an input are warned about; the start hash is announced and cancellable | an I3 key |
+| S18 | Refusals before a session exit 1; empty prompt and missing mode exit 2; a second signal while closing exits 130 at once (attach recovers the session) | an exit code |
+| S19 | `verify` keeps its own exit code on a closed pipe; export and seal exit 0 there | none |
+| S20 | Commit trailers of sub-agents name the model that wrote the commit | mixed trailer names |
+| S21 | Key or model file replaced mid-session inside a view path: every later call is refused | restart after key rotation |
 
-## Interface changes made in stage 2
+## First thing in stage 4
 
-- I4: `FsView.masked`; probe reads an optional `FsView` on stdin; TMPDIR at the flat and off levels; `WorkerReport`
-  streamed by each stage, the launcher writes the final line; `CallGroup::kill()` returns `Result`.
-- I6: `RunnerConfig.hidden`; `ProxyConfig.question_id`; `ToolOutcome.sandbox_change`; `Approver::can_answer()`;
-  timeout header form. I8: `runner_config`, `run-tool`.
-- Still to correct (F10, if the fix wave did not): `Hashed` line kinds, `WorkerReport.error` meaning, the `hidden`
-  comment, the fixed `missing` phrase list, the `ended` header.
+From the user (2026-11-13): record the session id in the `session` and `resume` entries (I3 format change; verify
+checks it against the directory name).
 
-## Deferred, by stage (from the final review's triage)
+From the final review's minors (`final-review.md` was a session file; the points are here):
+- A golden test pinning the bytes (SHA-256 of `body_bytes`) of a small builder-1 request in both formats: today a
+  reworded tool description passes every test and turns every older log into `FAIL request_mismatch`.
+- Replace occurrences of the API key in server error bodies before they reach `Status.body`, the log and stderr.
+- Record the model name the server reports (`served`) beside the configured one before the message form is frozen.
+- A request of the current builder version that cannot be rebuilt should be a WARN, not a hidden NOTE.
+- Escape C0/C1 control characters of model and server text written to a terminal (needed for the TUI anyway).
+- After one thinking-binding 400, stop replaying thinking for the rest of the run.
+- Keep only the model's own element of the `GET /models` answer in `session`/`resume`.
+- Clip the raw argument text repeated in validation errors (~200 characters).
+- Treat a clean end of stream before any event as a connection failure (retryable).
+- I5: state that the text-tag fallback is Chat Completions only, and that `Assistant.model` is the configured id.
 
-- **First thing in stage 3:** `hash_tree` listing escaping (newline/non-UTF-8 paths), one unreadable entry fails the
-  tree, overlapping roots counted twice, crosses devices; session fsync and `CallGroup` drop on runtime threads (use
-  `spawn_blocking`); the probe runs twice in run-tool; `builder` null in the `session` entry; `dfir-harness --sandbox
-  off run-tool` parses as a prompt; a result is lost if close fails; `print!` panics on a broken pipe; decide whether
-  `tool_result.image.data` (up to ~6.7 MB base64 inline, duplicating the blob) becomes a BlobRef.
-- **Stage 4:** D10 reuses `t<N>` after a crash between an approval and its `tool_call` (count `approval.call` too);
-  `Locked` is transient inside a process that spawns children (flock is shared with a child until exec) — document in
-  `Session::attach`/D8 and retry; tool calls must stay sequential (the mask pre-check assumes it).
-- **Stage 5:** truncate long sandbox summaries in the status line; question flood (no dedup or limit per host); a stuck
-  tty question blocks later ones.
-- **Stage 6:** aarch64 `--all-targets` warnings in `tests/restrictions.rs`; the airgap bundle build.
-- From stage 1, still open: `list_sessions` fails on one malformed log; attach does not check `seq`/`parent`; GpgHome's
-  Drop should use `gpgconf --kill all`.
-- The manual check list at the end of the stage-2 plan has not been run on a desktop.
+Deferred to stage 4 with its features: an overflow leaves no log record of why the run ended (compaction rewrites
+the path); bound or coalesce `ToolOutput` events; `--mode json | head -1` and `warning:` tests; NaN/inf sampling
+values refused in `load`; the redacted-thinking-of-another-model test (with `set_model`); abort tests that script
+what their names claim; agent.rs is ~900 lines and grows; on resume `matches` compares against the resume point
+(document in I3); verify's rebuild is quadratic in long sessions; the hash_tree link line ` -> ` is ambiguous; a
+refused run-tool start leaves a session behind; the renamed-id collision with a real `c1~2`; `model_change` must
+carry the prompt if a model change can change it. From stage 2, still for stage 4: D10 `t<N>` reuse after a crash
+between an approval and its `tool_call`; tool calls must stay sequential.
+
+Stage 5: blocking calls left on runtime threads (`Ids::next`, `blob_writer`, `call_group`, rules); a manual seal
+pauses the run while gpg signs; status-line truncation; question flood and a stuck tty question.
+Stage 6: aarch64 `--all-targets` warnings; the airgap bundle; the 64 GiB sparse file in the hash-cancel test on file
+systems with a smaller maximum; the unreadable-entry test under CAP_DAC_OVERRIDE.
 
 ## Reference sources
 
-Clone read-only, outside the repository; none is a dependency.
-
-| Source | Where | Use |
-|---|---|---|
-| factum-rs | `github.com/overcuriousity/factum-rs`, commit `c7a9d31`, BSD-3-Clause | Integrity code (stage 1) |
-| Manifest | `github.com/overcuriousity/overcuriousity-dev-manifest`, tag `v2026.11.1` | Rules and templates |
-| Codex | `github.com/openai/codex`, `codex-rs/linux-sandbox` | seccomp pattern, loopback relay (stage 2) |
-| pi | `github.com/earendil-works/pi`, commit `ad335fe` | Loop, providers, compaction (stages 3, 4) |
+As before: factum-rs (`c7a9d31`), the manifest (`v2026.11.1`), Codex `linux-sandbox`, pi (`ad335fe`). Clone them
+outside the repository.
 
 ## Facts about the development container
 
-Checked 2026-11-12, stage 2.
-
-- Runs as root; kernel 6.18.44; Landlock ABI 7; no x32 ABI; no IPv6; cgroup v1 only. User, mount, PID and network
-  namespaces work. The unprivileged and cgroup v2 paths are tested only in CI.
-- CI runner (ubuntu-latest): Landlock ABI 8; AppArmor restricts unprivileged user namespaces until
-  `kernel.apparmor_restrict_unprivileged_userns=0`; cgroup v2 delegation works under `systemd-run --user --scope -p
-  Delegate=yes` with the test binary run directly (not through cargo, which would stay a member of the scope).
-- Rust 1.99.1 with both musl targets installs through rustup on first use (rust-toolchain.toml).
-- Not preinstalled; installed in stage 2 like this: `cargo install --locked cargo-deny`; `pip install ziglang
-  cargo-zigbuild`; `pip install shellcheck-py`. cargo-about is not installed.
-- gpg 2.4.4 and python3 3.13 (`/usr/local/bin/python3`) are present.
-- A long `CARGO_TARGET_DIR` breaks the proxy tests (Unix socket path limit); keep it short.
-- The GitHub token cannot re-run a workflow job (403); push a commit instead.
+As in stage 2, plus:
+- `CARGO_TARGET_DIR` must not be under `/root` (mode 0700): the uid-65534 tests cannot reach the tools dir there.
+  `/home/user/t` worked.
+- `cargo install --locked cargo-deny` builds in about five minutes.
+- The GitHub MCP tools read CI runs and job logs; check CI after each push — four stage-3 runs failed on a flake
+  before anyone looked.
 
 ## Working with this user
 
