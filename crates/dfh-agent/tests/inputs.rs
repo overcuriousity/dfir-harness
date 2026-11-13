@@ -217,3 +217,52 @@ async fn unreadable_entries_are_counted_in_a_warning() {
     }
     assert!(warnings(&events).iter().any(|w| w.starts_with("1 entry under the read-only inputs could not be read")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_point_below_an_input_is_warned_about_as_not_hashed_unless_it_is_an_input_itself() {
+    use nix::mount::{MntFlags, MsFlags, mount, umount2};
+    const NAME: &str = "a_mount_point_below_an_input_is_warned_about_as_not_hashed_unless_it_is_an_input_itself";
+    if !nix::unistd::geteuid().is_root() {
+        return dfh_session::testkit::skip(NAME, "root, to mount a file system below the read-only input");
+    }
+    /// Unmounts on drop, so that a failing test leaves no mount behind.
+    struct Mounted(PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = umount2(&self.0, MntFlags::MNT_DETACH);
+        }
+    }
+    for own_input in [false, true] {
+        let mounted = std::cell::RefCell::new(None);
+        let mut rig = Rig::with(vec![], |config, base| {
+            let dir = base.join("evidence");
+            let mnt = dir.join("mnt");
+            fs::create_dir_all(&mnt).unwrap();
+            fs::write(dir.join("a"), "hello").unwrap();
+            mount(Some("tmpfs"), &mnt, Some("tmpfs"), MsFlags::empty(), None::<&str>).unwrap();
+            fs::write(mnt.join("inside"), "x").unwrap();
+            config.runner.ro_paths = if own_input { vec![dir, mnt.clone()] } else { vec![dir] };
+            config.hash_inputs = true;
+            *mounted.borrow_mut() = Some(Mounted(mnt));
+        })
+        .await;
+        // Unmounted before the rig removes its directories.
+        let mounted = mounted.into_inner().unwrap();
+        let events = shut_down(&mut rig).await;
+        let start = &inputs(&rig)[0];
+        assert!(listing(&rig, start).contains(&format!("mount  0  {}\n", mounted.0.display())));
+        if own_input {
+            assert_eq!(start["files"], 2, "{start}");
+            assert!(warnings(&events).is_empty(), "{:?}", warnings(&events));
+        } else {
+            assert_eq!(start["files"], 1, "{start}");
+            let expected = |phase: &str| {
+                format!(
+                    "1 mount point under the read-only inputs was not entered at the {phase}, so nothing below it is \
+                     hashed; pass it as its own --ro path."
+                )
+            };
+            assert_eq!(warnings(&events), [expected("start"), expected("close")]);
+        }
+    }
+}

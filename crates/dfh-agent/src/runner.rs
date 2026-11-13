@@ -150,6 +150,9 @@ pub struct InputsHashed {
     pub listing: Vec<u8>,
     /// Entries that could not be read (`error` lines of the listing).
     pub errors: u64,
+    /// Directories on another device below an input that is not an input itself (`mount` lines): not entered,
+    /// so nothing below them is hashed.
+    pub mounts: u64,
     /// D11: (expected, applied) summaries when the layers the worker applied differ from the expected ones.
     pub sandbox_change: Option<(String, String)>,
 }
@@ -377,7 +380,8 @@ impl ToolRunner {
     /// does. With no `--ro` paths it starts no worker.
     pub async fn hash_inputs(&self, cancel: &CancellationToken) -> Result<InputsHashed> {
         if self.view.ro_paths.is_empty() {
-            return Ok(InputsHashed { files: 0, bytes: 0, listing: Vec::new(), errors: 0, sandbox_change: None });
+            let listing = Vec::new();
+            return Ok(InputsHashed { files: 0, bytes: 0, listing, errors: 0, mounts: 0, sandbox_change: None });
         }
         let fail = |reason: String| Err(AgentError::HashInputs(reason));
         if let Some(message) = self.guarded.iter().find_map(Guarded::changed) {
@@ -431,8 +435,8 @@ impl ToolRunner {
         let sandbox_change = layer_change(&expected, report.applied, self.delegation.is_some(), grouped);
         let answer = sink.answer.unwrap_or_default();
         match serde_json::from_slice::<BuiltinResult>(answer.trim_ascii()) {
-            Ok(BuiltinResult::Hashed { files, bytes, errors, listing }) => {
-                Ok(InputsHashed { files, bytes, listing: listing.into_bytes(), errors, sandbox_change })
+            Ok(BuiltinResult::Hashed { files, bytes, errors, mounts, listing }) => {
+                Ok(InputsHashed { files, bytes, listing: listing.into_bytes(), errors, mounts, sandbox_change })
             }
             Ok(BuiltinResult::Error { message }) => fail(message.trim_end_matches('.').to_owned()),
             _ => fail("the sandbox worker gave no answer that could be read".into()),

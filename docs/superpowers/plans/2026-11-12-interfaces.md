@@ -359,7 +359,7 @@ pub enum BuiltinResult {               // stdout of read / write / edit / hash_t
     Binary { size: u64, detected: String, offset: u64, hexdump: String },
     Written { bytes: u64, created: bool },
     Edited { replacements: u32 },
-    Hashed { files: u64, bytes: u64, errors: u64, listing: String }, // see the line kinds below
+    Hashed { files: u64, bytes: u64, errors: u64, mounts: u64, listing: String }, // see the line kinds below
     Error { message: String },
 }
 
@@ -368,7 +368,8 @@ pub enum BuiltinResult {               // stdout of read / write / edit / hash_t
 //   "link  0  <path> -> <target>"  a symbolic link, not followed
 //   "special  0  <path>"           any other non-regular file (fifo, socket, device)
 //   "mount  0  <path>"             a directory on another st_dev than its root, not entered (a root that is
-//                                  a mount point itself is walked)
+//                                  a mount point itself is walked); counted in `mounts` (serde default 0)
+//                                  unless that directory is walked as a root of its own
 //   "error  <errno name>  <path>"  an entry that could not be read (e.g. "error  EACCES  /e/x"), counted in
 //                                  `errors` only (serde default 0); the walk goes on
 // A path (and a link target) is escaped: `\` as `\\`, each control byte (0x00-0x1f, 0x7f) and each byte that is
@@ -613,7 +614,9 @@ impl ToolRunner {
                         by: &'static str, message: String) -> Result<ToolOutcome>;
 }
 pub struct InputsHashed { pub files: u64, pub bytes: u64,
-    pub listing: Vec<u8> }                                           // the worker's listing bytes (I4)
+    pub listing: Vec<u8>,                                            // the worker's listing bytes (I4)
+    pub errors: u64, pub mounts: u64,                                // `error` lines; `mount` lines not walked (I4)
+    pub sandbox_change: Option<(String, String)> }
 pub struct CallLogged { pub call: String, pub tool: String, pub arguments: serde_json::Value, pub network: bool }
 pub type CallHook = Arc<dyn Fn(&CallLogged) + Send + Sync>;
 pub struct ToolOutcome { pub call: String, pub text: String, pub image: Option<(String, String)>,
@@ -766,6 +769,11 @@ pub enum Event {
   `close` and seals.
 - A run ends with exactly one `RunEnd`. `RunOutcome` maps to print mode's exit code: `Done` 0, the others 1.
 - With `interactive_approvals: false` the agent uses `DenyAll` and emits no `ApprovalRequest`.
+- With `hash_inputs` the start (after `session`, before any prompt) and the close each write an `inputs` entry
+  (I3), also when the hash did not complete. `Warning` events, after the entry: a hash that did not complete (its
+  `error`), entries that could not be read, mount points below an input that were not entered ("N mount points
+  under the read-only inputs were not entered at the <phase>, so nothing below them is hashed; pass each as its own
+  --ro path."), a listing that changed since the start, and a sandbox other than the probe's.
 
 ## I8. Binary
 

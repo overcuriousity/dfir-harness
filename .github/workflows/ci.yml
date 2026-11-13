@@ -79,6 +79,7 @@ jobs:
             "a_nested_mount_keeps_its_access_time_flags_and_turns_read_only: root"
             "a_read_only_input_cannot_be_written_through_a_nested_mount: root"
             "hash_tree_does_not_enter_a_directory_on_another_device_but_walks_a_root_that_is_a_mount_point: root"
+            "a_mount_point_below_an_input_is_warned_about_as_not_hashed_unless_it_is_an_input_itself: root"
             "an_allow_file_and_lock_the_user_cannot_write_do_not_stop_the_harness: root"
             "without_user_namespaces_on_this_kernel_the_call_falls_back_by_itself: a kernel that refuses user namespaces"
             "a_call_group_limits_memory_and_processes: delegated cgroup v2"

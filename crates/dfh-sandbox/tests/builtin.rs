@@ -79,8 +79,14 @@ fn edit_changes_a_file_in_the_working_directory() {
 }
 
 fn hashed(dirs: &Dirs, roots: Vec<PathBuf>) -> (u64, u64, u64, String) {
+    let (files, bytes, errors, _, listing) = hashed_with_mounts(dirs, roots);
+    (files, bytes, errors, listing)
+}
+
+/// `hashed`, and the count of mount points that are not walked.
+fn hashed_with_mounts(dirs: &Dirs, roots: Vec<PathBuf>) -> (u64, u64, u64, u64, String) {
     match answer(dirs, ToolRequest::HashTree { roots }) {
-        BuiltinResult::Hashed { files, bytes, errors, listing } => (files, bytes, errors, listing),
+        BuiltinResult::Hashed { files, bytes, errors, mounts, listing } => (files, bytes, errors, mounts, listing),
         other => panic!("not hashed: {other:?}"),
     }
 }
@@ -146,16 +152,16 @@ fn hash_tree_does_not_enter_a_directory_on_another_device_but_walks_a_root_that_
     mount(Some("tmpfs"), &mounted, Some("tmpfs"), MsFlags::empty(), None::<&str>).unwrap();
     let _mounted = Mounted(&mounted);
     fs::write(mounted.join("inside"), "x").unwrap();
-    let (files, _, _, listing) = hashed(&dirs, vec![dirs.ro.clone()]);
-    assert_eq!(files, 1, "{listing}");
+    let (files, _, _, mounts, listing) = hashed_with_mounts(&dirs, vec![dirs.ro.clone()]);
+    assert_eq!((files, mounts), (1, 1), "{listing}");
     assert!(listing.contains(&format!("mount  0  {}\n", mounted.display())), "{listing}");
     assert!(!listing.contains("inside"), "{listing}");
-    let (files, _, _, listing) = hashed(&dirs, vec![mounted.clone()]);
-    assert_eq!(files, 1, "{listing}");
+    let (files, _, _, mounts, listing) = hashed_with_mounts(&dirs, vec![mounted.clone()]);
+    assert_eq!((files, mounts), (1, 0), "{listing}");
     assert!(listing.contains(&format!("  1  {}/inside\n", mounted.display())), "{listing}");
-    // An input that is a mount point inside another input is walked as a root of its own.
-    let (files, _, _, listing) = hashed(&dirs, vec![dirs.ro.clone(), mounted.clone()]);
-    assert_eq!(files, 2, "{listing}");
+    // An input that is a mount point inside another input is walked as a root of its own: not counted.
+    let (files, _, _, mounts, listing) = hashed_with_mounts(&dirs, vec![dirs.ro.clone(), mounted.clone()]);
+    assert_eq!((files, mounts), (2, 0), "{listing}");
     assert!(listing.contains(&format!("  1  {}/inside\n", mounted.display())), "{listing}");
 }
 

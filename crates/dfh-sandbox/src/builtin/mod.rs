@@ -56,12 +56,15 @@ pub enum BuiltinResult {
     /// file such as a fifo (`special  0  <path>`), directory on another device than its root, not entered
     /// (`mount  0  <path>`), and entry that could not be read (`error  <errno name>  <path>`), sorted by path. A path
     /// has `\` written `\\` and each control byte or byte that is not valid UTF-8 written `\xHH`. `files` and
-    /// `bytes` count regular files only; `errors` counts the error lines.
+    /// `bytes` count regular files only; `errors` counts the error lines; `mounts` the mount lines of directories
+    /// that are not walked as a root of their own, whose contents are not hashed.
     Hashed {
         files: u64,
         bytes: u64,
         #[serde(default)]
         errors: u64,
+        #[serde(default)]
+        mounts: u64,
         listing: String,
     },
     Error {

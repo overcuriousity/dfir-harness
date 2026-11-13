@@ -95,7 +95,7 @@ async fn record(
         }
         None => (None, Vec::new()),
     };
-    let InputsHashed { files, bytes, listing, errors, sandbox_change } = hashed;
+    let InputsHashed { files, bytes, listing, errors, mounts, sandbox_change } = hashed;
     let total = changed.len();
     let changed = changed.into_iter().take(CHANGED_MAX).collect();
     let entry =
@@ -109,6 +109,9 @@ async fn record(
     if errors > 0 {
         warn(unreadable(errors, phase));
     }
+    if mounts > 0 {
+        warn(not_entered(mounts, phase));
+    }
     if matches == Some(false) {
         warn(changed_message(total));
     }
@@ -118,6 +121,20 @@ async fn record(
 fn unreadable(errors: u64, phase: &str) -> String {
     let noun = if errors == 1 { "entry" } else { "entries" };
     format!("{errors} {noun} under the read-only inputs could not be read at the {phase}; the listing names them.")
+}
+
+fn not_entered(mounts: u64, phase: &str) -> String {
+    if mounts == 1 {
+        format!(
+            "1 mount point under the read-only inputs was not entered at the {phase}, so nothing below it is hashed; \
+             pass it as its own --ro path."
+        )
+    } else {
+        format!(
+            "{mounts} mount points under the read-only inputs were not entered at the {phase}, so nothing below them \
+             is hashed; pass each as its own --ro path."
+        )
+    }
 }
 
 fn changed_message(total: usize) -> String {
@@ -248,6 +265,11 @@ mod tests {
         assert_eq!(
             unreadable(2, "close"),
             "2 entries under the read-only inputs could not be read at the close; the listing names them."
+        );
+        assert_eq!(
+            not_entered(3, "start"),
+            "3 mount points under the read-only inputs were not entered at the start, so nothing below them is \
+             hashed; pass each as its own --ro path."
         );
     }
 

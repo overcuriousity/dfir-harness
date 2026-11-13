@@ -18,8 +18,10 @@ pub(super) fn hash_tree(roots: &[PathBuf]) -> BuiltinResult {
     let mut lines: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut files = 0u64;
     let mut bytes = 0u64;
+    let roots = distinct(roots);
     // Each path with the device of the root it was reached from; a root has none yet.
-    let mut pending: Vec<(PathBuf, Option<u64>)> = distinct(roots).into_iter().map(|root| (root, None)).collect();
+    let mut pending: Vec<(PathBuf, Option<u64>)> = roots.iter().map(|root| (root.clone(), None)).collect();
+    let mut mounts = 0u64;
     let mut list = |path: &Path, text: String| lines.insert(path.to_path_buf(), text);
     // Each path is reached once, and one that fails gets no other line.
     let mut errors: Vec<(PathBuf, io::Error)> = Vec::new();
@@ -43,6 +45,9 @@ pub(super) fn hash_tree(roots: &[PathBuf]) -> BuiltinResult {
         } else if kind.is_dir() {
             let device = device.unwrap_or(meta.dev());
             if meta.dev() != device {
+                if !roots.contains(&path) {
+                    mounts += 1;
+                }
                 list(&path, format!("mount  0  {shown}"));
                 continue;
             }
@@ -83,7 +88,7 @@ pub(super) fn hash_tree(roots: &[PathBuf]) -> BuiltinResult {
         listing.push_str(line);
         listing.push('\n');
     }
-    BuiltinResult::Hashed { files, bytes, errors: error_lines, listing }
+    BuiltinResult::Hashed { files, bytes, errors: error_lines, mounts, listing }
 }
 
 /// The roots at their real places, without one that the walk of another reaches, so that no file is walked twice.
@@ -178,7 +183,7 @@ mod tests {
         fs::write(base.join("a"), "").unwrap();
         let result = hash_tree(&[base.to_path_buf()]);
         let expected = format!("{EMPTY}  0  {0}/a\n{ABC}  3  {0}/sub/b\n", base.display());
-        assert_eq!(result, BuiltinResult::Hashed { files: 2, bytes: 3, errors: 0, listing: expected });
+        assert_eq!(result, BuiltinResult::Hashed { files: 2, bytes: 3, errors: 0, mounts: 0, listing: expected });
     }
 
     #[test]
@@ -213,6 +218,6 @@ mod tests {
     fn a_missing_root_is_listed_as_an_error_with_its_errno() {
         let result = hash_tree(&["/nonexistent-root".into()]);
         let listing = "error  ENOENT  /nonexistent-root\n".to_string();
-        assert_eq!(result, BuiltinResult::Hashed { files: 0, bytes: 0, errors: 1, listing });
+        assert_eq!(result, BuiltinResult::Hashed { files: 0, bytes: 0, errors: 1, mounts: 0, listing });
     }
 }
