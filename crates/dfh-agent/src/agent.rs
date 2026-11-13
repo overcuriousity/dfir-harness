@@ -9,7 +9,7 @@ use dfh_provider::{
     Block, Client, Message, ModelConfig, ProviderError, StopReason, StreamEvent, Usage, body_bytes,
     is_thinking_binding_error, request_body,
 };
-use dfh_sandbox::LevelRequest;
+use dfh_sandbox::{Applied, LevelRequest};
 use dfh_session::{Entry, EntryType, Gpg, SealOutcome, SealReason, Session, Signing};
 use serde::Serialize;
 use serde_json::Value;
@@ -65,7 +65,10 @@ pub struct State {
     pub busy: bool,
     pub context_tokens: u64,
     pub context_window: u64,
+    /// The summary of `layers`.
     pub sandbox: String,
+    /// The layers calls run under (`ToolRunner::expected`): the probe's, or the `off` report at the level `off`.
+    pub layers: Applied,
     pub network: NetworkMode,
     pub profile: Profile,
     pub steering: usize,
@@ -691,6 +694,7 @@ impl Core {
             context_tokens: context_tokens(&session.branch()),
             context_window: self.model.context_window,
             sandbox: self.runner.expected().summary(),
+            layers: self.runner.expected().clone(),
             network: self.network,
             profile: self.profile,
             steering: 0,

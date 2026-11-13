@@ -4,14 +4,14 @@ mod json;
 mod print;
 
 use std::io::{self, IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dfh_agent::{Agent, AgentConfig, AgentHandle, Event, RunOutcome, SessionSource};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::cli::{AgentArgs, Mode};
-use crate::commands::Context;
+use crate::commands::{Context, exposure_warning};
 use crate::error::{CliError, Result};
 use crate::setup;
 
@@ -40,7 +40,16 @@ pub fn run(context: &Context, args: &AgentArgs) -> Result<i32> {
         .enable_all()
         .build()
         .map_err(|error| CliError::Message(format!("The async runtime could not start: {error}.")))?;
-    runtime.block_on(drive(config, context.config.sessions_root.clone(), prompt, json))
+    let launch = Launch {
+        sessions_root: context.config.sessions_root.clone(),
+        config_dir: context.config.config_dir.clone(),
+        prompt,
+        json,
+    };
+    let code = runtime.block_on(drive(config, launch));
+    // A signal during the close ends the process at once: no waiting for a seal that gpg still holds.
+    runtime.shutdown_background();
+    code
 }
 
 /// The argument, else stdin when it is not a terminal; empty is a usage error.
@@ -77,6 +86,16 @@ struct Output {
     /// The run has ended; JSON mode prints no event after its `RunEnd`.
     ended: bool,
     print: print::Print,
+    /// Known once the agent has reported its state.
+    session_dir: Option<PathBuf>,
+}
+
+/// What `run` passes on to the agent's task.
+struct Launch {
+    sessions_root: PathBuf,
+    config_dir: PathBuf,
+    prompt: String,
+    json: bool,
 }
 
 impl Output {
@@ -99,14 +118,21 @@ impl Output {
     }
 }
 
-async fn drive(config: AgentConfig, sessions_root: PathBuf, prompt: String, json: bool) -> Result<i32> {
+async fn drive(config: AgentConfig, launch: Launch) -> Result<i32> {
     // Installed before the session exists, so that a signal during the start still closes it.
     let mut signals = Signals::install()?;
     let base_url = config.models.get(&config.model).map(|model| model.base_url.clone()).unwrap_or_default();
     let print = print::Print::new(&config.model, &base_url);
-    let (handle, mut events) = Agent::start(config, SessionSource::New { sessions_root }).await?;
-    let mut output = Output { json, stdout_open: true, ended: false, print };
-    let ended = converse(&handle, &mut events, prompt, &mut output, &mut signals).await;
+    let reach = Reach {
+        dirs: vec![launch.config_dir],
+        workdir: config.runner.workdir.clone(),
+        ro_paths: config.runner.ro_paths.clone(),
+    };
+    let json = launch.json;
+    let source = SessionSource::New { sessions_root: launch.sessions_root };
+    let (handle, mut events) = Agent::start(config, source).await?;
+    let mut output = Output { json, stdout_open: true, ended: false, print, session_dir: None };
+    let ended = converse(&handle, &mut events, launch.prompt, &mut output, &mut signals, reach).await;
     let mut code = match &ended {
         Ok(Ending::Run(RunOutcome::Done)) => 0,
         Ok(Ending::Signalled) => SIGNALLED,
@@ -117,7 +143,14 @@ async fn drive(config: AgentConfig, sessions_root: PathBuf, prompt: String, json
         Ok(Ending::Run(outcome)) if !json => output.print.finish(*outcome),
         _ => Ok(()),
     };
-    let closed = handle.shutdown().await;
+    let closed = tokio::select! {
+        biased;
+        () = signals.any() => {
+            eprintln!("{}", not_closed(output.session_dir.as_deref()));
+            return Ok(SIGNALLED);
+        }
+        closed = handle.shutdown() => closed,
+    };
     // What the agent reported while it closed: the rest of an ended run, and warnings.
     while let Ok(event) = events.try_recv() {
         if output.show(&event).is_err() {
@@ -135,6 +168,20 @@ async fn drive(config: AgentConfig, sessions_root: PathBuf, prompt: String, json
     Ok(code)
 }
 
+/// The sentence for a signal that arrives while the session closes.
+fn not_closed(dir: Option<&Path>) -> String {
+    let session = dir.map_or_else(|| "the session".to_string(), |dir| format!("the session {}", dir.display()));
+    format!("A signal arrived while {session} was closing, so it is not closed; the next attach recovers it.")
+}
+
+/// What a tool call could see, for the warning about harness directories it can reach.
+struct Reach {
+    /// Harness directories besides the session's own.
+    dirs: Vec<PathBuf>,
+    workdir: PathBuf,
+    ro_paths: Vec<PathBuf>,
+}
+
 /// Shows the session, sends the prompt and shows the events until the run ends.
 async fn converse(
     handle: &AgentHandle,
@@ -142,10 +189,20 @@ async fn converse(
     prompt: String,
     output: &mut Output,
     signals: &mut Signals,
+    reach: Reach,
 ) -> Result<Ending> {
     let state = handle.state().await?;
     eprintln!("session: {}", state.session_dir.display());
     eprintln!("sandbox: {}", state.sandbox);
+    let dirs: Vec<Option<PathBuf>> = std::iter::once(state.session_dir.clone()).chain(reach.dirs).map(Some).collect();
+    if let Some(warning) = exposure_warning(&state.layers, &dirs, &reach.workdir, &reach.ro_paths) {
+        eprintln!("warning: {warning}");
+    }
+    output.session_dir = Some(state.session_dir.clone());
+    // A signal during the start: the session exists, but it gets no prompt.
+    if signals.arrived().await {
+        return Ok(Ending::Signalled);
+    }
     if output.json && !json::header(&state)? {
         return Ok(Ending::Closed);
     }
@@ -153,8 +210,7 @@ async fn converse(
     loop {
         tokio::select! {
             biased;
-            _ = signals.interrupt.recv() => return Ok(Ending::Signalled),
-            _ = signals.terminate.recv() => return Ok(Ending::Signalled),
+            () = signals.any() => return Ok(Ending::Signalled),
             event = events.recv() => {
                 let Some(event) = event else {
                     return Err(CliError::Message("The agent stopped before the run ended.".into()));
@@ -181,5 +237,23 @@ impl Signals {
             signal(kind).map_err(|error| CliError::Message(format!("The signal handlers could not be set: {error}.")))
         };
         Ok(Signals { interrupt: install(SignalKind::interrupt())?, terminate: install(SignalKind::terminate())? })
+    }
+
+    /// The next SIGINT or SIGTERM, including one that arrived since the last.
+    async fn any(&mut self) {
+        tokio::select! {
+            Some(()) = self.interrupt.recv() => {}
+            Some(()) = self.terminate.recv() => {}
+            else => std::future::pending().await,
+        }
+    }
+
+    /// Whether a signal has arrived and not been seen yet.
+    async fn arrived(&mut self) -> bool {
+        tokio::select! {
+            biased;
+            () = self.any() => true,
+            () = std::future::ready(()) => false,
+        }
     }
 }

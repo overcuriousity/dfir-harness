@@ -714,7 +714,9 @@ impl AgentHandle {
     pub async fn shutdown(self) -> Result<()>;                               // close entry, close seal
 }
 pub struct State { pub session_id: String, pub session_dir: PathBuf, pub model: String, pub busy: bool,
-    pub context_tokens: u64, pub context_window: u64, pub sandbox: String, pub network: NetworkMode,
+    pub context_tokens: u64, pub context_window: u64, pub sandbox: String,
+    pub layers: dfh_sandbox::Applied,                       // ToolRunner::expected(); `sandbox` is its summary
+    pub network: NetworkMode,
     pub profile: Profile, pub steering: usize, pub follow_ups: usize, pub sealed_size: u64, pub tree_size: u64,
     pub seal_signed: Option<bool> }
 pub struct TreeNode { pub id: String, pub parent: Option<String>, pub ty: EntryType, pub summary: String,
@@ -802,16 +804,22 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
   line, up to and including the run's `RunEnd`.
 - Print and JSON mode (stage 3, `modes/`): `setup::agent_config(&Config, &AgentArgs, exe, workdir) -> Result<AgentConfig>`
   makes every refusal before a session exists, each one sentence with exit 1: no model ("config.toml names no model;
-  add a [models.<name>] table and default_model."), an unknown `--model` or `default_model` ("No model named `X`. The
+  add a [models.<name>] table and default_model."), an unknown `--model` ("No model named `X`. The models are: a,
+  b."), a `default_model` naming no table ("config.toml: default_model names `X`, which is no [models.*] table. The
   models are: a, b."), a context file or `--ro` path that cannot be read; an unreadable `models.<name>.api_key_file`
   is refused by `load`, naming that key. The prompt is the argument, else stdin when it is not a terminal; an empty one
   is "No prompt given." (exit 2, `CliError::Usage`). The context file is `--context FILE`, else `<config dir>/AGENTS.md`
-  when it exists. stderr: `session: <dir>`, `sandbox: <summary>`, `warning: <message>` per `Warning` event. Print mode
-  writes the text blocks of the last assistant `MessageEnd`, joined by newlines, plus a newline, for `Done` and
-  `Length`; for any outcome but `Done` one sentence on stderr and exit 1 (`Error`: "The request to model `<name>` at
-  <base_url> failed: <error>."). SIGINT or SIGTERM: `shutdown` (close and seal), exit 130. A closed stdout in JSON mode
-  shuts the agent down quietly, exit 1. Without `-p` or `--mode`: "The terminal interface arrives in stage 5; use -p or
-  --mode json until then." (exit 2); `--mode rpc` and `-c`/`-r` likewise name stage 4.
+  when it exists. stderr: `session: <dir>`, `sandbox: <summary>`, then run-tool's R40 warning from the same helper
+  (`commands::exposure_warning(State.layers, …)`, the session and config directories), and `warning: <message>` per
+  `Warning` event. Print mode writes the text blocks of the last assistant `MessageEnd`, joined by newlines, plus a
+  newline, for `Done` and `Length` (stdout stays empty for `Error` and `Aborted`); for any outcome but `Done` one
+  sentence on stderr, whatever became of the stdout write, and exit 1 (`Error`: "The request to model `<name>` at
+  <base_url> failed: <error>.", without " at <base_url>" when the error text names the URL already). SIGINT or SIGTERM:
+  `shutdown` (close and seal), exit 130; a signal that arrives during `Agent::start` is seen before the prompt is sent,
+  so the session gets none. Any signal while `shutdown` is closing exits 130 at once with "A signal arrived while the
+  session <dir> was closing, so it is not closed; the next attach recovers it." A closed stdout in JSON mode shuts the
+  agent down quietly, exit 1. Without `-p` or `--mode`: "The terminal interface arrives in stage 5; use -p or --mode
+  json until then." (exit 2); `--mode rpc` and `-c`/`-r` likewise name stage 4.
 
 ## I9. RPC (stage 4)
 

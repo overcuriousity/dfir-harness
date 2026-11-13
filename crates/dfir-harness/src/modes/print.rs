@@ -36,26 +36,29 @@ impl Print {
     }
 
     /// The text of a reply that ended normally or at the output limit; then the sentence for any end but `Done`.
+    /// The sentence is printed whatever became of the text.
     pub fn finish(&self, outcome: RunOutcome) -> Result<()> {
-        if matches!(outcome, RunOutcome::Done | RunOutcome::Length) {
-            print(&format!("{}\n", self.text.join("\n")))?;
-        }
+        let printed = match outcome {
+            RunOutcome::Done | RunOutcome::Length => print(&format!("{}\n", self.text.join("\n"))).map(drop),
+            RunOutcome::Error | RunOutcome::Aborted => Ok(()),
+        };
         if let Some(sentence) = self.sentence(outcome) {
             eprintln!("{sentence}");
         }
-        Ok(())
+        printed
     }
 
     fn sentence(&self, outcome: RunOutcome) -> Option<String> {
         match outcome {
             RunOutcome::Done => None,
             RunOutcome::Error => Some(match &self.error {
-                Some(error) => format!(
-                    "The request to model `{}` at {} failed: {}.",
-                    self.model,
-                    self.base_url,
-                    error.trim().trim_end_matches('.').replace('\n', " ")
-                ),
+                // A connection error names the URL itself.
+                Some(error) if !self.base_url.is_empty() && error.contains(&self.base_url) => {
+                    format!("The request to model `{}` failed: {}.", self.model, tail(error))
+                }
+                Some(error) => {
+                    format!("The request to model `{}` at {} failed: {}.", self.model, self.base_url, tail(error))
+                }
                 None => "The run ended in an error; the warning above says why.".into(),
             }),
             RunOutcome::Aborted => Some("The run was aborted.".into()),
@@ -65,6 +68,11 @@ impl Print {
             )),
         }
     }
+}
+
+/// An inner message as the end of a sentence: one line, no period of its own.
+fn tail(text: &str) -> String {
+    text.trim().trim_end_matches('.').replace('\n', " ")
 }
 
 #[cfg(test)]
@@ -105,6 +113,15 @@ mod tests {
         assert_eq!(
             print.sentence(RunOutcome::Error).as_deref(),
             Some("The request to model `local` at http://127.0.0.1:8080/v1 failed: the server answered 500: one two.")
+        );
+        let refused = "connection failed: http://127.0.0.1:8080/v1/chat/completions: refused";
+        print.observe(&assistant(vec![], StopReason::Error, Some(refused)));
+        assert_eq!(
+            print.sentence(RunOutcome::Error).as_deref(),
+            Some(
+                "The request to model `local` failed: connection failed: http://127.0.0.1:8080/v1/chat/completions: \
+                 refused."
+            )
         );
         print.observe(&assistant(vec![], StopReason::ToolUse, None));
         assert_eq!(

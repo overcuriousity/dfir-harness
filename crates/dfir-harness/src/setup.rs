@@ -48,8 +48,13 @@ fn model_name(config: &Config, flag: Option<&str>) -> Result<String> {
         ));
     }
     if !config.models.contains_key(name) {
-        let known: Vec<&str> = config.models.keys().map(String::as_str).collect();
-        return Err(CliError::Message(format!("No model named `{name}`. The models are: {}.", known.join(", "))));
+        let known = config.models.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+        return Err(CliError::Message(match flag {
+            Some(_) => format!("No model named `{name}`. The models are: {known}."),
+            None => format!(
+                "config.toml: default_model names `{name}`, which is no [models.*] table. The models are: {known}."
+            ),
+        }));
     }
     Ok(name.to_string())
 }

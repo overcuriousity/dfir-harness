@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{Context, SigningParts, print};
+use super::{Context, SigningParts, exposure_warning, print};
 use crate::cli::RunFlags;
 use crate::error::{CliError, Result};
 
@@ -84,23 +84,16 @@ fn execute(
     runtime.block_on(async move {
         let runner = ToolRunner::new(config, session, approver).await?;
         let available = runner.available();
-        let level = if off {
+        if off {
             eprintln!("sandbox: off");
             eprintln!("Tool calls run as plain child processes, with no sandbox.");
-            "off".to_string()
         } else {
             eprintln!("sandbox: {}", available.summary());
-            available.level.clone()
-        };
-        // With neither Landlock nor a mount namespace a call reaches every file the user can, wherever it lies.
-        let unconfined = off || (available.landlock_abi.is_none() && !available.mountns);
-        let exposed = exposed(&[Some(session_dir), config_dir], &workdir, &ro_paths, unconfined);
-        if level != "full" && !exposed.is_empty() {
-            let list: Vec<String> = exposed.iter().map(|path| path.display().to_string()).collect();
-            eprintln!(
-                "warning: at the level {level} the sandbox cannot hide {}, so tool calls could read or change them.",
-                list.join(" and ")
-            );
+        }
+        if let Some(warning) =
+            exposure_warning(runner.expected(), &[Some(session_dir), config_dir], &workdir, &ro_paths)
+        {
+            eprintln!("warning: {warning}");
         }
         let cancel = CancellationToken::new();
         let on_interrupt = cancel.clone();
@@ -115,21 +108,6 @@ fn execute(
         }
         Ok(outcome)
     })
-}
-
-/// The harness directories that lie inside what a call can see, the working directory or an input; all of them
-/// when nothing confines the call to its view.
-fn exposed(dirs: &[Option<PathBuf>], workdir: &Path, ro_paths: &[PathBuf], unconfined: bool) -> Vec<PathBuf> {
-    dirs.iter()
-        .flatten()
-        .filter_map(|dir| dir.canonicalize().ok())
-        .filter(|dir| {
-            unconfined
-                || std::iter::once(workdir)
-                    .chain(ro_paths.iter().map(PathBuf::as_path))
-                    .any(|seen| dir.starts_with(seen))
-        })
-        .collect()
 }
 
 /// Closes the session, sealing over its `close` entry (spec 8.3: a seal is made on close in either seal mode).

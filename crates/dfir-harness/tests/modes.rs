@@ -117,7 +117,11 @@ impl Env {
 
     /// Runs the binary; `stdin` is a pipe holding the text, or the null device.
     fn run(&self, args: &[&str], stdin: Option<&str>) -> Ran {
-        let mut command = self.command(args);
+        self.output(self.command(args), stdin)
+    }
+
+    /// Runs `command` as `run` does, its stdout piped unless the command sets it.
+    fn output(&self, mut command: Command, stdin: Option<&str>) -> Ran {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
         let mut child = command.spawn().unwrap();
@@ -152,6 +156,18 @@ fn text(t: &str) -> Reply {
 
 fn chunk(delta: Value, finish: Option<&str>) -> String {
     json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}).to_string()
+}
+
+/// The file names in the session's `seals` folder.
+fn seals(dir: &Path) -> Vec<String> {
+    let Ok(list) = std::fs::read_dir(dir.join("seals")) else { return Vec::new() };
+    list.map(|seal| seal.unwrap().file_name().to_string_lossy().into_owned()).collect()
+}
+
+/// Whether a seal covers the whole log, its last entry included.
+fn sealed_to_the_end(dir: &Path) -> bool {
+    let size = entries(dir).len();
+    seals(dir).iter().any(|name| name.starts_with(&format!("{size}_")))
 }
 
 fn types(entries: &[Value]) -> Vec<String> {
@@ -196,6 +212,26 @@ fn print_mode_exits_1_when_the_run_ends_in_an_error() {
         format!("The request to model `local` at {} failed: the server answered 500: broken.", env.server.url())
     );
     assert_eq!(ran.entries().last().unwrap()["type"], "close");
+    assert!(sealed_to_the_end(&ran.session_dir()), "{:?}", seals(&ran.session_dir()));
+}
+
+#[test]
+fn an_unreachable_model_is_one_sentence_naming_the_url_and_a_closed_sealed_session() {
+    let env = Env::new(vec![]);
+    // A port that was free a moment ago: nothing listens there.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}/v1");
+    env.write_config(&format!("default_model = \"local\"\n\n{}", model_table("local", &url, "fake-model")));
+    let ran = env.run(&["-p", "hi"], None);
+    assert_eq!(ran.code, 1, "{}", ran.stderr);
+    assert_eq!(ran.stdout, "");
+    let lines: Vec<&str> = ran.stderr.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", ran.stderr);
+    let sentence = lines[2];
+    assert!(sentence.starts_with("The request to model `local` failed: ") && sentence.ends_with('.'), "{sentence}");
+    assert_eq!(sentence.matches(&url).count(), 1, "{sentence}");
+    assert_eq!(ran.entries().last().unwrap()["type"], "close");
+    assert!(sealed_to_the_end(&ran.session_dir()), "{:?}", seals(&ran.session_dir()));
 }
 
 #[test]
@@ -223,6 +259,32 @@ fn print_mode_prints_an_empty_line_for_a_reply_with_only_thinking() {
     ])]);
     let ran = env.run(&["-p", "hi"], None);
     assert_eq!((ran.code, ran.stdout.as_str()), (0, "\n"), "{}", ran.stderr);
+    let reply = ran.entries().into_iter().rfind(|entry| entry["type"] == "message").unwrap();
+    assert_eq!(reply["data"]["role"], "assistant");
+    assert_eq!(reply["data"]["content"], json!([{"type": "thinking", "text": "hm"}]));
+}
+
+#[test]
+fn the_outcome_sentence_is_printed_even_when_stdout_cannot_be_written() {
+    let env = Env::new(vec![Reply::Sse(vec![
+        chunk(json!({"role": "assistant", "content": "partial"}), None),
+        chunk(json!({}), Some("length")),
+        "[DONE]".into(),
+    ])]);
+    let mut command = env.command(&["-p", "hi"]);
+    command.stdout(std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap());
+    let mut child = command.stdin(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{stderr}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert!(
+        lines.contains(
+            &"The reply reached the output limit of model `local`; raise models.local.max_tokens for longer replies."
+        ),
+        "{stderr}"
+    );
+    assert!(lines.last().unwrap().starts_with("The output could not be written"), "{stderr}");
 }
 
 #[test]
@@ -303,6 +365,19 @@ fn model_selects_a_named_model_and_an_unknown_name_lists_the_known_ones() {
     let ran = env.run(&["-p", "--model", "nope", "hi"], None);
     assert_eq!((ran.code, ran.stderr.as_str()), (1, "No model named `nope`. The models are: local, other.\n"));
     assert_eq!(env.sessions().len(), 1);
+}
+
+#[test]
+fn a_default_model_that_names_no_table_is_refused_naming_the_key() {
+    let env = Env::new(vec![]);
+    env.write_config(&format!("default_model = \"nope\"\n\n{}", env.model("local", "fake-model")));
+    let ran = env.run(&["-p", "hi"], None);
+    assert_eq!(
+        (ran.code, ran.stderr.as_str()),
+        (1, "config.toml: default_model names `nope`, which is no [models.*] table. The models are: local.\n")
+    );
+    assert!(env.sessions().is_empty());
+    assert!(env.server.raw_requests().is_empty());
 }
 
 #[test]
@@ -400,6 +475,37 @@ fn without_p_or_mode_the_binary_says_the_tui_arrives_in_stage_5() {
     assert!(env.sessions().is_empty());
 }
 
+#[test]
+fn the_harness_directories_a_call_can_reach_are_warned_about_below_the_full_level() {
+    let env = Env::new(vec![text("one"), text("two"), text("three")]);
+    let mut runs = vec![env.run(&["-p", "--sandbox", "off", "hi"], None)];
+    if cfg!(debug_assertions) {
+        let mut command = env.command(&["-p", "hi"]);
+        command.env("DFH_TEST_DENY", "userns,landlock");
+        runs.push(env.output(command, None));
+    } else {
+        eprintln!("SKIPPED the degraded half: a debug build, to deny user namespaces and Landlock");
+    }
+    let config = env.config_dir().canonicalize().unwrap();
+    for ran in runs {
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        let warnings: Vec<&str> = ran.stderr.lines().filter(|line| line.contains("cannot hide")).collect();
+        assert_eq!(warnings.len(), 1, "{}", ran.stderr);
+        assert!(
+            warnings[0].starts_with(&format!("warning: at the level {} ", ran.sandbox().split(':').next().unwrap()))
+        );
+        let session = ran.session_dir().canonicalize().unwrap();
+        for dir in [&config, &session] {
+            assert!(warnings[0].contains(dir.to_str().unwrap()), "{}: {}", dir.display(), ran.stderr);
+        }
+    }
+    // At the full level nothing is warned about.
+    let ran = env.run(&["-p", "hi"], None);
+    if ran.sandbox() == "full" {
+        assert!(!ran.stderr.contains("cannot hide"), "{}", ran.stderr);
+    }
+}
+
 /// Reads stderr on a thread until the `session: ` line; the rest is returned when the child ends.
 fn wait_for_session(child: &mut Child) -> (PathBuf, std::thread::JoinHandle<String>) {
     let stderr = child.stderr.take().unwrap();
@@ -454,4 +560,113 @@ fn sigint_closes_and_seals_the_session_before_exiting_130() {
         let size = logged.len();
         assert!(seals.iter().any(|name| name.starts_with(&format!("{size}_"))), "{signal}: {seals:?}");
     }
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} never happened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn pid(child: &Child) -> nix::unistd::Pid {
+    nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap())
+}
+
+/// A `gpg` first on PATH that marks that it was started and then never answers, so that the close seal hangs.
+fn hanging_gpg(env: &Env) -> (std::ffi::OsString, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = env.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let marker = env.root.join("gpg-started");
+    let script = format!("#!/bin/sh\n: > '{}'\nexec sleep 60 </dev/null >/dev/null 2>&1\n", marker.display());
+    std::fs::write(bin.join("gpg"), script).unwrap();
+    std::fs::set_permissions(bin.join("gpg"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())))
+            .unwrap();
+    env.write_config(&format!(
+        "default_model = \"local\"\n\n[log]\ngpg_key = \"0123456789ABCDEF0123456789ABCDEF01234567\"\nseal = \"close\"\n\n{}",
+        env.model("local", "fake-model")
+    ));
+    (path, marker)
+}
+
+#[test]
+fn a_signal_while_the_session_closes_exits_130_at_once() {
+    use nix::sys::signal::{Signal, kill};
+
+    // After a run that ended normally, and after a first signal.
+    for first in [None, Some(Signal::SIGTERM)] {
+        let env = Env::new(vec![if first.is_some() { Reply::Stall } else { text("hello") }]);
+        let (path, marker) = hanging_gpg(&env);
+        let mut child = env
+            .command(&["-p", "hi"])
+            .env("PATH", path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (dir, reader) = wait_for_session(&mut child);
+        if let Some(signal) = first {
+            wait_until("the model request", || !env.server.requests().is_empty());
+            kill(pid(&child), signal).unwrap();
+        }
+        wait_until("the close seal", || marker.exists());
+        let sent = Instant::now();
+        kill(pid(&child), Signal::SIGINT).unwrap();
+        let status = child.wait().unwrap();
+        assert!(sent.elapsed() < Duration::from_secs(20), "{:?}", sent.elapsed());
+        let stderr = reader.join().unwrap();
+        assert_eq!(status.code(), Some(130), "{first:?}: {stderr}");
+        let expected = format!(
+            "A signal arrived while the session {} was closing, so it is not closed; the next attach recovers it.",
+            dir.display()
+        );
+        assert_eq!(stderr.lines().last().unwrap(), expected, "{first:?}");
+        let mut stdout = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+        assert_eq!(stdout, if first.is_some() { "" } else { "hello\n" });
+        assert!(!sealed_to_the_end(&dir), "{first:?}: {:?}", seals(&dir));
+    }
+}
+
+#[test]
+fn a_signal_during_the_start_closes_the_session_without_sending_the_prompt() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let env = Env::new(vec![]);
+    // A model server that holds the start's `GET /models` until the signal is sent.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    env.write_config(&format!("default_model = \"local\"\n\n{}", model_table("local", &url, "fake-model")));
+    let child =
+        env.command(&["-p", "hi"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let (mut held, _) = listener.accept().unwrap();
+    let mut head = [0u8; 1024];
+    let n = held.read(&mut head).unwrap();
+    assert!(head[..n].starts_with(b"GET "), "{}", String::from_utf8_lossy(&head[..n]));
+    nix::sys::signal::kill(pid(&child), nix::sys::signal::Signal::SIGINT).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    drop(held);
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
+    let dir = session_line(&stderr).unwrap();
+    assert_eq!(types(&entries(&dir)), ["session", "close"]);
+    assert!(sealed_to_the_end(&dir), "{:?}", seals(&dir));
+    // Nothing else reached the server: no prompt was sent.
+    listener.set_nonblocking(true).unwrap();
+    let mut requests = Vec::new();
+    while let Ok((mut stream, _)) = listener.accept() {
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut text = Vec::new();
+        let _ = stream.read_to_end(&mut text);
+        requests.push(String::from_utf8_lossy(&text).into_owned());
+    }
+    assert!(requests.iter().all(|request| !request.starts_with("POST")), "{requests:?}");
 }
