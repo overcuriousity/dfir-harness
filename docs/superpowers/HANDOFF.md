@@ -19,14 +19,14 @@ Written 2026-11-13 at the end of the stage-3 session (branch `claude/admiring-cl
 ## Open questions for the user (not decided)
 
 From stages 1 and 2, unchanged: (a)-(h) of the previous handoff — `MANIFEST.sha256.asc` removal is only a WARN;
-exporting an open session; (c) the session id in the `session` entry; verify not checking `v`, unique ids, first entry;
+exporting an open session; (c) the session id in the `session` entry (decided 2026-11-13: record it, see stage 4); verify not checking `v`, unique ids, first entry;
 (e) R28 built-ins with `network=true` run unasked; (f) listed hosts pass before resolving, CONNECT to any port;
 (g) below the full level harness dirs inside the working directory are reachable (warned, R40); (h) degraded
 Landlock limits the port only.
 
 New in stage 3:
-- (i) `docs/superpowers/` (plans, specs, this file) is tracked, while `.gitignore` and manifest 80 say agent working
-  files and plans stay out of the tree. Decide before the first release whether they leave it.
+- (i) Decided 2026-11-13: `docs/superpowers/` stays in the tree until the first PoC release, which is cut on a proper
+  main branch without it.
 - (j) Print mode leaves stdout empty on an error or abort (the partial text is only in the log). Ruled so that a
   script never takes a partial answer as the answer.
 - (k) A model behind a redirect now fails (redirects are never followed, so the key and body cannot leave for
@@ -59,6 +59,9 @@ New in stage 3:
 | S21 | Key or model file replaced mid-session inside a view path: every later call is refused | restart after key rotation |
 
 ## First thing in stage 4
+
+From the user (2026-11-13): record the session id in the `session` and `resume` entries (I3 format change; verify
+checks it against the directory name).
 
 From the final review's minors (`final-review.md` was a session file; the points are here):
 - A golden test pinning the bytes (SHA-256 of `body_bytes`) of a small builder-1 request in both formats: today a
