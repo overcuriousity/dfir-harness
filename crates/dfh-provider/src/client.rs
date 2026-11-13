@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{ProviderError, Result};
 use crate::retry::{self, Cause, Failure};
 use crate::sse::{SseEvent, SseParser};
-use crate::types::{Api, Message, ModelConfig, Request, StreamEvent};
+use crate::types::{Api, Message, ModelConfig, Request, StreamEvent, without_userinfo};
 use crate::{anthropic, openai};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -194,15 +194,7 @@ impl Client {
 
     /// The URL of the streaming endpoint as errors show it: without user name or password.
     fn shown_url(&self) -> String {
-        let url = self.url(self.endpoint());
-        match reqwest::Url::parse(&url) {
-            Ok(mut parsed) => {
-                let _ = parsed.set_username("");
-                let _ = parsed.set_password(None);
-                parsed.to_string()
-            }
-            Err(_) => url,
-        }
+        without_userinfo(&self.url(self.endpoint()))
     }
 
     /// The idle timeout, `None` for no limit.

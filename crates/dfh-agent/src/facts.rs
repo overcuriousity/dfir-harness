@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use dfh_provider::{Client, ModelConfig};
+use dfh_provider::{Client, ModelConfig, without_userinfo};
 use sha2::{Digest, Sha256};
 
 use crate::entries::ModelIdentity;
@@ -34,7 +34,8 @@ pub(crate) async fn host_facts() -> Result<HostFacts> {
     .map_err(AgentError::Task)?
 }
 
-/// The model's identity: its configuration, the hash of `file` when one is set, and what the server reports.
+/// The model's identity: its configuration, the hash of `file` when one is set, and what the server reports. The
+/// URL is recorded without user name and password: the log is signed and handed on, so a secret in it stays.
 pub(crate) async fn identity(model: &ModelConfig, file: Option<&Path>, client: &Client) -> Result<ModelIdentity> {
     let file_sha256 = match file {
         None => None,
@@ -52,7 +53,7 @@ pub(crate) async fn identity(model: &ModelConfig, file: Option<&Path>, client: &
     Ok(ModelIdentity {
         name: model.name.clone(),
         api: model.api,
-        base_url: model.base_url.clone(),
+        base_url: without_userinfo(&model.base_url),
         model: model.model.clone(),
         context_window: model.context_window,
         max_tokens: model.max_tokens,

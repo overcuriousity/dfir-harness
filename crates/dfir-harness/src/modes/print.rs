@@ -1,7 +1,7 @@
 //! Print mode: the final assistant text on stdout, and one sentence on stderr when the run did not end `Done`.
 
 use dfh_agent::{Event, RunOutcome};
-use dfh_provider::{Block, Message, StopReason};
+use dfh_provider::{Block, Message, StopReason, without_userinfo};
 
 use crate::commands::print;
 use crate::error::Result;
@@ -10,6 +10,7 @@ use crate::error::Result;
 pub struct Print {
     /// The configured name of the session's model.
     model: String,
+    /// Without user name and password, as the client's errors show it.
     base_url: String,
     /// The text blocks of the newest assistant message.
     text: Vec<String>,
@@ -19,7 +20,7 @@ pub struct Print {
 
 impl Print {
     pub fn new(model: &str, base_url: &str) -> Print {
-        Print { model: model.to_string(), base_url: base_url.to_string(), ..Print::default() }
+        Print { model: model.to_string(), base_url: without_userinfo(base_url), ..Print::default() }
     }
 
     pub fn observe(&mut self, event: &Event) {
@@ -129,5 +130,20 @@ mod tests {
             Some("The run ended in an error; the warning above says why.")
         );
         assert_eq!(print.sentence(RunOutcome::Aborted).as_deref(), Some("The run was aborted."));
+    }
+
+    #[test]
+    fn the_error_sentence_shows_the_base_url_without_user_name_or_password() {
+        let mut print = Print::new("local", "http://user:hunter2@127.0.0.1:8080/v1");
+        print.observe(&assistant(vec![], StopReason::Error, Some("the server answered 500: broken")));
+        assert_eq!(
+            print.sentence(RunOutcome::Error).as_deref(),
+            Some("The request to model `local` at http://127.0.0.1:8080/v1 failed: the server answered 500: broken.")
+        );
+        // The client's error names the URL as the redacted form; it is recognised as naming it.
+        let refused = "connection failed: http://127.0.0.1:8080/v1/chat/completions: refused";
+        print.observe(&assistant(vec![], StopReason::Error, Some(refused)));
+        let sentence = print.sentence(RunOutcome::Error).unwrap();
+        assert!(sentence.starts_with("The request to model `local` failed: "), "{sentence}");
     }
 }

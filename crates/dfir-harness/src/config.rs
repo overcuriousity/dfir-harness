@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use dfh_agent::{MAX_STORED_OUTPUT, Profile, RunnerConfig, SandboxSettings};
-use dfh_provider::{Api, ModelConfig};
+use dfh_provider::{Api, ModelConfig, without_userinfo};
 use dfh_sandbox::LevelRequest;
 use serde::Deserialize;
 
@@ -109,7 +109,7 @@ impl fmt::Debug for ModelSection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ModelSection")
             .field("api", &self.api)
-            .field("base_url", &self.base_url)
+            .field("base_url", &without_userinfo(&self.base_url))
             .field("name", &self.name)
             .field("context_window", &self.context_window)
             .field("max_tokens", &self.max_tokens)
@@ -117,7 +117,7 @@ impl fmt::Debug for ModelSection {
             .field("file", &self.file)
             .field("api_key_file", &self.api_key_file)
             .field("idle_timeout_s", &self.idle_timeout_s)
-            .field("proxy", &self.proxy)
+            .field("proxy", &without_userinfo(&self.proxy))
             .field("sampling", &self.sampling)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -581,6 +581,21 @@ context_window = 65536
         let c = load(d.path(), &e).unwrap();
         assert_eq!(c.models["local"].api_key.as_deref(), Some("sk-secret"));
         assert!(!format!("{c:?}").contains("sk-secret"));
+    }
+
+    #[test]
+    fn the_debug_output_of_a_model_section_shows_its_urls_without_user_name_or_password() {
+        let e = env(&[
+            ("DFIR_HARNESS__MODELS__LOCAL__BASE_URL", "http://user:hunter2@127.0.0.1:8080/v1"),
+            ("DFIR_HARNESS__MODELS__LOCAL__PROXY", "http://squid:proxypass@10.0.0.1:3128"),
+        ]);
+        let c = load(dir_with(MINIMUM).path(), &e).unwrap();
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("hunter2") && !shown.contains("proxypass"), "{shown}");
+        assert!(
+            shown.contains("\"http://127.0.0.1:8080/v1\"") && shown.contains("\"http://10.0.0.1:3128\""),
+            "{shown}"
+        );
     }
 
     #[test]

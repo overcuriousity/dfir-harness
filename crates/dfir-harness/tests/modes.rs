@@ -240,6 +240,28 @@ fn an_unreachable_model_is_one_sentence_naming_the_url_and_a_closed_sealed_sessi
 }
 
 #[test]
+fn a_password_in_the_base_url_reaches_neither_the_session_entry_nor_stderr() {
+    let failure =
+        || Reply::Raw { status: 500, headers: vec![("retry-after".into(), "0".into())], body: "broken".into() };
+    let env = Env::new(vec![failure(), failure(), failure()]);
+    let url = env.server.url();
+    let with_password = url.replacen("http://", "http://examiner:hunter2@", 1);
+    env.write_config(&format!("default_model = \"local\"\n\n{}", model_table("local", &with_password, "fake-model")));
+    let ran = env.run(&["-p", "hi"], None);
+    assert_eq!(ran.code, 1, "{}", ran.stderr);
+    assert!(!ran.stderr.contains("hunter2") && !ran.stderr.contains("examiner@"), "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr.lines().last().unwrap(),
+        format!("The request to model `local` at {url} failed: the server answered 500: broken.")
+    );
+    assert_eq!(ran.entry("session")["data"]["model"]["base_url"], url.as_str());
+    let log = std::fs::read_to_string(ran.session_dir().join("log.jsonl")).unwrap();
+    assert!(!log.contains("hunter2"), "{log}");
+    // The requests still went to the configured URL, with its user name and password.
+    assert_eq!(env.server.requests().len(), 3);
+}
+
+#[test]
 fn print_mode_exits_1_on_length() {
     let env = Env::new(vec![Reply::Sse(vec![
         chunk(json!({"role": "assistant", "content": "partial"}), None),

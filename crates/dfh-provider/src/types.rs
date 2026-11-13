@@ -97,21 +97,34 @@ pub struct ModelConfig {
 }
 
 impl fmt::Debug for ModelConfig {
-    /// The API key is never printed, only whether there is one.
+    /// The API key is never printed, only whether there is one; the URLs without user name and password.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ModelConfig")
             .field("name", &self.name)
             .field("api", &self.api)
-            .field("base_url", &self.base_url)
+            .field("base_url", &without_userinfo(&self.base_url))
             .field("model", &self.model)
             .field("context_window", &self.context_window)
             .field("max_tokens", &self.max_tokens)
             .field("images", &self.images)
             .field("api_key", &self.api_key.as_ref().map(|_| "<set>"))
             .field("idle_timeout_s", &self.idle_timeout_s)
-            .field("proxy", &self.proxy)
+            .field("proxy", &self.proxy.as_deref().map(without_userinfo))
             .field("sampling", &self.sampling)
             .finish()
+    }
+}
+
+/// `url` with the user name and password of its authority removed, everything else as given: what logs, entries
+/// and messages show of a configured URL.
+pub fn without_userinfo(url: &str) -> String {
+    let Some(scheme) = url.find("://") else { return url.to_owned() };
+    let start = scheme + 3;
+    let rest = &url[start..];
+    let authority = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..authority].rfind('@') {
+        Some(at) => format!("{}{}", &url[..start], &rest[at + 1..]),
+        None => url.to_owned(),
     }
 }
 
@@ -266,5 +279,37 @@ mod tests {
         let shown = format!("{config:?}");
         assert!(!shown.contains("sk-secret"));
         assert!(shown.contains("<set>"));
+    }
+
+    #[test]
+    fn a_url_loses_only_its_user_name_and_password() {
+        assert_eq!(without_userinfo("http://user:pw@127.0.0.1:8080/v1"), "http://127.0.0.1:8080/v1");
+        assert_eq!(without_userinfo("https://token@host"), "https://host");
+        assert_eq!(without_userinfo("http://a:b@c@host/x?y=1"), "http://host/x?y=1");
+        for kept in ["http://host", "http://host/v1/", "http://host/a@b", "http://host?u=a@b", "not a url", ""] {
+            assert_eq!(without_userinfo(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_model_configs_debug_output_shows_its_urls_without_user_name_or_password() {
+        let config = ModelConfig {
+            name: "m".into(),
+            api: Api::Openai,
+            base_url: "http://user:hunter2@127.0.0.1:8080/v1".into(),
+            model: "q".into(),
+            context_window: 1,
+            max_tokens: 1,
+            images: false,
+            api_key: None,
+            idle_timeout_s: 1,
+            proxy: Some("http://squid:proxypass@10.0.0.1:3128".into()),
+            sampling: serde_json::Map::new(),
+        };
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("hunter2") && !shown.contains("proxypass"), "{shown}");
+        assert!(!shown.contains("user") && !shown.contains("squid"), "{shown}");
+        assert!(shown.contains("\"http://127.0.0.1:8080/v1\""), "{shown}");
+        assert!(shown.contains("\"http://10.0.0.1:3128\""), "{shown}");
     }
 }

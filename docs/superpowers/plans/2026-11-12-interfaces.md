@@ -289,6 +289,8 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
   `verify`'s rebuilder rebuild request bodies from the entries alone (D17, I7), and a `BlobRef` would make them read
   blobs. Cost: a log line of up to ~6.7 MB per image.
 - `ModelIdentity`: `{"name","api","base_url","model","context_window","max_tokens","images":bool,"sampling":{…},"file_sha256","verified":bool,"server":{…}|null}`.
+  `base_url` is recorded without user name and password (`dfh_provider::without_userinfo`): the log is signed and
+  exported, so a secret in it could not be taken out again. The client still sends to the configured URL.
 - `model_request.model` is the configured name of the model (`ModelConfig.name`); its identity is in the newest
   `session`, `resume` or `model_change` entry on the branch.
 
@@ -488,6 +490,9 @@ pub fn validate(schema: &serde_json::Value, arguments: serde_json::Value)
     -> std::result::Result<serde_json::Value, String>;               // coerced arguments, or one sentence;
                                                                      // a named argument that is null is absent
 pub fn estimate_tokens(text_chars: usize, images: usize) -> u64;     // chars / 3.5 rounded up + 1200 per image
+pub fn without_userinfo(url: &str) -> String;                        // user name and password removed, the rest as
+                                                                     // given; `ModelConfig`'s Debug shows `base_url`
+                                                                     // and `proxy` so, and never the API key
 
 #[cfg(feature = "testkit")]
 pub mod testkit { pub struct FakeServer; /* I5 testkit below */ }
@@ -816,7 +821,8 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
   `Warning` event. Print mode writes the text blocks of the last assistant `MessageEnd`, joined by newlines, plus a
   newline, for `Done` and `Length` (stdout stays empty for `Error` and `Aborted`); for any outcome but `Done` one
   sentence on stderr, whatever became of the stdout write, and exit 1 (`Error`: "The request to model `<name>` at
-  <base_url> failed: <error>.", without " at <base_url>" when the error text names the URL already). SIGINT or SIGTERM:
+  <base_url> failed: <error>.", without " at <base_url>" when the error text names the URL already; the URL without
+  user name and password). SIGINT or SIGTERM:
   `shutdown` (close and seal), exit 130; a signal that arrives during `Agent::start` is seen before the prompt is sent,
   so the session gets none. Any signal while `shutdown` is closing exits 130 at once with "A signal arrived while the
   session <dir> was closing, so it is not closed; the next attach recovers it." A closed stdout in JSON mode shuts the
