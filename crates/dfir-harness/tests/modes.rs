@@ -225,10 +225,15 @@ fn an_unreachable_model_is_one_sentence_naming_the_url_and_a_closed_sealed_sessi
     let ran = env.run(&["-p", "hi"], None);
     assert_eq!(ran.code, 1, "{}", ran.stderr);
     assert_eq!(ran.stdout, "");
+    // The session and sandbox lines, below the full level a warning (R40), and last the one sentence.
     let lines: Vec<&str> = ran.stderr.lines().collect();
-    assert_eq!(lines.len(), 3, "{}", ran.stderr);
-    let sentence = lines[2];
+    let (sentence, before) = lines.split_last().unwrap();
     assert!(sentence.starts_with("The request to model `local` failed: ") && sentence.ends_with('.'), "{sentence}");
+    assert!(
+        before.iter().all(|line| ["session: ", "sandbox: ", "warning: "].iter().any(|start| line.starts_with(start))),
+        "{}",
+        ran.stderr
+    );
     assert_eq!(sentence.matches(&url).count(), 1, "{sentence}");
     assert_eq!(ran.entries().last().unwrap()["type"], "close");
     assert!(sealed_to_the_end(&ran.session_dir()), "{:?}", seals(&ran.session_dir()));

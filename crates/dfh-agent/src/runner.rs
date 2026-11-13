@@ -525,14 +525,21 @@ impl ToolRunner {
                     );
                     NotRun::Refused("not_found", message)
                 })?;
+                // The cancel first: the hash stops because of it, so once both are ready the call is aborted (F4).
                 let hashed = tokio::select! {
-                    hashed = hash_file(&resolved.host, cancel) => hashed,
+                    biased;
                     () = cancel.cancelled() => return Err(NotRun::Aborted),
+                    hashed = hash_file(&resolved.host, cancel) => hashed,
                 };
-                let sha256 = hashed.map_err(|error| {
-                    let message = format!("The program {} could not be read: {error}.", resolved.path.display());
-                    NotRun::Refused("not_found", message)
-                })?;
+                let sha256 = match hashed {
+                    Ok(Some(sha256)) => sha256,
+                    // Cancelled after the select looked at the token, before it looked at the hash.
+                    Ok(None) => return Err(NotRun::Aborted),
+                    Err(error) => {
+                        let message = format!("The program {} could not be read: {error}.", resolved.path.display());
+                        return Err(NotRun::Refused("not_found", message));
+                    }
+                };
                 let (program, in_tools_dir) = (resolved.path, resolved.in_tools_dir);
                 entry.program = Some(ProgramEntry { path: program.to_string_lossy().into_owned(), sha256 });
                 let request = PolicyRequest::Exec { name: &name, resolved: &program, in_tools_dir, network };
@@ -1383,8 +1390,9 @@ async fn run_probe(exe: &Path, view: &FsView) -> Result<Applied> {
     }
 }
 
-/// Stops reading once `cancel` fires, so that an aborted call leaves no hashing behind.
-async fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<String> {
+/// The SHA-256 of the file, or `None` when `cancel` fired: it stops reading then, so that an aborted call leaves no
+/// hashing behind. A stop for the cancel is never an error, so that it cannot read as one.
+async fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<Option<String>> {
     let (path, cancel) = (path.to_path_buf(), cancel.clone());
     tokio::task::spawn_blocking(move || {
         let mut file = fs::File::open(path)?;
@@ -1392,11 +1400,15 @@ async fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<String
         let mut buf = vec![0u8; CHUNK];
         loop {
             if cancel.is_cancelled() {
-                return Err(io::Error::from(io::ErrorKind::Interrupted));
+                return Ok(None);
             }
-            let n = io::Read::read(&mut file, &mut buf)?;
+            let n = match io::Read::read(&mut file, &mut buf) {
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             if n == 0 {
-                return Ok(hex::encode(hasher.finalize()));
+                return Ok(Some(hex::encode(hasher.finalize())));
             }
             hasher.update(&buf[..n]);
         }

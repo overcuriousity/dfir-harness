@@ -1025,28 +1025,68 @@ async fn a_program_outside_every_executable_mount_is_an_error_result_and_is_neve
     }
 }
 
+/// Whether a descriptor of this process has `path` open.
+fn open_in_this_process(path: &Path) -> bool {
+    let path = path.canonicalize().unwrap();
+    fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path))
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_while_the_program_is_hashed_aborts_the_call() {
     let approver = Arc::new(Pending::default());
     let case = case(approver.clone()).await;
     let big = case.base.join("tools/big");
-    fs::File::create(&big).unwrap().set_len(1 << 30).unwrap();
+    // Sparse, and far too large to be hashed before the cancel.
+    fs::File::create(&big).unwrap().set_len(1 << 36).unwrap();
     fs::set_permissions(&big, fs::Permissions::from_mode(0o755)).unwrap();
     let cancel = CancellationToken::new();
-    let later = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        later.cancel();
-    });
     let started = Instant::now();
     let mut sink = |_: &[u8]| {};
-    let outcome = case.runner.run(exec(&["big"]), None, &cancel, &mut sink).await.unwrap();
+    let run = case.runner.run(exec(&["big"]), None, &cancel, &mut sink);
+    // Both futures run in this task, so the runner is not polled while the canceller blocks.
+    let canceller = async {
+        while !open_in_this_process(&big) {
+            assert!(started.elapsed() < Duration::from_secs(2), "the program was not opened for its hash");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        cancel.cancel();
+        // Without yielding, until the hash thread has stopped and closed the file, and a little after: the runner
+        // then finds the cancel and the stopped hash both ready.
+        while open_in_this_process(&big) {
+            assert!(started.elapsed() < Duration::from_secs(2), "the hash did not stop on the cancel");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let (outcome, ()) = tokio::join!(run, canceller);
+    let outcome = outcome.unwrap();
     assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     assert_eq!(outcome.text, "[t1 aborted]");
     assert!(approver.senders.lock().unwrap().is_empty(), "no question for a call that was aborted");
     let call = case.only(EntryType::ToolCall);
     assert_eq!((call["policy"]["outcome"].as_str(), call["program"].clone()), (Some("deny"), Value::Null));
     assert_eq!(case.only(EntryType::ToolResult)["text"], "[t1 aborted]");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_cannot_be_read_with_no_cancel_is_an_error_and_not_an_abort() {
+    const NAME: &str = "a_program_that_cannot_be_read_with_no_cancel_is_an_error_and_not_an_abort";
+    let case = case(Arc::new(DenyAll)).await;
+    let locked = case.base.join("tools/locked");
+    fs::write(&locked, "#!/bin/sh\n").unwrap();
+    // Executable but not readable, unless the test runs as root (checked below).
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o111)).unwrap();
+    if fs::File::open(&locked).is_ok() {
+        return dfh_session::testkit::skip(NAME, "root, whose reads the permission bits do not stop");
+    }
+    let outcome = case.run(exec(&["locked"])).await;
+    let expected = format!("[t1 error]\nThe program {} could not be read: ", locked.display());
+    assert!(outcome.text.starts_with(&expected), "{}", outcome.text);
+    assert!(!outcome.text.contains("interrupted"), "{}", outcome.text);
+    assert_eq!(case.only(EntryType::ToolCall)["policy"]["by"], "not_found");
 }
 
 #[tokio::test(flavor = "multi_thread")]
