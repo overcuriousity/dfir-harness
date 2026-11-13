@@ -107,7 +107,7 @@ async fn a_changed_input_is_named_at_close() {
     assert_eq!((&close["files"], &close["bytes"]), (&json!(2), &json!(6)));
     let warned = warnings(&events);
     assert_eq!(warned.len(), 1, "{warned:?}");
-    assert!(warned[0].contains('1'), "{}", warned[0]);
+    assert_eq!(warned[0], "1 path under the read-only inputs changed since the session began.");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -125,7 +125,7 @@ async fn added_and_removed_inputs_are_named_in_listing_order_and_at_most_twenty(
     let mut expected = vec![format!("{ro}/a")];
     expected.extend((0..19).map(|n| format!("{ro}/new{n:02}")));
     assert_eq!(changed, expected);
-    assert!(warnings(&events)[0].contains("26"), "{:?}", warnings(&events));
+    assert_eq!(warnings(&events), ["26 paths under the read-only inputs changed since the session began."]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -178,4 +178,33 @@ async fn a_hash_that_fails_warns_and_writes_no_entry() {
     let warned = warnings(&events);
     assert_eq!(warned.len(), 1, "{warned:?}");
     assert!(warned[0].contains("could not be hashed"), "{}", warned[0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_hash_at_close_with_the_sandbox_off_does_not_repeat_the_only_detection_warning() {
+    let (mut rig, ro) = rig(true, LevelRequest::Off).await;
+    let moved = ro.with_file_name("evidence-moved");
+    fs::rename(&ro, &moved).unwrap();
+    fs::create_dir(&ro).unwrap();
+    let warned = warnings(&shut_down(&mut rig).await);
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    assert!(warned[0].contains("only way"), "{}", warned[0]);
+    assert!(warned[1].contains("could not be hashed"), "{}", warned[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_entries_are_counted_in_a_warning() {
+    let (mut rig, ro) = rig(true, LevelRequest::Auto).await;
+    // A directory with mode 000 is unreadable, unless the test runs as root (checked below).
+    let locked = ro.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let events = shut_down(&mut rig).await;
+    let readable = fs::read_dir(&locked).is_ok();
+    fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    if readable {
+        // Running as root: the permission is not enforced, so there is nothing to count.
+        return;
+    }
+    assert!(warnings(&events).iter().any(|w| w.starts_with("1 entry under the read-only inputs could not be read")));
 }

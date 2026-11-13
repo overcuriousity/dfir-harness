@@ -196,7 +196,16 @@ impl Agent {
             let warn = |message: String| {
                 let _ = events.send(Event::Warning { message });
             };
-            inputs::at_start(&runner, &session, &warn).await
+            match inputs::at_start(&runner, &session, &warn).await {
+                Ok(listing) => listing,
+                Err(error) => {
+                    // A log that cannot be written ends the start, with the session closed and sealed.
+                    if let Err(close) = close_session(&session, &dir, &seal).await {
+                        tracing::warn!(error = %close, "the session could not be closed after a failed start");
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };
@@ -655,13 +664,16 @@ impl Core {
     /// Appends `close` and seals over it (spec 8.3: on close in either seal mode). A failed append still gets a
     /// seal over what is there; the first error is returned.
     async fn close(&self) -> Result<()> {
-        if self.hash_inputs {
+        // A failed `inputs` entry does not keep `close` from being written; its error is reported with the rest.
+        let hashed = if self.hash_inputs {
             let warn = |message: String| self.emit(Event::Warning { message });
-            inputs::at_close(&self.runner, &self.session, self.inputs_start.as_deref(), &warn).await;
-        }
+            inputs::at_close(&self.runner, &self.session, self.inputs_start.as_deref(), &warn).await
+        } else {
+            Ok(())
+        };
         let closed = append(&self.session, EntryType::Close, &serde_json::json!({})).await;
         let sealed = self.seal(SealReason::Close).await;
-        closed.and(sealed).map(drop)
+        hashed.and(closed).and(sealed).map(drop)
     }
 
     /// Reads the session; called on a blocking thread, since an append may hold the lock while it syncs.

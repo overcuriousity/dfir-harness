@@ -148,6 +148,10 @@ pub struct InputsHashed {
     pub bytes: u64,
     /// One line per entry (I4); empty with no `--ro` paths.
     pub listing: Vec<u8>,
+    /// Entries that could not be read (`error` lines of the listing).
+    pub errors: u64,
+    /// D11: (expected, applied) summaries when the layers the worker applied differ from the expected ones.
+    pub sandbox_change: Option<(String, String)>,
 }
 
 pub struct ToolRunner {
@@ -373,7 +377,7 @@ impl ToolRunner {
     /// does. With no `--ro` paths it starts no worker.
     pub async fn hash_inputs(&self, cancel: &CancellationToken) -> Result<InputsHashed> {
         if self.view.ro_paths.is_empty() {
-            return Ok(InputsHashed { files: 0, bytes: 0, listing: Vec::new() });
+            return Ok(InputsHashed { files: 0, bytes: 0, listing: Vec::new(), errors: 0, sandbox_change: None });
         }
         let fail = |reason: String| Err(AgentError::HashInputs(reason));
         if let Some(message) = self.guarded.iter().find_map(Guarded::changed) {
@@ -382,6 +386,9 @@ impl ToolRunner {
         let settings = &self.config.sandbox;
         let limits = self.default_limits(settings.max_timeout_s.max(1));
         let group = self.call_group("inputs", &limits);
+        let grouped = group.is_some();
+        let mut expected = self.expected.clone();
+        expected.cgroup = self.delegation.is_some();
         let limits = Limits {
             memory_mb: limits.memory_mb,
             pids: limits.pids,
@@ -421,10 +428,11 @@ impl ToolRunner {
         if let (None, Some(error)) = (report.exit, &report.error) {
             return fail(error.trim_end_matches('.').to_owned());
         }
+        let sandbox_change = layer_change(&expected, report.applied, self.delegation.is_some(), grouped);
         let answer = sink.answer.unwrap_or_default();
         match serde_json::from_slice::<BuiltinResult>(answer.trim_ascii()) {
-            Ok(BuiltinResult::Hashed { files, bytes, listing, .. }) => {
-                Ok(InputsHashed { files, bytes, listing: listing.into_bytes() })
+            Ok(BuiltinResult::Hashed { files, bytes, errors, listing }) => {
+                Ok(InputsHashed { files, bytes, listing: listing.into_bytes(), errors, sandbox_change })
             }
             Ok(BuiltinResult::Error { message }) => fail(message.trim_end_matches('.').to_owned()),
             _ => fail("the sandbox worker gave no answer that could be read".into()),
@@ -784,9 +792,8 @@ impl ToolRunner {
                     builtin_text(&mut finished, id, answer.as_deref().unwrap_or_default(), &request.tool);
                 }
                 let mut applied = report.applied;
+                finished.change = layer_change(&run.expected, applied.clone(), self.delegation.is_some(), grouped);
                 note_missing_group(&mut applied, self.delegation.is_some(), grouped);
-                let differs = !same_layers(&run.expected, &applied);
-                finished.change = differs.then(|| (run.expected.summary(), applied.summary()));
                 finished.applied = Some(applied);
             }
         }
@@ -1265,6 +1272,13 @@ fn builtin_text(finished: &mut Finished, id: &str, answer: &[u8], tool: &ToolReq
     finished.text = format!("[{id} {}]\n{body}", if ok { "ok" } else { "error" });
 }
 
+/// D11: the summaries of the expected layers and of those a call applied (after `note_missing_group`), when they
+/// differ.
+fn layer_change(expected: &Applied, mut applied: Applied, delegated: bool, grouped: bool) -> Option<(String, String)> {
+    note_missing_group(&mut applied, delegated, grouped);
+    (!same_layers(expected, &applied)).then(|| (expected.summary(), applied.summary()))
+}
+
 /// The layers of two reports, without what depends on the call (`net`, the phrases of `missing`).
 fn same_layers(a: &Applied, b: &Applied) -> bool {
     let layers = |x: &Applied| {
@@ -1606,6 +1620,16 @@ fn line(body: &mut String, text: &str) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layer_change_names_both_summaries_only_when_the_layers_differ() {
+        let full = Applied { level: "full".into(), userns: true, ..Applied::default() };
+        assert_eq!(layer_change(&full, full.clone(), false, false), None);
+        let less = Applied { level: "degraded".into(), userns: false, ..full.clone() };
+        let (expected, applied) = layer_change(&full, less, false, false).unwrap();
+        assert_eq!(expected, "full");
+        assert!(applied.starts_with("degraded"), "{applied}");
+    }
 
     #[test]
     fn a_delegated_call_without_a_group_names_the_missing_cgroup_limits_once() {

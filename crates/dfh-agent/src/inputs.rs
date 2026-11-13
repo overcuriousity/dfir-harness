@@ -28,18 +28,21 @@ struct InputsEntry {
 }
 
 /// Hashes the inputs and writes the `start` entry; returns the listing for the comparison at close, or `None` when
-/// the hash failed (a warning says why). `warn` is called after the entry, if any, is durable.
+/// the hash failed (a warning says why). `warn` is called after the entry, if any, is durable. A log that cannot
+/// be written is an error.
 pub(crate) async fn at_start(
     runner: &ToolRunner,
     session: &SharedSession,
     warn: &(dyn Fn(String) + Sync),
-) -> Option<Vec<u8>> {
-    let listing = record("start", runner, session, None, warn).await;
+) -> Result<Option<Vec<u8>>> {
+    let listing = record("start", runner, session, None, warn).await?;
     if listing.is_some() && runner.expected().level == "off" {
-        warn("The sandbox is off, so hashing the inputs is the only way to detect that they changed.".into());
+        warn(OFF.into());
     }
-    listing
+    Ok(listing)
 }
+
+const OFF: &str = "The sandbox is off, so hashing the inputs is the only way to detect that they changed.";
 
 /// Hashes the inputs again and writes the `close` entry, comparing with the listing of the start.
 pub(crate) async fn at_close(
@@ -47,8 +50,8 @@ pub(crate) async fn at_close(
     session: &SharedSession,
     start: Option<&[u8]>,
     warn: &(dyn Fn(String) + Sync),
-) {
-    record("close", runner, session, start, warn).await;
+) -> Result<()> {
+    record("close", runner, session, start, warn).await.map(drop)
 }
 
 async fn record(
@@ -57,13 +60,13 @@ async fn record(
     session: &SharedSession,
     start: Option<&[u8]>,
     warn: &(dyn Fn(String) + Sync),
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     // Not cancellable: a close must not leave the session unhashed because the last run was aborted.
     let hashed = match runner.hash_inputs(&CancellationToken::new()).await {
         Ok(hashed) => hashed,
         Err(error) => {
             warn(format!("{error} No `inputs` entry was written for the {phase}."));
-            return None;
+            return Ok(None);
         }
     };
     let (matches, changed) = match start {
@@ -73,22 +76,32 @@ async fn record(
         }
         None => (None, Vec::new()),
     };
-    let InputsHashed { files, bytes, listing } = hashed;
+    let InputsHashed { files, bytes, listing, errors, sandbox_change } = hashed;
     let total = changed.len();
     let entry_changed = changed.into_iter().take(CHANGED_MAX).collect();
-    match write(session, phase, &listing, files, bytes, matches, entry_changed).await {
-        Ok(()) => {
-            if matches == Some(false) {
-                let noun = if total == 1 { "path" } else { "paths" };
-                warn(format!("{total} {noun} under the read-only inputs changed since the session began."));
-            }
-            Some(listing)
-        }
-        Err(error) => {
-            warn(error.to_string());
-            None
-        }
+    write(session, phase, &listing, files, bytes, matches, entry_changed).await?;
+    if let Some((expected, applied)) = sandbox_change {
+        warn(format!(
+            "The hash of the inputs ran with the sandbox {applied}, not {expected} as the startup probe found."
+        ));
     }
+    if errors > 0 {
+        warn(unreadable(errors, phase));
+    }
+    if matches == Some(false) {
+        warn(changed_message(total));
+    }
+    Ok(Some(listing))
+}
+
+fn unreadable(errors: u64, phase: &str) -> String {
+    let noun = if errors == 1 { "entry" } else { "entries" };
+    format!("{errors} {noun} under the read-only inputs could not be read at the {phase}; the listing names them.")
+}
+
+fn changed_message(total: usize) -> String {
+    let noun = if total == 1 { "path" } else { "paths" };
+    format!("{total} {noun} under the read-only inputs changed since the session began.")
 }
 
 async fn write(
@@ -178,10 +191,31 @@ fn entries(listing: &[u8]) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     fn changed(start: &str, close: &str) -> Vec<String> {
         changed_paths(start.as_bytes(), close.as_bytes())
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_cannot_be_stored_is_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let session = dfh_session::Session::create(root.path(), root.path(), serde_json::json!({})).unwrap();
+        std::fs::remove_dir_all(session.blobs_dir()).unwrap();
+        let session: SharedSession = std::sync::Arc::new(std::sync::Mutex::new(session));
+        let stored = write(&session, "start", b"", 0, 0, None, vec![]).await;
+        assert!(matches!(stored, Err(AgentError::Session(_))), "{stored:?}");
+    }
+
+    #[test]
+    fn the_warnings_count_what_they_name() {
+        assert_eq!(changed_message(1), "1 path under the read-only inputs changed since the session began.");
+        assert_eq!(changed_message(26), "26 paths under the read-only inputs changed since the session began.");
+        assert_eq!(
+            unreadable(2, "close"),
+            "2 entries under the read-only inputs could not be read at the close; the listing names them."
+        );
     }
 
     #[test]
