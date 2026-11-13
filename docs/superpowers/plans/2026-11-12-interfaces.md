@@ -808,8 +808,9 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
   subcommand, or run flags before one other than `run-tool`, is a usage error (exit 2); a word that is not a
   subcommand stays the prompt.
 - Every command writes stdout through one helper (`commands::print`): a closed pipe (`verify … | head -1`) ends
-  the command quietly, with exit 0 for `verify`, `export` and `seal` and run-tool's own code; any other write
-  error is one sentence on stderr, exit 1.
+  the command quietly, with exit 0 for `export` and `seal`, the verification's own code for `verify` (1 on a
+  failure: the exit code is the verdict, whoever reads the report) and run-tool's own code; any other write error is
+  one sentence on stderr, exit 1.
 - `verify SESSION [--verbose] [--seal-dir DIR | --no-seal-dir]`: the seal copies are checked in `DIR`, else in
   `log.seal_dir`; `--no-seal-dir` skips the copy check (a colleague's session). `export` prints
   `ExportOutcome.warnings` on stderr. `seal --sign-unsigned` with nothing to sign prints `No unsigned seals.`.

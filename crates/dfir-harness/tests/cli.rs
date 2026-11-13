@@ -304,18 +304,28 @@ fn an_option_of_the_agent_before_a_subcommand_it_does_not_apply_to_is_a_usage_er
 }
 
 #[test]
-fn verify_into_a_closed_pipe_exits_quietly() {
+fn verify_into_a_closed_pipe_exits_quietly_with_its_verdict() {
     let Some(env) = Env::new(false) else { return };
-    let (id, _) = env.session(6);
-    for args in [&["verify", &id][..], &["seal", &id]] {
-        // A pipe whose reader is gone before the first write, as with `| head -c1` that has its byte.
+    let (id, dir) = env.session(6);
+    // A pipe whose reader is gone before the first write, as with `| head -c1` that has its byte.
+    let closed = |args: &[&str]| {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let output = env.command(args).stdout(writer).stderr(Stdio::piped()).output().unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
-        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+        (output.status.code(), stderr)
+    };
+    for args in [&["verify", &id][..], &["seal", &id]] {
+        let (code, stderr) = closed(args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
     }
+    // The exit code of `verify` is its verdict, whoever reads its report.
+    rewrite_log(&dir, "question 1", "question X");
+    assert_eq!(env.run(&["verify", &id]).code, 1);
+    let (code, stderr) = closed(&["verify", &id]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(stderr, "");
 }
 
 /// A signed export of a sealed six-entry session, in `<work>/evidence-out`.

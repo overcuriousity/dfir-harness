@@ -25,8 +25,7 @@ pub fn run(context: &Context, session: &str, verbose: bool, seal_dir: SealDir) -
     };
     let options = VerifyOptions { gpg: gpg.as_ref(), seal_dir: seal_dir.as_deref(), rebuilder: Some(&Rebuilder) };
     let report = verify(&dir, &options)?;
-    if !print(&report.render(verbose))? {
-        return Ok(0);
-    }
+    // A closed pipe cuts only the report: the exit code is the verdict, for `| head` under `pipefail` as well.
+    print(&report.render(verbose))?;
     Ok(report.exit_code())
 }
