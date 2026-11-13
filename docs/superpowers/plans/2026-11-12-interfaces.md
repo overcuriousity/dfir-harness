@@ -283,6 +283,9 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
   `not_found`, `view_changed` (an input, masked path or a directory above one changed since the start; I6).
   The tool runner itself writes `invalid` (arguments that fail the call's own checks) and `not_found`; `unknown_tool`,
   `length` and `invalid` (a call id answered twice in one message) come from the agent's `reject` calls (stage 3).
+- `net.by`: the `policy.by` value that decided the connection, or one of three the proxy writes itself: `invalid`
+  (a request it cannot read), `not_found` (the host name does not resolve) and `withdrawn` (the call ended before
+  the connection was decided).
 - `session`: `model`, `system_prompt` and `builder` are `null` exactly when the session has no model (`run-tool`):
   there are no requests to rebuild. `verify` reads `builder` only from `model_request` entries.
 - `tool_result.image.data` is inline base64 on purpose, though the blob holds the same bytes: `build_request` and

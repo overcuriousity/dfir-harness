@@ -1063,7 +1063,8 @@ async fn cancelling_while_the_program_is_hashed_aborts_the_call() {
     };
     let (outcome, ()) = tokio::join!(run, canceller);
     let outcome = outcome.unwrap();
-    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    // Far below the time a 64 GiB hash takes, and loose enough for a loaded CI runner.
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     assert_eq!(outcome.text, "[t1 aborted]");
     assert!(approver.senders.lock().unwrap().is_empty(), "no question for a call that was aborted");
     let call = case.only(EntryType::ToolCall);
