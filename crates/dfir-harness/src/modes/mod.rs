@@ -130,9 +130,25 @@ async fn drive(config: AgentConfig, launch: Launch) -> Result<i32> {
     };
     let json = launch.json;
     let source = SessionSource::New { sessions_root: launch.sessions_root };
-    let (handle, mut events) = Agent::start(config, source).await?;
+    if config.hash_inputs && !config.runner.ro_paths.is_empty() {
+        // The start hash can take as long as `max_timeout_s`: without this line the tool would look hung.
+        eprintln!("inputs: hashing the read-only inputs");
+    }
+    let cancel = config.cancel_start.clone();
+    let start = Agent::start(config, source);
+    tokio::pin!(start);
+    // A signal during the start cancels its hash; the start then ends soon, and the session is closed below.
+    let (started, signalled) = tokio::select! {
+        biased;
+        started = &mut start => (started, false),
+        () = signals.any() => {
+            cancel.cancel();
+            (start.await, true)
+        }
+    };
+    let (handle, mut events) = started?;
     let mut output = Output { json, stdout_open: true, ended: false, print, session_dir: None };
-    let ended = converse(&handle, &mut events, launch.prompt, &mut output, &mut signals, reach).await;
+    let ended = converse(&handle, &mut events, launch.prompt, &mut output, &mut signals, reach, signalled).await;
     let mut code = match &ended {
         Ok(Ending::Run(RunOutcome::Done)) => 0,
         Ok(Ending::Signalled) => SIGNALLED,
@@ -182,7 +198,8 @@ struct Reach {
     ro_paths: Vec<PathBuf>,
 }
 
-/// Shows the session, sends the prompt and shows the events until the run ends.
+/// Shows the session, sends the prompt and shows the events until the run ends. `signalled`: a signal arrived
+/// during the start.
 async fn converse(
     handle: &AgentHandle,
     events: &mut UnboundedReceiver<Event>,
@@ -190,6 +207,7 @@ async fn converse(
     output: &mut Output,
     signals: &mut Signals,
     reach: Reach,
+    signalled: bool,
 ) -> Result<Ending> {
     let state = handle.state().await?;
     eprintln!("session: {}", state.session_dir.display());
@@ -200,7 +218,7 @@ async fn converse(
     }
     output.session_dir = Some(state.session_dir.clone());
     // A signal during the start: the session exists, but it gets no prompt.
-    if signals.arrived().await {
+    if signalled || signals.arrived().await {
         return Ok(Ending::Signalled);
     }
     if output.json && !json::header(&state)? {

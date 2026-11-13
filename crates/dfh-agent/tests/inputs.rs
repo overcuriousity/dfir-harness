@@ -189,6 +189,29 @@ async fn a_hash_that_fails_writes_an_entry_that_says_why_and_warns() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_start_hash_is_recorded_as_cancelled_and_the_close_is_not_hashed() {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let mut rig = Rig::with(vec![], |config, base| {
+        let dir = base.join("evidence");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a"), "hello").unwrap();
+        config.runner.ro_paths = vec![dir];
+        config.hash_inputs = true;
+        config.cancel_start = cancel.clone();
+    })
+    .await;
+    let start = &inputs(&rig)[0];
+    assert_eq!((&start["phase"], &start["listing"], &start["files"]), (&json!("start"), &Value::Null, &Value::Null));
+    let error = start["error"].as_str().unwrap();
+    assert!(error.contains("cancelled"), "{error}");
+    let warned = warnings(&shut_down(&mut rig).await);
+    assert_eq!(warned, [error]);
+    // A cancel asks for the session to end: the close is not hashed for an hour as well.
+    assert_eq!(types(&rig.entries()), ["session", "inputs", "close"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_hash_at_close_with_the_sandbox_off_does_not_repeat_the_only_detection_warning() {
     let (mut rig, ro) = rig(true, LevelRequest::Off).await;
     let moved = ro.with_file_name("evidence-moved");

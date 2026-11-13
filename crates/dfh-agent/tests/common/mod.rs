@@ -101,6 +101,7 @@ pub fn agent_config(dirs: &Dirs, url: &str) -> AgentConfig {
         gpg_key: None,
         seal_dir: None,
         hash_inputs: false,
+        cancel_start: tokio_util::sync::CancellationToken::new(),
         interactive_approvals: false,
         harness_version: "0.0.0-test".into(),
     }

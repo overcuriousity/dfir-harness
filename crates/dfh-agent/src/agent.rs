@@ -47,6 +47,9 @@ pub struct AgentConfig {
     pub gpg_key: Option<String>,
     pub seal_dir: Option<PathBuf>,
     pub hash_inputs: bool,
+    /// Cancels the hash of the inputs at the start: its `inputs` entry then records the cancel, and the close is not
+    /// hashed. Nothing else of the start looks at it.
+    pub cancel_start: CancellationToken,
     /// Ask through `ApprovalRequest` events and `AgentHandle::answer`; otherwise every question is denied.
     pub interactive_approvals: bool,
     pub harness_version: String,
@@ -106,6 +109,7 @@ impl Agent {
             gpg_key,
             seal_dir,
             hash_inputs,
+            cancel_start,
             interactive_approvals,
             harness_version,
         } = config;
@@ -199,7 +203,7 @@ impl Agent {
             let warn = |message: String| {
                 let _ = events.send(Event::Warning { message });
             };
-            match inputs::at_start(&runner, &session, &warn).await {
+            match inputs::at_start(&runner, &session, &cancel_start, &warn).await {
                 Ok(listing) => listing,
                 Err(error) => {
                     // A log that cannot be written ends the start, with the session closed and sealed.
@@ -226,7 +230,8 @@ impl Agent {
             current_call,
             seal,
             last_seal: Mutex::new(last_seal),
-            hash_inputs,
+            // A cancelled start asks for the session to end, not for a second hash of the same size.
+            hash_inputs: hash_inputs && !(inputs_start.is_none() && cancel_start.is_cancelled()),
             inputs_start,
         });
         let (commands, inbox) = unbounded_channel();

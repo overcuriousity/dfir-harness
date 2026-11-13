@@ -36,9 +36,10 @@ struct InputsEntry {
 pub(crate) async fn at_start(
     runner: &ToolRunner,
     session: &SharedSession,
+    cancel: &CancellationToken,
     warn: &(dyn Fn(String) + Sync),
 ) -> Result<Option<Vec<u8>>> {
-    let listing = record("start", runner, session, None, warn).await?;
+    let listing = record("start", runner, session, None, cancel, warn).await?;
     // Whether or not the hash worked: without a sandbox nothing else detects a change.
     if let Some(message) = only_detection(&runner.expected().level) {
         warn(message.into());
@@ -58,7 +59,8 @@ pub(crate) async fn at_close(
     start: Option<&[u8]>,
     warn: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
-    record("close", runner, session, start, warn).await.map(drop)
+    // Not cancellable: a close must not leave the session unhashed because the last run was aborted.
+    record("close", runner, session, start, &CancellationToken::new(), warn).await.map(drop)
 }
 
 async fn record(
@@ -66,10 +68,10 @@ async fn record(
     runner: &ToolRunner,
     session: &SharedSession,
     start: Option<&[u8]>,
+    cancel: &CancellationToken,
     warn: &(dyn Fn(String) + Sync),
 ) -> Result<Option<Vec<u8>>> {
-    // Not cancellable: a close must not leave the session unhashed because the last run was aborted.
-    let hashed = match runner.hash_inputs(&CancellationToken::new()).await {
+    let hashed = match runner.hash_inputs(cancel).await {
         Ok(hashed) => hashed,
         Err(error) => {
             // Without the entry the log could not tell a hash that failed from one that was never asked for.
@@ -251,8 +253,7 @@ mod tests {
 
     #[test]
     fn only_a_session_without_a_sandbox_is_told_that_hashing_is_the_only_detection() {
-        // `at_start` asks this whether or not its hash worked (a failing start hash cannot be induced through
-        // the test rig, which starts the agent itself).
+        // `at_start` asks this whether or not its hash worked.
         assert!(only_detection("off").is_some());
         assert!(only_detection("full").is_none());
         assert!(only_detection("degraded").is_none());

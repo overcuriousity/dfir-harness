@@ -694,6 +694,7 @@ pub struct Rebuilder;                                                // impl dfh
 pub struct AgentConfig { pub runner: RunnerConfig, pub models: BTreeMap<String, ModelConfig>, pub model: String,
     pub model_files: BTreeMap<String, PathBuf>, pub context_file: Option<String>, pub seal_on_idle: bool,
     pub gpg_key: Option<String>, pub seal_dir: Option<PathBuf>, pub hash_inputs: bool,
+    pub cancel_start: CancellationToken,                             // cancels the start hash only
     pub interactive_approvals: bool, pub harness_version: String }
 
 pub struct Agent;
@@ -773,7 +774,9 @@ pub enum Event {
   (I3), also when the hash did not complete. `Warning` events, after the entry: a hash that did not complete (its
   `error`), entries that could not be read, mount points below an input that were not entered ("N mount points
   under the read-only inputs were not entered at the <phase>, so nothing below them is hashed; pass each as its own
-  --ro path."), a listing that changed since the start, and a sandbox other than the probe's.
+  --ro path."), a listing that changed since the start, and a sandbox other than the probe's. `cancel_start`
+  cancels the start hash (the worker is killed): its entry's `error` is "The read-only inputs could not be hashed:
+  it was cancelled.", `start` still returns the agent, and the close is not hashed.
 
 ## I8. Binary
 
@@ -831,8 +834,10 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
   sentence on stderr, whatever became of the stdout write, and exit 1 (`Error`: "The request to model `<name>` at
   <base_url> failed: <error>.", without " at <base_url>" when the error text names the URL already; the URL without
   user name and password). SIGINT or SIGTERM:
-  `shutdown` (close and seal), exit 130; a signal that arrives during `Agent::start` is seen before the prompt is sent,
-  so the session gets none. Any signal while `shutdown` is closing exits 130 at once with "A signal arrived while the
+  `shutdown` (close and seal), exit 130; a signal that arrives during `Agent::start` cancels its input hash
+  (`AgentConfig.cancel_start`) and is seen before the prompt is sent, so the session gets none. With `--hash-inputs`
+  (or `log.hash_inputs`) and `--ro` paths, `inputs: hashing the read-only inputs` is printed on stderr before the
+  start. Any signal while `shutdown` is closing exits 130 at once with "A signal arrived while the
   session <dir> was closing, so it is not closed; the next attach recovers it." A closed stdout in JSON mode shuts the
   agent down quietly, exit 1. Without `-p` or `--mode`: "The terminal interface arrives in stage 5; use -p or --mode
   json until then." (exit 2); `--mode rpc` and `-c`/`-r` likewise name stage 4.

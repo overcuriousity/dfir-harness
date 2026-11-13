@@ -420,7 +420,7 @@ impl ToolRunner {
         let waited = self.wait_worker(&request, &mut sink, cancel, group.as_ref()).await;
         release(group).await;
         let report = match waited {
-            Waited::Aborted => return fail("it was aborted".into()),
+            Waited::Aborted => return fail("it was cancelled".into()),
             Waited::Failed(message) => {
                 return fail(format!("the sandbox worker failed: {}", message.trim_end_matches('.')));
             }

@@ -721,3 +721,69 @@ fn a_signal_during_the_start_closes_the_session_without_sending_the_prompt() {
     }
     assert!(requests.iter().all(|request| !request.starts_with("POST")), "{requests:?}");
 }
+
+#[test]
+fn a_signal_during_the_start_hash_cancels_it_and_closes_and_seals_the_session() {
+    use nix::sys::signal::{Signal, kill};
+
+    for signal in [Signal::SIGINT, Signal::SIGTERM] {
+        let env = Env::new(vec![text("never sent")]);
+        let evidence = env.root.join("evidence");
+        std::fs::create_dir(&evidence).unwrap();
+        // Sparse, and far too large to be hashed before the signal.
+        std::fs::File::create(evidence.join("disk.img")).unwrap().set_len(1 << 36).unwrap();
+        let mut child = env
+            .command(&["-p", "--hash-inputs", "--ro", evidence.to_str().unwrap(), "hi"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut all = String::new();
+            for line in BufReader::new(stderr).lines() {
+                let line = line.unwrap();
+                if line.starts_with("inputs: ") {
+                    let _ = sender.send(());
+                }
+                all.push_str(&line);
+                all.push('\n');
+            }
+            all
+        });
+        if receiver.recv_timeout(Duration::from_secs(60)).is_err() {
+            let _ = child.kill();
+            panic!("{signal}: no line before the start hash: {}", reader.join().unwrap());
+        }
+        // Best effort, to signal while the worker reads the image: its descriptors may not be readable unprivileged.
+        let image = evidence.join("disk.img");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !open_anywhere(&image) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = Instant::now();
+        kill(pid(&child), signal).unwrap();
+        let status = child.wait().unwrap();
+        assert!(sent.elapsed() < Duration::from_secs(20), "{signal}: {:?}", sent.elapsed());
+        let stderr = reader.join().unwrap();
+        assert_eq!(status.code(), Some(130), "{signal}: {stderr}");
+        let dir = session_line(&stderr).unwrap_or_else(|| panic!("{signal}: {stderr}"));
+        let logged = entries(&dir);
+        assert_eq!(types(&logged), ["session", "inputs", "close"], "{signal}: {stderr}");
+        let error = logged[1]["data"]["error"].as_str().unwrap();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(sealed_to_the_end(&dir), "{signal}: {:?}", seals(&dir));
+        assert!(env.server.requests().is_empty(), "{signal}: the prompt was sent");
+    }
+}
+
+/// Whether any process this one may inspect has `path` open.
+fn open_anywhere(path: &Path) -> bool {
+    let Ok(processes) = std::fs::read_dir("/proc") else { return false };
+    processes.flatten().any(|process| {
+        let Ok(fds) = std::fs::read_dir(process.path().join("fd")) else { return false };
+        fds.flatten().any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == path))
+    })
+}
