@@ -19,17 +19,20 @@ const CHANGED_MAX: usize = 20;
 #[derive(Debug, Serialize)]
 struct InputsEntry {
     phase: &'static str,
-    listing: BlobRef,
-    files: u64,
-    bytes: u64,
+    /// `listing`, `files` and `bytes` are `None` when the hash did not complete.
+    listing: Option<BlobRef>,
+    files: Option<u64>,
+    bytes: Option<u64>,
     /// `None` at the start, and at the close when the start could not be hashed.
     matches: Option<bool>,
     changed: Vec<String>,
+    /// Why the hash did not complete; `None` when it did.
+    error: Option<String>,
 }
 
 /// Hashes the inputs and writes the `start` entry; returns the listing for the comparison at close, or `None` when
-/// the hash failed (a warning says why). `warn` is called after the entry, if any, is durable. A log that cannot
-/// be written is an error.
+/// the hash failed (the entry and a warning say why). `warn` is called after the entry is durable. A log that
+/// cannot be written is an error.
 pub(crate) async fn at_start(
     runner: &ToolRunner,
     session: &SharedSession,
@@ -69,7 +72,19 @@ async fn record(
     let hashed = match runner.hash_inputs(&CancellationToken::new()).await {
         Ok(hashed) => hashed,
         Err(error) => {
-            warn(format!("{error} No `inputs` entry was written for the {phase}."));
+            // Without the entry the log could not tell a hash that failed from one that was never asked for.
+            let error = error.to_string();
+            let entry = InputsEntry {
+                phase,
+                listing: None,
+                files: None,
+                bytes: None,
+                matches: None,
+                changed: Vec::new(),
+                error: Some(error.clone()),
+            };
+            write(session, None, entry).await?;
+            warn(error);
             return Ok(None);
         }
     };
@@ -82,8 +97,10 @@ async fn record(
     };
     let InputsHashed { files, bytes, listing, errors, sandbox_change } = hashed;
     let total = changed.len();
-    let entry_changed = changed.into_iter().take(CHANGED_MAX).collect();
-    write(session, phase, &listing, files, bytes, matches, entry_changed).await?;
+    let changed = changed.into_iter().take(CHANGED_MAX).collect();
+    let entry =
+        InputsEntry { phase, listing: None, files: Some(files), bytes: Some(bytes), matches, changed, error: None };
+    write(session, Some(listing.clone()), entry).await?;
     if let Some((expected, applied)) = sandbox_change {
         warn(format!(
             "The hash of the inputs ran with the sandbox {applied}, not {expected} as the startup probe found."
@@ -108,20 +125,14 @@ fn changed_message(total: usize) -> String {
     format!("{total} {noun} under the read-only inputs changed since the session began.")
 }
 
-async fn write(
-    session: &SharedSession,
-    phase: &'static str,
-    listing: &[u8],
-    files: u64,
-    bytes: u64,
-    matches: Option<bool>,
-    changed: Vec<String>,
-) -> Result<()> {
-    let (session, listing) = (session.clone(), listing.to_vec());
+/// Stores `listing` as the entry's blob, when there is one, and appends the entry.
+async fn write(session: &SharedSession, listing: Option<Vec<u8>>, mut entry: InputsEntry) -> Result<()> {
+    let session = session.clone();
     tokio::task::spawn_blocking(move || {
         let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
-        let listing = session.put_blob(&listing)?;
-        let entry = InputsEntry { phase, listing, files, bytes, matches, changed };
+        if let Some(listing) = listing {
+            entry.listing = Some(session.put_blob(&listing)?);
+        }
         session.append(EntryType::Inputs, serde_json::to_value(&entry)?)?;
         Ok::<_, AgentError>(())
     })
@@ -208,7 +219,16 @@ mod tests {
         let session = dfh_session::Session::create(root.path(), root.path(), serde_json::json!({})).unwrap();
         std::fs::remove_dir_all(session.blobs_dir()).unwrap();
         let session: SharedSession = std::sync::Arc::new(std::sync::Mutex::new(session));
-        let stored = write(&session, "start", b"", 0, 0, None, vec![]).await;
+        let entry = InputsEntry {
+            phase: "start",
+            listing: None,
+            files: Some(0),
+            bytes: Some(0),
+            matches: None,
+            changed: vec![],
+            error: None,
+        };
+        let stored = write(&session, Some(Vec::new()), entry).await;
         assert!(matches!(stored, Err(AgentError::Session(_))), "{stored:?}");
     }
 

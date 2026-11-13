@@ -271,7 +271,7 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 | `tool_result` | agent, 2 | `{"call","exit","signal","timed_out","duration_ms","output":BlobRef\|null,"output_capped":bool,"truncated":bool,"applied":Applied\|null,"is_error":bool,"text","image":{"mime","data"}\|null}` |
 | `approval` | agent, 2 | `{"id":"a3","kind":"exec"\|"connect","call","subject","detail":{…},"answer":"once"\|"directory"\|"always"\|"deny"\|"timeout"\|"withdrawn","note"}` |
 | `net` | agent, 2 | `{"call","host","port","address","decision":"allow"\|"deny","by","bytes_up","bytes_down","duration_ms"}` |
-| `inputs` | agent, 3 | `{"phase":"start"\|"close","listing":BlobRef,"files","bytes","matches":bool\|null,"changed":[…]}`; `start`: matches null, changed []; `close`: null too when the start hash failed; changed: at most 20 escaped paths |
+| `inputs` | agent, 3 | `{"phase":"start"\|"close","listing":BlobRef\|null,"files"\|null,"bytes"\|null,"matches":bool\|null,"changed":[…],"error":string\|null}`; `start`: matches null, changed []; `close`: null too when the start hash failed; changed: at most 20 escaped paths; a hash that did not complete (worker error, timeout, refusal, view changed, cancelled) still writes its entry: listing, files, bytes and matches null, changed [], `error` one sentence (null on success) |
 | `compaction` | agent, 4 | `{"summary","first_kept":"<entry id>","tokens_before"}` |
 | `model_change` | agent, 4 | `{"model":ModelIdentity}` |
 | `label` | agent, 4 | `{"target":"<entry id>","label":string\|null}` |

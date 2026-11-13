@@ -166,18 +166,26 @@ async fn no_read_only_paths_give_an_empty_listing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_hash_that_fails_warns_and_writes_no_entry() {
+async fn a_hash_that_fails_writes_an_entry_that_says_why_and_warns() {
     let (mut rig, ro) = rig(true, LevelRequest::Auto).await;
+    assert_eq!(inputs(&rig)[0]["error"], Value::Null, "a hash that worked has no error");
     // The input is swapped for another directory: the view check refuses the hash at close.
     let moved = ro.with_file_name("evidence-moved");
     fs::rename(&ro, &moved).unwrap();
     fs::create_dir(&ro).unwrap();
     let events = shut_down(&mut rig).await;
-    assert_eq!(inputs(&rig).len(), 1);
-    assert_eq!(types(&rig.entries()), ["session", "inputs", "close"]);
+    assert_eq!(types(&rig.entries()), ["session", "inputs", "inputs", "close"]);
+    let close = &inputs(&rig)[1];
+    assert_eq!(close["phase"], "close");
+    for key in ["listing", "files", "bytes", "matches"] {
+        assert_eq!(close[key], Value::Null, "{key}: {close}");
+    }
+    assert_eq!(close["changed"], json!([]));
+    let error = close["error"].as_str().unwrap();
+    assert!(error.starts_with("The read-only inputs could not be hashed: ") && error.ends_with('.'), "{error}");
     let warned = warnings(&events);
     assert_eq!(warned.len(), 1, "{warned:?}");
-    assert!(warned[0].contains("could not be hashed"), "{}", warned[0]);
+    assert!(warned[0].contains(error), "{}", warned[0]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -187,6 +195,7 @@ async fn a_failed_hash_at_close_with_the_sandbox_off_does_not_repeat_the_only_de
     fs::rename(&ro, &moved).unwrap();
     fs::create_dir(&ro).unwrap();
     let warned = warnings(&shut_down(&mut rig).await);
+    assert_eq!(inputs(&rig)[1]["listing"], Value::Null);
     assert_eq!(warned.len(), 2, "{warned:?}");
     assert!(warned[0].contains("only way"), "{}", warned[0]);
     assert!(warned[1].contains("could not be hashed"), "{}", warned[1]);
