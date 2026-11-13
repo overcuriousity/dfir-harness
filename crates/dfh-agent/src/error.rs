@@ -33,6 +33,16 @@ pub enum AgentError {
     Output(std::io::Error),
     #[error("A session entry could not be encoded: {}.", sentence_tail(.0.to_string()))]
     Encode(#[from] serde_json::Error),
+    #[error("No model named `{0}` is configured; add a [models.{0}] table or choose another model.")]
+    UnknownModel(String),
+    #[error("The model client could not be set up: {}.", sentence_tail(.0.to_string()))]
+    Model(dfh_provider::ProviderError),
+    #[error("A background task of the agent failed: {}.", sentence_tail(.0.to_string()))]
+    Task(tokio::task::JoinError),
+    #[error("The agent has stopped, so it takes no more commands.")]
+    Stopped,
+    #[error("This is not available yet; it comes with {0}.")]
+    NotYet(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, AgentError>;

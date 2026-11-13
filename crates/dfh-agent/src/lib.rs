@@ -1,10 +1,13 @@
 //! Agent loop and tools.
 
+mod agent;
 mod allow;
 mod approval;
 mod context;
 mod entries;
 mod error;
+mod events;
+mod facts;
 mod netclass;
 mod policy;
 mod prompt;
@@ -13,10 +16,12 @@ mod runner;
 mod tools;
 mod truncate;
 
+pub use agent::{Agent, AgentConfig, AgentHandle, SessionSource, State, TreeNode};
 pub use allow::{AllowFile, Rule, Scope};
 pub use approval::{Answer, Approver, DenyAll, Question, QuestionKind};
 pub use context::{BuildOptions, CONTEXT_BUILDER_VERSION, build_request, context_tokens};
 pub use error::{AgentError, Result};
+pub use events::{DeltaKind, Event, RunOutcome};
 pub use netclass::is_private;
 pub use policy::{
     BUILTIN_PROGRAMS, Decision, NetworkMode, PolicyRequest, Profile, RuleSet, Rules, decide, host_matches,

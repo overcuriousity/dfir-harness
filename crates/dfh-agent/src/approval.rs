@@ -39,6 +39,10 @@ pub trait Approver: Send + Sync {
     fn can_answer(&self) -> bool {
         true
     }
+
+    /// Called once the question's `approval` entry is written, with its answer (`once`, `directory`, `always`,
+    /// `deny`, `timeout` or `withdrawn`), so that an approver can report it as settled.
+    fn resolved(&self, _id: &str, _answer: &'static str) {}
 }
 
 /// The approver where nobody can answer (print and JSON modes): every question is denied at once.
@@ -99,7 +103,7 @@ impl Asked {
 }
 
 /// Asks, waits (up to `timeout`, or until `cancel`), writes the `approval` entry through `record` and waits for it,
-/// returns the outcome (D27). A token that is already cancelled withdraws the question without showing it.
+/// tells the approver it is settled (`Approver::resolved`), returns the outcome (D27). A token that is already cancelled withdraws the question without showing it.
 pub async fn ask_and_log(
     approver: &dyn Approver,
     question: Question,
@@ -133,7 +137,8 @@ pub async fn ask_and_log(
         Asked::Withdrawn => ("withdrawn", None),
     };
     let Question { id, kind, call, subject, detail } = question;
-    record(ApprovalRecord { id, kind, call, subject, detail, answer, note }).await;
+    record(ApprovalRecord { id: id.clone(), kind, call, subject, detail, answer, note }).await;
+    approver.resolved(&id, answer);
     asked
 }
 
@@ -195,6 +200,32 @@ mod tests {
         assert_eq!(asked, Asked::Withdrawn);
         assert_eq!(records[0].answer, "withdrawn");
         assert_eq!(asked.denied_by(), Some("withdrawn"));
+    }
+
+    /// Denies at once and keeps what it is told is settled.
+    #[derive(Default)]
+    struct Settling(Mutex<Vec<(String, &'static str)>>);
+
+    impl Approver for Settling {
+        fn ask(&self, question: Question) -> oneshot::Receiver<Answer> {
+            DenyAll.ask(question)
+        }
+
+        fn resolved(&self, id: &str, answer: &'static str) {
+            self.0.lock().unwrap().push((id.to_string(), answer));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_approver_is_told_once_the_answer_is_recorded() {
+        let approver = Settling::default();
+        let (_, records) = ask(&approver, &CancellationToken::new()).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(*approver.0.lock().unwrap(), [("a1".to_string(), "deny")]);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        ask(&approver, &cancel).await;
+        assert_eq!(approver.0.lock().unwrap()[1], ("a1".to_string(), "withdrawn"));
     }
 
     #[test]

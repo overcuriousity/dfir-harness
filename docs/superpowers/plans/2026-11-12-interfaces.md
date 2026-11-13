@@ -548,6 +548,7 @@ pub enum Answer { Once, Directory, Always, Deny { note: Option<String> } }
 pub trait Approver: Send + Sync {
     fn ask(&self, question: Question) -> tokio::sync::oneshot::Receiver<Answer>;
     fn can_answer(&self) -> bool { true }                            // false: a denial is `no_approver`
+    fn resolved(&self, _id: &str, _answer: &'static str) {}          // after the `approval` entry is written
 }
 pub struct DenyAll;                                                  // an Approver that answers Deny at once
 
@@ -684,15 +685,15 @@ pub enum SessionSource { New { sessions_root: PathBuf }, Attach { dir: PathBuf }
 #[derive(Clone)] pub struct AgentHandle { /* command sender */ }
 impl AgentHandle {
     pub fn prompt(&self, text: String, images: Vec<(String, String)>);      // starts a run; queued as follow-up if busy
-    pub fn steer(&self, text: String);                                       // stage 4
-    pub fn follow_up(&self, text: String);                                   // stage 4
-    pub fn abort(&self);                                                     // stage 4
+    pub fn steer(&self, text: String) -> Result<()>;                         // stage 4
+    pub fn follow_up(&self, text: String) -> Result<()>;                     // stage 4
+    pub fn abort(&self) -> Result<()>;                                       // stage 4
     pub fn answer(&self, approval_id: String, answer: Answer);
-    pub async fn state(&self) -> State;
-    pub async fn messages(&self) -> Vec<(String, dfh_provider::Message)>;   // (entry id, message) on the branch
+    pub async fn state(&self) -> Result<State>;                              // Err(Stopped) once the agent stopped
+    pub async fn messages(&self) -> Result<Vec<(String, dfh_provider::Message)>>;   // `message` entries on the branch
     pub async fn compact(&self) -> Result<()>;                               // stage 4
     pub async fn set_model(&self, name: String) -> Result<()>;               // stage 4
-    pub async fn tree(&self) -> Vec<TreeNode>;                               // stage 4
+    pub async fn tree(&self) -> Result<Vec<TreeNode>>;                       // stage 4
     pub async fn branch(&self, entry_id: String) -> Result<()>;              // stage 4
     pub async fn label(&self, entry_id: String, label: Option<String>) -> Result<()>;   // stage 4
     pub async fn seal(&self) -> Result<Option<dfh_session::SealOutcome>>;
@@ -732,6 +733,12 @@ pub enum Event {
   block of a user message; after a compaction the context starts with "Summary of the earlier conversation:\n" and
   the summary.
 - Every event is emitted after the log entry it reports is durable.
+- Stage 3: the stage-4 commands return `AgentError::NotYet("stage 4")`. `MessageStart` comes once per turn, after
+  its first `model_request`; `ToolStart` and `ToolEnd` come for every call, a rejected one too (`ToolStart` names
+  the id the runner gives next). `ApprovalResolved` comes from `Approver::resolved`, after the `approval` entry.
+  An overflow ends the run as `Error` with a `Warning` and no assistant message (stage 4 compacts there). At the
+  level `off` the prompt's and `State`'s `sandbox` is `off`, not the probe's summary. Shutdown, or the last handle
+  dropped, ends a running run (cancelled), then appends `close` and seals.
 - A run ends with exactly one `RunEnd`. `RunOutcome` maps to print mode's exit code: `Done` 0, the others 1.
 - With `interactive_approvals: false` the agent uses `DenyAll` and emits no `ApprovalRequest`.
 

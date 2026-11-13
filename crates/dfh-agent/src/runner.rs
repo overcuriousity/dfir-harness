@@ -264,6 +264,12 @@ impl ToolRunner {
         &self.available
     }
 
+    /// The id the next `run` or `reject` will give its call, for a caller that announces the call first. Exact
+    /// while that caller is the only one making calls.
+    pub(crate) fn next_call_id(&self) -> String {
+        self.ids.peek(EntryType::ToolCall, "t")
+    }
+
     pub async fn run(
         &self,
         call: ToolCall,
@@ -1340,11 +1346,23 @@ struct Issued {
 
 impl Ids {
     fn next(&self, ty: EntryType, prefix: &str) -> String {
-        let logged = lock(&self.session).entries().iter().filter(|entry| entry.ty == ty).count() as u64;
+        let logged = self.logged(ty);
         let mut issued = lock(&self.issued);
         let counter = if ty == EntryType::ToolCall { &mut issued.calls } else { &mut issued.approvals };
         *counter = (*counter).max(logged) + 1;
         format!("{prefix}{counter}")
+    }
+
+    /// What `next` would return, without handing it out.
+    fn peek(&self, ty: EntryType, prefix: &str) -> String {
+        let logged = self.logged(ty);
+        let issued = lock(&self.issued);
+        let counter = if ty == EntryType::ToolCall { issued.calls } else { issued.approvals };
+        format!("{prefix}{}", counter.max(logged) + 1)
+    }
+
+    fn logged(&self, ty: EntryType) -> u64 {
+        lock(&self.session).entries().iter().filter(|entry| entry.ty == ty).count() as u64
     }
 }
 

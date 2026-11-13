@@ -1,0 +1,853 @@
+//! The agent (I7, spec 10): one task that owns the session, the tool runner and the model client, takes commands
+//! from its handles and runs pi's loop with the tool calls of a message run one at a time, in order.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use dfh_provider::{
+    Block, Client, Message, ModelConfig, ProviderError, StopReason, StreamEvent, Usage, body_bytes,
+    is_thinking_binding_error, request_body,
+};
+use dfh_sandbox::LevelRequest;
+use dfh_session::{Entry, EntryType, Gpg, SealOutcome, SealReason, Session, Signing};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use crate::approval::{Answer, Approver, DenyAll, Question};
+use crate::context::{BuildOptions, CONTEXT_BUILDER_VERSION, build_request, context_tokens};
+use crate::entries::{HarnessEntry, ModelRequestEntry, Purpose, SandboxEntry, SessionEntry};
+use crate::error::{AgentError, Result};
+use crate::events::{DeltaKind, Event, RunOutcome};
+use crate::facts;
+use crate::policy::{NetworkMode, Profile};
+use crate::prompt::{PromptEnv, system_prompt};
+use crate::proxy::BoxFuture;
+use crate::runner::{RunnerConfig, SharedSession, ToolCall, ToolOutcome, ToolRunner};
+use crate::tools::parse_tool_call;
+
+const LATER: &str = "stage 4";
+const CUT_OFF: &str = "The reply was cut off at the output limit before this call was complete. Issue it again.";
+
+pub struct AgentConfig {
+    pub runner: RunnerConfig,
+    pub models: BTreeMap<String, ModelConfig>,
+    /// The name of the model to use, a key of `models`.
+    pub model: String,
+    /// `models.<name>.file`, by model name: hashed into the model's identity.
+    pub model_files: BTreeMap<String, PathBuf>,
+    pub context_file: Option<String>,
+    /// Seal each time a run ends (`log.seal = "idle"`); a seal is made on close either way.
+    pub seal_on_idle: bool,
+    pub gpg_key: Option<String>,
+    pub seal_dir: Option<PathBuf>,
+    pub hash_inputs: bool,
+    /// Ask through `ApprovalRequest` events and `AgentHandle::answer`; otherwise every question is denied.
+    pub interactive_approvals: bool,
+    pub harness_version: String,
+}
+
+pub enum SessionSource {
+    New { sessions_root: PathBuf },
+    Attach { dir: PathBuf },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct State {
+    pub session_id: String,
+    pub session_dir: PathBuf,
+    pub model: String,
+    pub busy: bool,
+    pub context_tokens: u64,
+    pub context_window: u64,
+    pub sandbox: String,
+    pub network: NetworkMode,
+    pub profile: Profile,
+    pub steering: usize,
+    pub follow_ups: usize,
+    /// The tree size of the newest seal, 0 before the first.
+    pub sealed_size: u64,
+    pub tree_size: u64,
+    /// Whether the newest seal is signed; `None` before the first.
+    pub seal_signed: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeNode {
+    pub id: String,
+    pub parent: Option<String>,
+    pub ty: EntryType,
+    pub summary: String,
+    pub label: Option<String>,
+    pub on_branch: bool,
+}
+
+pub struct Agent;
+
+impl Agent {
+    /// Creates or attaches the session, writes `session` or `resume`, starts the actor. Probes once with
+    /// `ToolRunner::probe` before the entry exists and passes the result on as `RunnerConfig.probed`.
+    pub async fn start(config: AgentConfig, source: SessionSource) -> Result<(AgentHandle, UnboundedReceiver<Event>)> {
+        let AgentConfig {
+            mut runner,
+            models,
+            model: name,
+            model_files,
+            context_file,
+            seal_on_idle,
+            gpg_key,
+            seal_dir,
+            hash_inputs: _,
+            interactive_approvals,
+            harness_version,
+        } = config;
+        let model = models.get(&name).cloned().ok_or_else(|| AgentError::UnknownModel(name.clone()))?;
+        let client = Client::new(&model).map_err(AgentError::Model)?;
+        runner.workdir = canonical(&runner.workdir, "working directory")?;
+        runner.ro_paths =
+            runner.ro_paths.iter().map(|path| canonical(path, "read-only path")).collect::<Result<_>>()?;
+        let available = ToolRunner::probe(&runner).await?;
+        let host = facts::host_facts().await?;
+        let identity = facts::identity(&model, model_files.get(&name).map(PathBuf::as_path), &client).await?;
+        // The probe created the tools directory.
+        let tools_dir = canonical(&runner.sandbox.tools_dir, "tools directory")?;
+        // At the level `off` no call runs in a sandbox, whatever the probe found.
+        let (requested, sandbox) = match runner.sandbox.level {
+            LevelRequest::Auto => ("auto", available.summary()),
+            LevelRequest::Off => ("off", "off".to_owned()),
+        };
+        let env = PromptEnv {
+            workdir: runner.workdir.clone(),
+            ro_paths: runner.ro_paths.clone(),
+            tools_dir,
+            sandbox: sandbox.clone(),
+            network: runner.network,
+            profile: runner.profile,
+        };
+        let prompt = system_prompt(&env, context_file.as_deref());
+        let entry = SessionEntry {
+            harness: HarnessEntry { version: harness_version, binary_sha256: host.binary_sha256 },
+            host: host.host,
+            user: host.user,
+            workdir: runner.workdir.clone(),
+            ro_paths: runner.ro_paths.clone(),
+            profile: runner.profile,
+            sandbox: SandboxEntry { requested: requested.to_owned(), available: available.clone() },
+            network: runner.network,
+            model: Some(identity),
+            system_prompt: Some(prompt.clone()),
+            builder: Some(CONTEXT_BUILDER_VERSION),
+        };
+        let data = serde_json::to_value(&entry)?;
+        let workdir = runner.workdir.clone();
+        let (session, last_seal) = tokio::task::spawn_blocking(move || {
+            let session = match source {
+                SessionSource::New { sessions_root } => Session::create(&sessions_root, &workdir, data),
+                SessionSource::Attach { dir } => Session::attach(&dir, data),
+            }?;
+            let last_seal = newest_seal(session.dir());
+            Ok::<_, AgentError>((session, last_seal))
+        })
+        .await
+        .map_err(AgentError::Task)??;
+        let (session_id, dir) = (session.id().to_owned(), session.dir().to_path_buf());
+        let session: SharedSession = Arc::new(Mutex::new(session));
+        // The one probe: the runner takes its result instead of probing again.
+        runner.probed = Some(available);
+        let (events, receiver) = unbounded_channel();
+        let asking = interactive_approvals.then(|| Arc::new(Asking::new(events.clone())));
+        let approver: Arc<dyn Approver> = match &asking {
+            Some(asking) => asking.clone(),
+            None => Arc::new(DenyAll),
+        };
+        let (profile, network) = (runner.profile, runner.network);
+        let runner = match ToolRunner::new(runner, session.clone(), approver).await {
+            Ok(runner) => runner,
+            Err(error) => {
+                // The session exists already: it is closed, so that it does not look like a crash.
+                if let Err(close) = append(&session, EntryType::Close, &serde_json::json!({})).await {
+                    tracing::warn!(error = %close, "the session could not be closed after a failed start");
+                }
+                return Err(error);
+            }
+        };
+        let core = Arc::new(Core {
+            session,
+            session_id,
+            dir,
+            runner,
+            client,
+            model,
+            system_prompt: prompt,
+            profile,
+            network,
+            sandbox,
+            events,
+            seal: SealSettings { on_idle: seal_on_idle, gpg_key, seal_dir },
+            last_seal: Mutex::new(last_seal),
+        });
+        let (commands, inbox) = unbounded_channel();
+        tokio::spawn(actor(core, inbox, asking));
+        Ok((AgentHandle { commands }, receiver))
+    }
+}
+
+enum Command {
+    Prompt { text: String, images: Vec<(String, String)> },
+    Answer { id: String, answer: Answer },
+    State(oneshot::Sender<State>),
+    Messages(oneshot::Sender<Vec<(String, Message)>>),
+    Seal(oneshot::Sender<Result<Option<SealOutcome>>>),
+    Shutdown(oneshot::Sender<Result<()>>),
+}
+
+#[derive(Clone)]
+pub struct AgentHandle {
+    commands: UnboundedSender<Command>,
+}
+
+impl AgentHandle {
+    /// Starts a run; while one is running, the prompt waits for it to end.
+    pub fn prompt(&self, text: String, images: Vec<(String, String)>) {
+        self.send(Command::Prompt { text, images });
+    }
+
+    pub fn steer(&self, _text: String) -> Result<()> {
+        Err(AgentError::NotYet(LATER))
+    }
+
+    pub fn follow_up(&self, _text: String) -> Result<()> {
+        Err(AgentError::NotYet(LATER))
+    }
+
+    pub fn abort(&self) -> Result<()> {
+        Err(AgentError::NotYet(LATER))
+    }
+
+    /// Answers the question of an `ApprovalRequest`; an id that is not open is ignored.
+    pub fn answer(&self, approval_id: String, answer: Answer) {
+        self.send(Command::Answer { id: approval_id, answer });
+    }
+
+    pub async fn state(&self) -> Result<State> {
+        self.request(Command::State).await
+    }
+
+    /// The `message` entries on the branch, root first: (entry id, message).
+    pub async fn messages(&self) -> Result<Vec<(String, Message)>> {
+        self.request(Command::Messages).await
+    }
+
+    pub async fn compact(&self) -> Result<()> {
+        Err(AgentError::NotYet(LATER))
+    }
+
+    pub async fn set_model(&self, _name: String) -> Result<()> {
+        Err(AgentError::NotYet(LATER))
+    }
+
+    pub async fn tree(&self) -> Result<Vec<TreeNode>> {
+        Err(AgentError::NotYet(LATER))
+    }
+
+    pub async fn branch(&self, _entry_id: String) -> Result<()> {
+        Err(AgentError::NotYet(LATER))
+    }
+
+    pub async fn label(&self, _entry_id: String, _label: Option<String>) -> Result<()> {
+        Err(AgentError::NotYet(LATER))
+    }
+
+    /// Seals the session now (reason `manual`); `None` when there was nothing to seal.
+    pub async fn seal(&self) -> Result<Option<SealOutcome>> {
+        self.request(Command::Seal).await?
+    }
+
+    /// Ends a running run, appends `close`, seals (reason `close`) and stops the agent; the session is released
+    /// when this returns.
+    pub async fn shutdown(self) -> Result<()> {
+        self.request(Command::Shutdown).await?
+    }
+
+    fn send(&self, command: Command) {
+        if self.commands.send(command).is_err() {
+            tracing::debug!("a command reached an agent that has stopped");
+        }
+    }
+
+    async fn request<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> Result<T> {
+        let (reply, answer) = oneshot::channel();
+        self.commands.send(command(reply)).map_err(|_| AgentError::Stopped)?;
+        answer.await.map_err(|_| AgentError::Stopped)
+    }
+}
+
+struct Prompt {
+    text: String,
+    images: Vec<(String, String)>,
+}
+
+struct SealSettings {
+    on_idle: bool,
+    gpg_key: Option<String>,
+    seal_dir: Option<PathBuf>,
+}
+
+/// What a run needs, shared between the actor and the run it drives.
+struct Core {
+    session: SharedSession,
+    session_id: String,
+    dir: PathBuf,
+    runner: ToolRunner,
+    client: Client,
+    model: ModelConfig,
+    system_prompt: String,
+    profile: Profile,
+    network: NetworkMode,
+    /// What the system prompt says about the sandbox.
+    sandbox: String,
+    events: UnboundedSender<Event>,
+    seal: SealSettings,
+    /// Tree size and signature of the newest seal.
+    last_seal: Mutex<Option<(u64, bool)>>,
+}
+
+/// Takes commands while a run goes on, so that questions are answered and state is reported during it. Runs
+/// one prompt at a time; a prompt that arrives during a run waits for it.
+async fn actor(core: Arc<Core>, mut inbox: UnboundedReceiver<Command>, asking: Option<Arc<Asking>>) {
+    let mut queue: VecDeque<Prompt> = VecDeque::new();
+    let mut running: Option<BoxFuture<'static, ()>> = None;
+    let mut cancel = CancellationToken::new();
+    let reply = loop {
+        if running.is_none()
+            && let Some(prompt) = queue.pop_front()
+        {
+            cancel = CancellationToken::new();
+            running = Some(Box::pin(core.clone().run(prompt, cancel.clone())));
+        }
+        tokio::select! {
+            () = until_done(&mut running) => running = None,
+            command = inbox.recv() => match command {
+                None => break None,
+                Some(Command::Shutdown(reply)) => break Some(reply),
+                Some(Command::Prompt { text, images }) => queue.push_back(Prompt { text, images }),
+                Some(Command::Answer { id, answer }) => match &asking {
+                    Some(asking) => asking.answer(&id, answer),
+                    None => tracing::debug!(%id, "an answer arrived, but no question is asked"),
+                },
+                Some(Command::State(reply)) => {
+                    let (core, busy, follow_ups) = (core.clone(), running.is_some(), queue.len());
+                    if let Ok(state) = tokio::task::spawn_blocking(move || core.state(busy, follow_ups)).await {
+                        let _ = reply.send(state);
+                    }
+                }
+                Some(Command::Messages(reply)) => {
+                    let core = core.clone();
+                    if let Ok(messages) = tokio::task::spawn_blocking(move || core.messages()).await {
+                        let _ = reply.send(messages);
+                    }
+                }
+                Some(Command::Seal(reply)) => {
+                    let _ = reply.send(core.seal(SealReason::Manual).await);
+                }
+            },
+        }
+    };
+    cancel.cancel();
+    if let Some(run) = running.take() {
+        run.await;
+    }
+    let closed = core.close().await;
+    if let Err(error) = &closed {
+        tracing::warn!(%error, "the session could not be closed");
+    }
+    // Releases the session (and its lock) before the caller hears that it is closed.
+    drop(core);
+    if let Some(reply) = reply {
+        let _ = reply.send(closed);
+    }
+}
+
+async fn until_done(running: &mut Option<BoxFuture<'static, ()>>) {
+    match running {
+        Some(run) => run.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// A tool call of the newest assistant message.
+struct Call<'a> {
+    id: &'a str,
+    name: &'a str,
+    arguments: &'a Value,
+}
+
+impl Core {
+    fn emit(&self, event: Event) {
+        // A receiver that is gone wants no more events; the log still has everything.
+        let _ = self.events.send(event);
+    }
+
+    async fn run(self: Arc<Core>, prompt: Prompt, cancel: CancellationToken) {
+        let mut content = vec![Block::Text { text: prompt.text }];
+        content.extend(prompt.images.into_iter().map(|(mime, data)| Block::Image { mime, data }));
+        let appended = append(&self.session, EntryType::Message, &Message::User { content }).await;
+        self.emit(Event::RunStart);
+        let outcome = match appended {
+            Ok(_) => self.turns(&cancel).await,
+            Err(error) => Err(error),
+        };
+        let outcome = outcome.unwrap_or_else(|error| {
+            self.emit(Event::Warning { message: error.to_string() });
+            RunOutcome::Error
+        });
+        if self.seal.on_idle
+            && let Err(error) = self.seal(SealReason::Idle).await
+        {
+            self.emit(Event::Warning { message: error.to_string() });
+        }
+        self.emit(Event::RunEnd { outcome });
+    }
+
+    /// Turns until the model answers without a tool call, or the run ends otherwise.
+    async fn turns(&self, cancel: &CancellationToken) -> Result<RunOutcome> {
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(RunOutcome::Aborted);
+            }
+            self.emit(Event::TurnStart);
+            let Some(message) = self.reply(cancel).await? else {
+                self.emit(Event::TurnEnd);
+                return Ok(RunOutcome::Error);
+            };
+            let entry = append(&self.session, EntryType::Message, &message).await?;
+            self.emit(Event::MessageEnd { entry: entry.id, message: message.clone() });
+            let (content, stop) = match &message {
+                Message::Assistant { content, stop, .. } => (content.as_slice(), *stop),
+                _ => (&[][..], StopReason::Stop),
+            };
+            let calls: Vec<Call> = content
+                .iter()
+                .filter_map(|block| match block {
+                    Block::ToolCall { id, name, arguments, .. } => Some(Call { id, name, arguments }),
+                    _ => None,
+                })
+                .collect();
+            // A call in a reply that failed or was aborted does not run; the context builder answers it.
+            let ended = match stop {
+                StopReason::Aborted => Some(RunOutcome::Aborted),
+                StopReason::Error => Some(RunOutcome::Error),
+                StopReason::Length => {
+                    for call in &calls {
+                        self.reject(call, "length", CUT_OFF.to_owned()).await?;
+                    }
+                    calls.is_empty().then_some(RunOutcome::Length)
+                }
+                StopReason::Stop | StopReason::ToolUse => {
+                    self.run_calls(&calls, cancel).await?;
+                    if cancel.is_cancelled() {
+                        Some(RunOutcome::Aborted)
+                    } else {
+                        calls.is_empty().then_some(RunOutcome::Done)
+                    }
+                }
+            };
+            self.emit(Event::TurnEnd);
+            if let Some(outcome) = ended {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    /// Builds the request from the branch, logs its hash, sends it and returns the reply: the assistant message,
+    /// one with `stop: error` for a failure, or `None` for an overflow (stage 4 compacts there).
+    async fn reply(&self, cancel: &CancellationToken) -> Result<Option<Message>> {
+        let mut replay = true;
+        let mut started = false;
+        loop {
+            let body = {
+                let session = lock(&self.session);
+                let options = BuildOptions {
+                    system_prompt: &self.system_prompt,
+                    profile: self.profile,
+                    model: &self.model,
+                    replay_thinking: replay,
+                };
+                request_body(&self.model, &build_request(&session.branch(), &options))
+            };
+            let request = ModelRequestEntry {
+                body_sha256: hex::encode(Sha256::digest(body_bytes(&body))),
+                model: self.model.name.clone(),
+                sampling: self.model.sampling.clone(),
+                builder: CONTEXT_BUILDER_VERSION,
+                purpose: Purpose::Turn,
+                thinking_replayed: replay,
+            };
+            append(&self.session, EntryType::ModelRequest, &request).await?;
+            if !started {
+                self.emit(Event::MessageStart { role: "assistant".into() });
+                started = true;
+            }
+            let mut received = Received::default();
+            let events = &self.events;
+            let sent = self.client.send(&body, cancel, &mut |event| received.forward(event, events)).await;
+            match sent {
+                Ok(message) => return Ok(Some(message)),
+                Err(ProviderError::Overflow(text)) => {
+                    let message = format!(
+                        "The request does not fit the context window of model `{}`: {}",
+                        self.model.name,
+                        text.trim()
+                    );
+                    self.emit(Event::Warning { message });
+                    return Ok(None);
+                }
+                Err(ProviderError::Status { code, body }) if replay && is_thinking_binding_error(code, &body) => {
+                    let message = "The server refused a replayed thinking block; the request is sent again \
+                                   without thinking blocks."
+                        .to_owned();
+                    self.emit(Event::Warning { message });
+                    replay = false;
+                }
+                Err(error) => return Ok(Some(received.into_error(&self.model.model, error.to_string()))),
+            }
+        }
+    }
+
+    /// The tool calls of a message, one at a time, in order.
+    async fn run_calls(&self, calls: &[Call<'_>], cancel: &CancellationToken) -> Result<()> {
+        let mut answered: HashSet<&str> = HashSet::new();
+        for call in calls {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if !answered.insert(call.id) {
+                let message = format!(
+                    "Another call in this message already has the id `{}`, so this one did not run. Issue it again.",
+                    call.id
+                );
+                self.reject(call, "invalid", message).await?;
+                continue;
+            }
+            match parse_tool_call(call.name, call.arguments.clone(), self.profile) {
+                Err((by, message)) => self.reject(call, by, message).await?,
+                Ok(parsed) => self.execute(call, parsed, cancel).await?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Logs a call that does not run (D25).
+    async fn reject(&self, call: &Call<'_>, by: &'static str, message: String) -> Result<()> {
+        self.emit(Event::ToolStart {
+            call: self.runner.next_call_id(),
+            tool: call.name.to_owned(),
+            arguments: call.arguments.clone(),
+            network: false,
+        });
+        let outcome =
+            self.runner.reject(call.name, call.arguments.clone(), Some(call.id.to_owned()), by, message).await?;
+        self.tool_end(&outcome);
+        Ok(())
+    }
+
+    async fn execute(&self, call: &Call<'_>, parsed: ToolCall, cancel: &CancellationToken) -> Result<()> {
+        let id = self.runner.next_call_id();
+        self.emit(Event::ToolStart {
+            call: id.clone(),
+            tool: call.name.to_owned(),
+            arguments: call.arguments.clone(),
+            network: matches!(parsed, ToolCall::Exec { network: true, .. }),
+        });
+        let mut decoder = Utf8Stream::default();
+        let outcome = {
+            let mut on_output = |bytes: &[u8]| {
+                let text = decoder.push(bytes);
+                if !text.is_empty() {
+                    self.emit(Event::ToolOutput { call: id.clone(), text });
+                }
+            };
+            self.runner.run(parsed, Some(call.id.to_owned()), cancel, &mut on_output).await?
+        };
+        let rest = decoder.finish();
+        if !rest.is_empty() {
+            self.emit(Event::ToolOutput { call: id, text: rest });
+        }
+        self.tool_end(&outcome);
+        if let Some((expected, applied)) = &outcome.sandbox_change {
+            let message = format!(
+                "The call {} ran with the sandbox {applied}, not {expected} as the startup probe found.",
+                outcome.call
+            );
+            self.emit(Event::Warning { message });
+        }
+        Ok(())
+    }
+
+    fn tool_end(&self, outcome: &ToolOutcome) {
+        self.emit(Event::ToolEnd {
+            call: outcome.call.clone(),
+            is_error: outcome.is_error,
+            exit: outcome.exit,
+            duration_ms: outcome.duration_ms,
+            truncated: outcome.truncated,
+            text: outcome.text.clone(),
+        });
+    }
+
+    /// Seals on a blocking thread through `dfh_session::seal` (D26: gpg without a terminal), and reports it.
+    async fn seal(&self, reason: SealReason) -> Result<Option<SealOutcome>> {
+        let dir = self.dir.clone();
+        let key = self.seal.gpg_key.clone();
+        let seal_dir = self.seal.seal_dir.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let gpg = key.as_ref().and_then(|_| Gpg::find(None));
+            let signing = Signing { gpg: gpg.as_ref(), key: key.as_deref(), seal_dir: seal_dir.as_deref() };
+            dfh_session::seal(&dir, reason, &signing)
+        })
+        .await
+        .map_err(AgentError::Task)??;
+        if let Some(outcome) = &outcome {
+            *lock(&self.last_seal) = Some((outcome.tree_size, outcome.signed));
+            self.emit(Event::Sealed {
+                tree_size: outcome.tree_size,
+                signed: outcome.signed,
+                file: outcome.file.display().to_string(),
+            });
+            if let Some(warning) = &outcome.warning {
+                self.emit(Event::Warning { message: warning.clone() });
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Appends `close` and seals over it (spec 8.3: on close in either seal mode).
+    async fn close(&self) -> Result<()> {
+        append(&self.session, EntryType::Close, &serde_json::json!({})).await?;
+        self.seal(SealReason::Close).await?;
+        Ok(())
+    }
+
+    /// Reads the session; called on a blocking thread, since an append may hold the lock while it syncs.
+    fn state(&self, busy: bool, follow_ups: usize) -> State {
+        let session = lock(&self.session);
+        let (sealed_size, seal_signed) = match *lock(&self.last_seal) {
+            Some((size, signed)) => (size, Some(signed)),
+            None => (0, None),
+        };
+        State {
+            session_id: self.session_id.clone(),
+            session_dir: self.dir.clone(),
+            model: self.model.name.clone(),
+            busy,
+            context_tokens: context_tokens(&session.branch()),
+            context_window: self.model.context_window,
+            sandbox: self.sandbox.clone(),
+            network: self.network,
+            profile: self.profile,
+            steering: 0,
+            follow_ups,
+            sealed_size,
+            tree_size: session.head().size,
+            seal_signed,
+        }
+    }
+
+    fn messages(&self) -> Vec<(String, Message)> {
+        let session = lock(&self.session);
+        session
+            .branch()
+            .into_iter()
+            .filter(|entry| entry.ty == EntryType::Message)
+            .filter_map(|entry| Some((entry.id.clone(), serde_json::from_value(entry.data.clone()).ok()?)))
+            .collect()
+    }
+}
+
+/// What a reply streamed so far, so that a reply that fails keeps it in the log.
+#[derive(Default)]
+struct Received {
+    text: String,
+    thinking: String,
+}
+
+impl Received {
+    fn forward(&mut self, event: StreamEvent, events: &UnboundedSender<Event>) {
+        let event = match event {
+            StreamEvent::Text(text) => {
+                self.text.push_str(&text);
+                Event::MessageDelta { kind: DeltaKind::Text, text }
+            }
+            StreamEvent::Thinking(text) => {
+                self.thinking.push_str(&text);
+                Event::MessageDelta { kind: DeltaKind::Thinking, text }
+            }
+            StreamEvent::Retry { attempt, delay_ms, reason } => Event::Retry { attempt, delay_ms, reason },
+            StreamEvent::ToolCallStarted { .. } => return,
+        };
+        let _ = events.send(event);
+    }
+
+    /// The assistant message of a reply that failed with `error`.
+    fn into_error(self, model: &str, error: String) -> Message {
+        let mut content = Vec::new();
+        if !self.thinking.is_empty() {
+            content.push(Block::Thinking { text: self.thinking, signature: None, redacted: None });
+        }
+        if !self.text.is_empty() {
+            content.push(Block::Text { text: self.text });
+        }
+        Message::Assistant {
+            content,
+            model: model.to_owned(),
+            usage: Usage::default(),
+            stop: StopReason::Error,
+            error: Some(error),
+        }
+    }
+}
+
+/// Turns output chunks into text without splitting a character that straddles two chunks.
+#[derive(Default)]
+struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let complete = self.pending.len() - incomplete_tail(&self.pending);
+        let text = String::from_utf8_lossy(&self.pending[..complete]).into_owned();
+        self.pending.drain(..complete);
+        text
+    }
+
+    fn finish(&mut self) -> String {
+        let text = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        text
+    }
+}
+
+/// The length of a UTF-8 sequence at the end of `bytes` that has started but is not complete.
+fn incomplete_tail(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let byte = bytes[bytes.len() - back];
+        if byte & 0xC0 != 0x80 {
+            let needed = match byte {
+                0xC0..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF7 => 4,
+                _ => 1,
+            };
+            return if needed > back { back } else { 0 };
+        }
+    }
+    0
+}
+
+/// The approver of interactive modes: a question goes out as an `ApprovalRequest` event and waits for
+/// `AgentHandle::answer`; `ApprovalResolved` follows once its `approval` entry is written.
+struct Asking {
+    events: UnboundedSender<Event>,
+    open: Mutex<HashMap<String, oneshot::Sender<Answer>>>,
+}
+
+impl Asking {
+    fn new(events: UnboundedSender<Event>) -> Asking {
+        Asking { events, open: Mutex::new(HashMap::new()) }
+    }
+
+    fn answer(&self, id: &str, answer: Answer) {
+        match lock(&self.open).remove(id) {
+            Some(sender) => {
+                let _ = sender.send(answer);
+            }
+            None => tracing::debug!(%id, "an answer arrived for a question that is not open"),
+        }
+    }
+}
+
+impl Approver for Asking {
+    fn ask(&self, question: Question) -> oneshot::Receiver<Answer> {
+        let (sender, receiver) = oneshot::channel();
+        lock(&self.open).insert(question.id.clone(), sender);
+        let _ = self.events.send(Event::ApprovalRequest { question });
+        receiver
+    }
+
+    fn resolved(&self, id: &str, answer: &'static str) {
+        lock(&self.open).remove(id);
+        let _ = self.events.send(Event::ApprovalResolved { id: id.to_owned(), answer: answer.to_owned() });
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Appends on a blocking thread, since an append syncs the log; awaited, so that an entry is durable before it is
+/// reported or used.
+async fn append(session: &SharedSession, ty: EntryType, data: &impl Serialize) -> Result<Entry> {
+    let value = serde_json::to_value(data)?;
+    let session = session.clone();
+    let entry =
+        tokio::task::spawn_blocking(move || lock(&session).append(ty, value)).await.map_err(AgentError::LogTask)??;
+    Ok(entry)
+}
+
+fn canonical(path: &Path, what: &'static str) -> Result<PathBuf> {
+    std::fs::canonicalize(path).map_err(|source| AgentError::Path { what, path: path.to_path_buf(), source })
+}
+
+/// The tree size and signature of the newest seal in the session's `seals` directory, from the file names
+/// (`<size>_<utc>.json` or `.asc`).
+fn newest_seal(dir: &Path) -> Option<(u64, bool)> {
+    let entries = std::fs::read_dir(dir.join("seals")).ok()?;
+    entries
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            let (size, _) = name.split_once('_')?;
+            let signed = name.ends_with(".asc");
+            (signed || name.ends_with(".json")).then_some((size.parse::<u64>().ok()?, signed))
+        })
+        .max()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_character_split_across_chunks_is_shown_whole() {
+        let mut stream = Utf8Stream::default();
+        let bytes = "aé€😀".as_bytes();
+        let mut shown = String::new();
+        for byte in bytes {
+            shown.push_str(&stream.push(std::slice::from_ref(byte)));
+        }
+        shown.push_str(&stream.finish());
+        assert_eq!(shown, "aé€😀");
+        assert_eq!(stream.push(b"\xff ok"), "\u{fffd} ok");
+    }
+
+    #[test]
+    fn a_failed_reply_keeps_what_arrived() {
+        let received = Received { text: "par".into(), thinking: "hm".into() };
+        let message = received.into_error("m", "broken".into());
+        let Message::Assistant { content, stop, error, .. } = message else { panic!() };
+        assert_eq!(
+            content,
+            [
+                Block::Thinking { text: "hm".into(), signature: None, redacted: None },
+                Block::Text { text: "par".into() }
+            ]
+        );
+        assert_eq!((stop, error.as_deref()), (StopReason::Error, Some("broken")));
+    }
+}

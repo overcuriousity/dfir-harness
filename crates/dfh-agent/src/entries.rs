@@ -74,7 +74,6 @@ pub(crate) struct ImageEntry {
 
 /// The `session` and `resume` payload. `model`, `system_prompt` and `builder` are `None` exactly when the session
 /// has no model (`run-tool`): there are no requests to rebuild.
-#[cfg_attr(not(test), allow(dead_code))] // written by the agent and read by the rebuilder
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SessionEntry {
     pub harness: HarnessEntry,
@@ -91,14 +90,12 @@ pub(crate) struct SessionEntry {
     pub builder: Option<u32>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HarnessEntry {
     pub version: String,
     pub binary_sha256: String,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SandboxEntry {
     /// "auto" or "off".
@@ -109,7 +106,6 @@ pub(crate) struct SandboxEntry {
 
 /// The model of a `session`, `resume` or `model_change` entry (spec 8.2): enough to rebuild a request body, and
 /// what the harness knows about where the model came from.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ModelIdentity {
     pub name: String,
@@ -129,7 +125,6 @@ pub(crate) struct ModelIdentity {
 }
 
 /// The `model_request` payload: the hash of the exact body sent and what is needed to rebuild it.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ModelRequestEntry {
     pub body_sha256: String,
@@ -143,7 +138,6 @@ pub(crate) struct ModelRequestEntry {
     pub thinking_replayed: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Purpose {
