@@ -34,7 +34,7 @@ pub fn run(cli: Cli, context: &Context) -> Result<i32> {
         Some(Command::Seal { session, sign_unsigned }) => seal::run(context, &session, sign_unsigned),
         Some(Command::Sessions) => later("sessions", 4),
         Some(Command::RunTool(flags)) => run_tool::run(context, &flags),
-        None => later("The agent", 3),
+        None => crate::modes::run(context, &cli.agent),
     }
 }
 

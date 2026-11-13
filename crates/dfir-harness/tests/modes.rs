@@ -1,0 +1,457 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+//! Print and JSON mode: the built binary against the fake model server on loopback, with real workers.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use dfh_provider::testkit::{FakeServer, Reply};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_dfir-harness");
+
+/// Configuration, data and working directories under the cargo target directory (the runner refuses /tmp), and
+/// a fake model server that `config.toml` points at.
+struct Env {
+    server: FakeServer,
+    root: PathBuf,
+    work: PathBuf,
+    _dir: TempDir,
+    // Last: the server's tasks run on it.
+    _runtime: tokio::runtime::Runtime,
+}
+
+struct Ran {
+    stdout: String,
+    stderr: String,
+    code: i32,
+}
+
+impl Ran {
+    /// The directory named by the `session: ` line on stderr.
+    fn session_dir(&self) -> PathBuf {
+        session_line(&self.stderr).unwrap_or_else(|| panic!("no session line in {}", self.stderr))
+    }
+
+    fn entries(&self) -> Vec<Value> {
+        entries(&self.session_dir())
+    }
+
+    fn entry(&self, ty: &str) -> Value {
+        self.entries().into_iter().find(|entry| entry["type"] == ty).unwrap()
+    }
+
+    fn sandbox(&self) -> &str {
+        self.stderr.lines().find_map(|line| line.strip_prefix("sandbox: ")).unwrap()
+    }
+}
+
+fn session_line(stderr: &str) -> Option<PathBuf> {
+    stderr.lines().find_map(|line| line.strip_prefix("session: ")).map(PathBuf::from)
+}
+
+fn entries(dir: &Path) -> Vec<Value> {
+    let log = std::fs::read_to_string(dir.join("log.jsonl")).unwrap();
+    log.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn model_table(name: &str, url: &str, model: &str) -> String {
+    format!(
+        "[models.{name}]\napi = \"openai\"\nbase_url = \"{url}\"\nname = \"{model}\"\ncontext_window = 65536\n\
+         max_tokens = 1024\n"
+    )
+}
+
+impl Env {
+    fn new(script: Vec<Reply>) -> Env {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let server = runtime.block_on(FakeServer::start(script));
+        let dir = tempfile::Builder::new().prefix("modes-").tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("note.txt"), "hello\n").unwrap();
+        let env = Env { server, root, work, _dir: dir, _runtime: runtime };
+        env.write_config(&format!("default_model = \"local\"\n\n{}", env.model("local", "fake-model")));
+        env
+    }
+
+    fn model(&self, name: &str, model: &str) -> String {
+        model_table(name, &self.server.url(), model)
+    }
+
+    fn config_dir(&self) -> PathBuf {
+        self.root.join("config").join("dfir-harness")
+    }
+
+    fn sessions_root(&self) -> PathBuf {
+        self.root.join("data").join("dfir-harness").join("sessions")
+    }
+
+    fn write_config(&self, text: &str) {
+        std::fs::create_dir_all(self.config_dir()).unwrap();
+        std::fs::write(self.config_dir().join("config.toml"), text).unwrap();
+    }
+
+    /// The session directories, of every working directory.
+    fn sessions(&self) -> Vec<PathBuf> {
+        let Ok(keys) = std::fs::read_dir(self.sessions_root()) else { return Vec::new() };
+        keys.flat_map(|key| std::fs::read_dir(key.unwrap().path()).unwrap()).map(|dir| dir.unwrap().path()).collect()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(BIN);
+        command
+            .args(args)
+            .current_dir(&self.work)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &self.root)
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"));
+        command
+    }
+
+    /// Runs the binary; `stdin` is a pipe holding the text, or the null device.
+    fn run(&self, args: &[&str], stdin: Option<&str>) -> Ran {
+        let mut command = self.command(args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+        let mut child = command.spawn().unwrap();
+        if let Some(text) = stdin {
+            child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        Ran {
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            code: output.status.code().unwrap_or(-1),
+        }
+    }
+
+    /// The text of every message the server received, as one string per request.
+    fn received(&self) -> Vec<String> {
+        self.server.requests().iter().map(Value::to_string).collect()
+    }
+
+    /// The system message of the `n`th request.
+    fn system_prompt(&self, n: usize) -> String {
+        let request = &self.server.requests()[n];
+        let first = &request["messages"][0];
+        assert_eq!(first["role"], "system", "{request}");
+        first["content"].as_str().unwrap().to_string()
+    }
+}
+
+fn text(t: &str) -> Reply {
+    Reply::Text(t.into())
+}
+
+fn chunk(delta: Value, finish: Option<&str>) -> String {
+    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}).to_string()
+}
+
+fn types(entries: &[Value]) -> Vec<String> {
+    entries.iter().map(|entry| entry["type"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn print_mode_writes_the_final_text_and_exits_0() {
+    let env = Env::new(vec![text("hello")]);
+    let ran = env.run(&["-p", "hi"], None);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.stdout, "hello\n");
+    assert!(ran.stderr.lines().any(|line| line.starts_with("sandbox: ")), "{}", ran.stderr);
+    assert!(ran.stderr.lines().any(|line| line.starts_with("session: ")), "{}", ran.stderr);
+    assert_eq!(types(&ran.entries()), ["session", "message", "model_request", "message", "close"]);
+}
+
+#[test]
+fn print_mode_with_a_tool_call_prints_only_the_final_text() {
+    let env =
+        Env::new(vec![Reply::ToolCalls(vec![("read".into(), r#"{"path":"note.txt"}"#.into())]), text("it says hello")]);
+    let ran = env.run(&["-p", "what does note.txt say?"], None);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.stdout, "it says hello\n");
+    assert!(types(&ran.entries()).contains(&"tool_result".to_string()));
+}
+
+#[test]
+fn print_mode_exits_1_when_the_run_ends_in_an_error() {
+    let failure =
+        || Reply::Raw { status: 500, headers: vec![("retry-after".into(), "0".into())], body: "broken".into() };
+    let env = Env::new(vec![failure(), failure(), failure()]);
+    let ran = env.run(&["-p", "hi"], None);
+    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.stdout, "");
+    let last = ran.stderr.lines().last().unwrap();
+    let message = ran.entries().into_iter().rfind(|entry| entry["type"] == "message").unwrap();
+    assert_eq!(message["data"]["stop"], "error");
+    assert_eq!(message["data"]["error"], "the server answered 500: broken");
+    assert_eq!(
+        last,
+        format!("The request to model `local` at {} failed: the server answered 500: broken.", env.server.url())
+    );
+    assert_eq!(ran.entries().last().unwrap()["type"], "close");
+}
+
+#[test]
+fn print_mode_exits_1_on_length() {
+    let env = Env::new(vec![Reply::Sse(vec![
+        chunk(json!({"role": "assistant", "content": "partial"}), None),
+        chunk(json!({}), Some("length")),
+        "[DONE]".into(),
+    ])]);
+    let ran = env.run(&["-p", "hi"], None);
+    assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.stdout, "partial\n");
+    assert_eq!(
+        ran.stderr.lines().last().unwrap(),
+        "The reply reached the output limit of model `local`; raise models.local.max_tokens for longer replies."
+    );
+}
+
+#[test]
+fn print_mode_prints_an_empty_line_for_a_reply_with_only_thinking() {
+    let env = Env::new(vec![Reply::Sse(vec![
+        chunk(json!({"role": "assistant", "reasoning_content": "hm"}), None),
+        chunk(json!({}), Some("stop")),
+        "[DONE]".into(),
+    ])]);
+    let ran = env.run(&["-p", "hi"], None);
+    assert_eq!((ran.code, ran.stdout.as_str()), (0, "\n"), "{}", ran.stderr);
+}
+
+#[test]
+fn print_mode_reads_the_prompt_from_stdin_when_no_argument_is_given() {
+    let env = Env::new(vec![text("hello")]);
+    let ran = env.run(&["-p"], Some("what is in note.txt?\n"));
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.stdout, "hello\n");
+    let prompt = ran.entries().into_iter().find(|entry| entry["type"] == "message").unwrap();
+    assert_eq!(prompt["data"]["content"], json!([{"type": "text", "text": "what is in note.txt?"}]));
+    assert!(env.received()[0].contains("what is in note.txt?"));
+}
+
+#[test]
+fn an_empty_prompt_is_refused() {
+    let env = Env::new(vec![]);
+    for (args, stdin) in [(&["-p"][..], Some("")), (&["-p"], Some(" \n")), (&["-p"], None), (&["-p", ""], None)] {
+        let ran = env.run(args, stdin);
+        assert_eq!((ran.code, ran.stderr.as_str()), (2, "No prompt given.\n"), "{args:?} {stdin:?}");
+    }
+    let ran = env.run(&["--mode", "json"], Some(""));
+    assert_eq!((ran.code, ran.stderr.as_str(), ran.stdout.as_str()), (2, "No prompt given.\n", ""));
+    assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn json_mode_prints_the_session_header_then_one_event_per_line() {
+    let env = Env::new(vec![text("hello")]);
+    let ran = env.run(&["--mode", "json", "hi"], None);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    let lines: Vec<Value> = ran.stdout.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let dir = ran.session_dir();
+    let id = dir.file_name().unwrap().to_str().unwrap().split_once('_').unwrap().1.to_string();
+    assert_eq!(
+        lines[0],
+        json!({"type": "session", "id": id, "dir": dir, "model": "local", "sandbox": ran.sandbox(),
+               "network": "public", "profile": "analysis"})
+    );
+    assert!(lines[1..].iter().all(|line| line["type"].is_string()), "{}", ran.stdout);
+    let kinds: Vec<&str> = lines[1..].iter().map(|line| line["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds.first(), Some(&"run_start"), "{}", ran.stdout);
+    assert!(kinds.contains(&"message_end"), "{}", ran.stdout);
+    assert_eq!(lines.last().unwrap(), &json!({"type": "run_end", "outcome": "done"}));
+}
+
+#[test]
+fn the_flags_override_the_config() {
+    let env = Env::new(vec![text("hello")]);
+    env.write_config(&format!(
+        "default_model = \"local\"\n\n[network]\nmode = \"ask\"\n\n[sandbox]\nlevel = \"auto\"\n\n{}",
+        env.model("local", "fake-model")
+    ));
+    let ran = env.run(&["--mode", "json", "--network", "off", "--profile", "triage", "--sandbox", "off", "hi"], None);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    let header: Value = serde_json::from_str(ran.stdout.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        (&header["network"], &header["profile"], &header["sandbox"]),
+        (&json!("off"), &json!("triage"), &json!("off"))
+    );
+    let data = &ran.entry("session")["data"];
+    assert_eq!((&data["network"], &data["profile"]), (&json!("off"), &json!("triage")));
+    assert_eq!(data["sandbox"]["requested"], "off");
+    assert_eq!(ran.sandbox(), "off");
+}
+
+#[test]
+fn model_selects_a_named_model_and_an_unknown_name_lists_the_known_ones() {
+    let env = Env::new(vec![text("hello")]);
+    env.write_config(&format!(
+        "default_model = \"local\"\n\n{}\n{}",
+        env.model("local", "fake-model"),
+        env.model("other", "other-model")
+    ));
+    let ran = env.run(&["-p", "--model", "other", "hi"], None);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert_eq!(env.server.requests()[0]["model"], "other-model");
+    assert_eq!(ran.entry("session")["data"]["model"]["name"], "other");
+    let ran = env.run(&["-p", "--model", "nope", "hi"], None);
+    assert_eq!((ran.code, ran.stderr.as_str()), (1, "No model named `nope`. The models are: local, other.\n"));
+    assert_eq!(env.sessions().len(), 1);
+}
+
+#[test]
+fn a_missing_default_model_is_refused_before_a_session_is_created() {
+    let env = Env::new(vec![]);
+    let refusal = "config.toml names no model; add a [models.<name>] table and default_model.\n";
+    env.write_config("[network]\nmode = \"off\"\n");
+    let ran = env.run(&["-p", "hi"], None);
+    assert_eq!((ran.code, ran.stderr.as_str()), (1, refusal));
+    // A model table, but no default_model to choose it.
+    env.write_config(&env.model("local", "fake-model"));
+    let ran = env.run(&["-p", "hi"], None);
+    assert_eq!((ran.code, ran.stderr.as_str()), (1, refusal));
+    assert!(env.sessions().is_empty());
+    assert!(env.server.raw_requests().is_empty());
+}
+
+#[test]
+fn an_unreadable_api_key_file_is_refused_with_the_key_name() {
+    let env = Env::new(vec![]);
+    let key = env.root.join("missing-key");
+    env.write_config(&format!(
+        "default_model = \"local\"\n\n{}api_key_file = \"{}\"\n",
+        env.model("local", "fake-model"),
+        key.display()
+    ));
+    let ran = env.run(&["-p", "hi"], None);
+    assert_eq!(ran.code, 1, "{}", ran.stderr);
+    assert_eq!(ran.stderr.lines().count(), 1, "{}", ran.stderr);
+    assert!(ran.stderr.contains("models.local.api_key_file"), "{}", ran.stderr);
+    assert!(ran.stderr.contains(&key.display().to_string()), "{}", ran.stderr);
+    assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn the_context_file_and_the_config_agents_md_are_appended_to_the_system_prompt() {
+    let env = Env::new(vec![text("one"), text("two")]);
+    std::fs::write(env.config_dir().join("AGENTS.md"), "Config context marker.\n").unwrap();
+    std::fs::write(env.work.join("AGENTS.md"), "Workdir context marker.\n").unwrap();
+    let given = env.root.join("case.md");
+    std::fs::write(&given, "Given context marker.\n").unwrap();
+    let ran = env.run(&["-p", "hi"], None);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let prompt = env.system_prompt(0);
+    assert!(prompt.contains("\n\nConfig context marker."), "{prompt}");
+    assert!(!prompt.contains("Workdir context marker"), "{prompt}");
+    assert_eq!(ran.entry("session")["data"]["system_prompt"], prompt.as_str());
+    let ran = env.run(&["-p", "--context", given.to_str().unwrap(), "hi"], None);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let prompt = env.system_prompt(1);
+    assert!(prompt.contains("\n\nGiven context marker."), "{prompt}");
+    assert!(!prompt.contains("Config context marker") && !prompt.contains("Workdir context marker"), "{prompt}");
+    let ran = env.run(&["-p", "--context", env.root.join("absent.md").to_str().unwrap(), "hi"], None);
+    assert_eq!(ran.code, 1, "{}", ran.stderr);
+    assert!(ran.stderr.contains("absent.md") && ran.stderr.lines().count() == 1, "{}", ran.stderr);
+    assert_eq!(env.sessions().len(), 2);
+}
+
+#[test]
+fn ro_paths_are_canonical_in_the_session_entry_and_a_missing_one_is_refused() {
+    let env = Env::new(vec![text("hello")]);
+    let evidence = env.root.join("evidence");
+    std::fs::create_dir(&evidence).unwrap();
+    let ran = env.run(&["-p", "--ro", "../work/../evidence/", "hi"], None);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.entry("session")["data"]["ro_paths"], json!([evidence]));
+    let missing = env.root.join("no-such-input");
+    let ran = env.run(&["-p", "--ro", missing.to_str().unwrap(), "hi"], None);
+    assert_eq!(ran.code, 1, "{}", ran.stderr);
+    assert_eq!(ran.stderr.lines().count(), 1, "{}", ran.stderr);
+    assert!(ran.stderr.contains(&missing.display().to_string()), "{}", ran.stderr);
+    assert_eq!(env.sessions().len(), 1);
+}
+
+#[test]
+fn the_session_of_a_print_run_verifies() {
+    let env = Env::new(vec![Reply::ToolCalls(vec![("read".into(), r#"{"path":"note.txt"}"#.into())]), text("done")]);
+    let ran = env.run(&["-p", "hi"], None);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let dir = ran.session_dir();
+    let verified = env.run(&["verify", dir.to_str().unwrap()], None);
+    assert_eq!(verified.code, 0, "{}\n{}", verified.stdout, verified.stderr);
+}
+
+#[test]
+fn without_p_or_mode_the_binary_says_the_tui_arrives_in_stage_5() {
+    let env = Env::new(vec![]);
+    for args in [&["hi"][..], &[]] {
+        let ran = env.run(args, None);
+        assert_eq!(
+            (ran.code, ran.stderr.as_str()),
+            (2, "The terminal interface arrives in stage 5; use -p or --mode json until then.\n")
+        );
+    }
+    assert!(env.sessions().is_empty());
+}
+
+/// Reads stderr on a thread until the `session: ` line; the rest is returned when the child ends.
+fn wait_for_session(child: &mut Child) -> (PathBuf, std::thread::JoinHandle<String>) {
+    let stderr = child.stderr.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stderr).lines() {
+            let line = line.unwrap();
+            if let Some(dir) = line.strip_prefix("session: ") {
+                let _ = sender.send(PathBuf::from(dir));
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    let dir = receiver.recv_timeout(Duration::from_secs(60)).expect("a session line");
+    (dir, reader)
+}
+
+#[test]
+fn sigint_closes_and_seals_the_session_before_exiting_130() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+
+    for signal in [Signal::SIGINT, Signal::SIGTERM] {
+        let env = Env::new(vec![Reply::Stall]);
+        let mut child = env
+            .command(&["-p", "hi"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (dir, reader) = wait_for_session(&mut child);
+        // The run is busy once the model has the request.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while env.server.requests().is_empty() {
+            assert!(Instant::now() < deadline, "the model request never arrived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        kill(Pid::from_raw(i32::try_from(child.id()).unwrap()), signal).unwrap();
+        let status = child.wait().unwrap();
+        let stderr = reader.join().unwrap();
+        assert_eq!(status.code(), Some(130), "{signal}: {stderr}");
+        let logged = entries(&dir);
+        assert_eq!(logged.last().unwrap()["type"], "close", "{signal}: {stderr}");
+        let seals: Vec<String> = std::fs::read_dir(dir.join("seals"))
+            .unwrap()
+            .map(|seal| seal.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let size = logged.len();
+        assert!(seals.iter().any(|name| name.starts_with(&format!("{size}_"))), "{signal}: {seals:?}");
+    }
+}

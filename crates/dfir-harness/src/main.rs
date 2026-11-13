@@ -1,10 +1,10 @@
 mod cli;
 mod commands;
-// Config sections beyond `log` are read by later stages.
-#[cfg_attr(not(test), allow(dead_code))]
 mod config;
 mod error;
+mod modes;
 mod paths;
+mod setup;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -26,7 +26,7 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(error) => {
             eprintln!("{error}");
-            ExitCode::from(1)
+            ExitCode::from(if matches!(error, error::CliError::Usage(_)) { 2 } else { 1 })
         }
     }
 }

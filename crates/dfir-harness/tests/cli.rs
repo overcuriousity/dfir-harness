@@ -267,11 +267,14 @@ fn a_usage_error_exits_2() {
 #[test]
 fn later_stage_commands_say_when_they_arrive() {
     let Some(env) = Env::new(false) else { return };
-    for (args, text) in
-        [(&["sessions"][..], "sessions arrives in stage 4."), (&["hello"][..], "The agent arrives in stage 3.")]
-    {
+    for (args, code, text) in [
+        (&["sessions"][..], 1, "sessions arrives in stage 4."),
+        (&["hello"][..], 2, "The terminal interface arrives in stage 5; use -p or --mode json until then."),
+        (&["--mode", "rpc", "hello"][..], 2, "RPC mode arrives in stage 4."),
+        (&["-p", "-c", "hello"][..], 2, "Resuming a session arrives in stage 4."),
+    ] {
         let ran = env.run(args);
-        assert_eq!((ran.code, ran.stderr.trim_end()), (1, text));
+        assert_eq!((ran.code, ran.stderr.trim_end()), (code, text), "{args:?}");
     }
 }
 
@@ -284,7 +287,10 @@ fn run_flags_before_a_subcommand_select_it_and_apply_to_it() {
     assert!(ran.stdout.starts_with("[t1 ok]\nhello"), "{}", ran.stdout);
     assert!(ran.stderr.lines().any(|line| line == "sandbox: off"), "{}", ran.stderr);
     let ran = env.run(&["--sandbox", "off", "hello"]);
-    assert_eq!((ran.code, ran.stderr.trim_end()), (1, "The agent arrives in stage 3."));
+    assert_eq!(
+        (ran.code, ran.stderr.trim_end()),
+        (2, "The terminal interface arrives in stage 5; use -p or --mode json until then.")
+    );
 }
 
 #[test]

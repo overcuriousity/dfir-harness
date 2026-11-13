@@ -799,7 +799,19 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
   `dfh_sandbox::worker_main` and exit, before anything creates a thread. Otherwise parse the CLI, load the config,
   build a `tokio` runtime, run the mode.
 - JSON mode prints `{"type":"session","id","dir","model","sandbox","network","profile"}` first, then one `Event` per
-  line.
+  line, up to and including the run's `RunEnd`.
+- Print and JSON mode (stage 3, `modes/`): `setup::agent_config(&Config, &AgentArgs, exe, workdir) -> Result<AgentConfig>`
+  makes every refusal before a session exists, each one sentence with exit 1: no model ("config.toml names no model;
+  add a [models.<name>] table and default_model."), an unknown `--model` or `default_model` ("No model named `X`. The
+  models are: a, b."), a context file or `--ro` path that cannot be read; an unreadable `models.<name>.api_key_file`
+  is refused by `load`, naming that key. The prompt is the argument, else stdin when it is not a terminal; an empty one
+  is "No prompt given." (exit 2, `CliError::Usage`). The context file is `--context FILE`, else `<config dir>/AGENTS.md`
+  when it exists. stderr: `session: <dir>`, `sandbox: <summary>`, `warning: <message>` per `Warning` event. Print mode
+  writes the text blocks of the last assistant `MessageEnd`, joined by newlines, plus a newline, for `Done` and
+  `Length`; for any outcome but `Done` one sentence on stderr and exit 1 (`Error`: "The request to model `<name>` at
+  <base_url> failed: <error>."). SIGINT or SIGTERM: `shutdown` (close and seal), exit 130. A closed stdout in JSON mode
+  shuts the agent down quietly, exit 1. Without `-p` or `--mode`: "The terminal interface arrives in stage 5; use -p or
+  --mode json until then." (exit 2); `--mode rpc` and `-c`/`-r` likewise name stage 4.
 
 ## I9. RPC (stage 4)
 

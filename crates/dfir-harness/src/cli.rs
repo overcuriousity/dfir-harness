@@ -120,9 +120,7 @@ impl RunFlags {
     }
 }
 
-// Parsed now so the grammar is fixed; the agent that reads them arrives in stage 3.
 #[derive(Debug, Args)]
-#[allow(dead_code)]
 pub struct AgentArgs {
     pub prompt: Option<String>,
     #[command(flatten)]
