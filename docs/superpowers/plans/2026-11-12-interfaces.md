@@ -504,6 +504,8 @@ pub mod testkit { pub struct FakeServer; /* I5 testkit below */ }
   `idle_timeout_s + ceil(body_len / 32 KiB)` seconds (the body upload happens inside that wait); body reads get
   `idle_timeout_s`. Once the stop reason has arrived, a stream that goes quiet or breaks is complete. A `Connect`
   message names the endpoint URL (no user name or password) and the error's source chain.
+- The client follows no redirect, in `send` and in `server_info` (`reqwest::redirect::Policy::none()`): a hop would
+  carry the key and the conversation to a host that was not configured. A 3xx answer is `Status`, not retried.
 - A tool call whose arguments cannot be repaired carries `arguments: Value::String(<raw text>)`.
 - `testkit::FakeServer::start(script: Vec<Reply>) -> FakeServer` (async); `url() -> String` (base URL);
   `requests() -> Vec<serde_json::Value>` (bodies received, in order, `GET /models` excluded);

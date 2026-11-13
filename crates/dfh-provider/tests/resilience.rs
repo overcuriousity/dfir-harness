@@ -496,6 +496,50 @@ async fn a_base_url_with_a_trailing_slash_is_joined_with_one_slash() {
     }
 }
 
+#[tokio::test]
+async fn a_redirect_is_not_followed_so_the_key_and_the_conversation_stay_with_the_configured_host() {
+    const KEY: &str = "sk-redirect-secret";
+    for api in APIS {
+        let target = FakeServer::start(vec![Reply::Text("elsewhere".into())]).await;
+        let location = format!("{}/{}", target.url(), path(api));
+        let server = FakeServer::start(vec![raw(307, &[("location", &location)], "")]).await;
+        let mut model = config(api, &server.url());
+        model.api_key = Some(KEY.into());
+        let (outcome, events) = send_with(model.clone(), &CancellationToken::new()).await;
+        assert!(matches!(outcome, Err(ProviderError::Status { code: 307, .. })), "{api:?}: {outcome:?}");
+        assert!(retries(&events).is_empty(), "{api:?}: a redirect is not retried");
+        assert_eq!(server.requests().len(), 1, "{api:?}");
+        // The `GET /models` of the start is not followed either.
+        model.base_url = redirecting(&format!("{}/models", target.url())).await;
+        assert_eq!(Client::new(&model).unwrap().server_info().await, None, "{api:?}");
+        assert!(target.raw_requests().is_empty(), "{api:?}: {:?}", target.raw_requests());
+    }
+}
+
+/// A server that answers every request with a 307 to `location`; returns its base URL.
+async fn redirecting(location: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let answer = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    });
+    url
+}
+
 /// `f` for both formats at once (the real-time retry tests wait seconds), in the order of `APIS`.
 async fn both<F: std::future::Future>(f: impl Fn(Api) -> F) -> [(Api, F::Output); 2] {
     let (openai, anthropic) = tokio::join!(f(Api::Openai), f(Api::Anthropic));

@@ -77,11 +77,15 @@ pub struct Client {
 
 impl Client {
     /// Builds the client. It ignores the proxy variables of the environment and uses a proxy only when the
-    /// model names one; TLS goes through `rustls` with the `ring` provider (D22).
+    /// model names one; TLS goes through `rustls` with the `ring` provider (D22). It follows no redirect: a hop
+    /// would take the key and the conversation to a host that was not configured, so a 3xx is a `Status` error.
     pub fn new(model: &ModelConfig) -> Result<Client> {
         // An error means a provider is already installed, which is what is wanted.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut builder = reqwest::Client::builder().no_proxy().connect_timeout(CONNECT_TIMEOUT);
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT);
         if let Some(proxy) = &model.proxy {
             let proxy = reqwest::Proxy::all(proxy)
                 .map_err(|e| ProviderError::Config(format!("the proxy of model `{}` is unusable: {e}", model.name)))?;
