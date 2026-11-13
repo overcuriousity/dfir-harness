@@ -20,3 +20,23 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `dfh-agent`: an HTTP proxy for network calls (`CONNECT` and plain HTTP) that asks for private addresses and, in `ask` mode, public ones, and logs every connection.
 - `dfh-agent`: the tool runner: policy, approvals, the worker, stored outputs and the `tool_call`, `tool_result`, `approval` and `net` entries.
 - Command `run-tool [--ro PATH]... [--profile …] [--network …] [--sandbox …]`: one tool call from JSON on stdin in a new session, asking on the terminal where one is open.
+- `dfh-provider`: message types and streaming clients for Chat Completions and Anthropic Messages (`reasoning_content`/`reasoning`, estimated usage when none is reported). The client ignores proxy environment variables and uses only `models.<name>.proxy`, follows no redirect, and never shows the API key, or a user name and password of a URL, in diagnostics.
+- `dfh-provider`: tool-call tolerance: JSON repair, schema validation with coercion, and `<tool_call>` text recovered on Chat Completions and logged as recovered.
+- `dfh-provider`: three attempts with 2 s and 4 s waits or `Retry-After` (at most 60 s), context-overflow detection, an idle timeout, and an abort that keeps what arrived.
+- `dfh-agent`: the four tool definitions, the system prompt, and context builder version 1 (aborted results for unanswered calls, image placeholders, repeated call ids renamed, thinking replay rules).
+- `dfh-agent`: the agent and its turn loop with events; `session` and `resume` entries with the model's identity (its URL without user name or password), the system prompt and the builder version; `model_request` entries with the hash of the exact body.
+- `--hash-inputs` / `log.hash_inputs`: an `inputs` entry at start and close, written with an `error` when the hash did not complete, and warnings for changed and unreadable entries and for mount points below an input that are not hashed.
+- Print mode (`-p`, prompt from the argument or stdin) and JSON mode (`--mode json`), with the flags `--ro`, `--profile`, `--model`, `--network`, `--sandbox`, `--context` and `--hash-inputs`; exit codes 0, 1, 2 and 130; SIGINT and SIGTERM close and seal the session, and during the start also cancel the input hash, which is announced on stderr; instructions load only from `<config dir>/AGENTS.md` or `--context`.
+- `verify` rebuilds every model request from the log: `request_mismatch` fails, `request_unchecked` is a note.
+
+### Changed
+
+- The input listing escapes paths, lists `error`, `mount`, `link` and `special` lines, walks each file once and walks a root that is a mount point.
+- Run flags before `run-tool` apply to it; other agent arguments before a subcommand are a usage error.
+- `run-tool` prints its result before reporting a failed close; commands end quietly on a closed pipe, and `verify` still exits with its verdict there.
+- A missing `log.seal_dir` is no longer created; creating or attaching a session waits up to a second for a lock; one startup probe per start; the `api_key_file` error names its key.
+
+### Fixed
+
+- A cancel while a program is hashed always ends as an aborted call.
+- An input equal to a bound path is named as reachable in a network call.
