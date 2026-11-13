@@ -463,8 +463,32 @@ fn the_session_of_a_print_run_verifies() {
     let ran = env.run(&["-p", "hi"], None);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let dir = ran.session_dir();
-    let verified = env.run(&["verify", dir.to_str().unwrap()], None);
+    let verified = env.run(&["verify", dir.to_str().unwrap(), "--verbose"], None);
     assert_eq!(verified.code, 0, "{}\n{}", verified.stdout, verified.stderr);
+    // Every request hash was rebuilt, none left unchecked.
+    assert!(!verified.stdout.contains("request_unchecked"), "{}", verified.stdout);
+}
+
+#[test]
+fn verify_reports_request_mismatch_for_a_log_whose_message_was_edited_and_resealed() {
+    let env = Env::new(vec![Reply::ToolCalls(vec![("read".into(), r#"{"path":"note.txt"}"#.into())]), text("done")]);
+    let ran = env.run(&["-p", "what does note.txt say?"], None);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let dir = ran.session_dir();
+    let log = std::fs::read_to_string(dir.join("log.jsonl")).unwrap();
+    let edited = log.replacen(r#""text":"what does note.txt say?""#, r#""text":"what does note.txt not say?""#, 1);
+    assert_ne!(edited, log);
+    std::fs::write(dir.join("log.jsonl"), edited).unwrap();
+    for name in seals(&dir) {
+        std::fs::remove_file(dir.join("seals").join(name)).unwrap();
+    }
+    let sealed = env.run(&["seal", dir.to_str().unwrap()], None);
+    assert_eq!(sealed.code, 0, "{}\n{}", sealed.stdout, sealed.stderr);
+    let verified = env.run(&["verify", dir.to_str().unwrap()], None);
+    assert_eq!(verified.code, 1, "{}\n{}", verified.stdout, verified.stderr);
+    let failures: Vec<&str> = verified.stdout.lines().filter(|line| line.starts_with("FAIL ")).collect();
+    assert_eq!(failures.len(), 2, "{}", verified.stdout);
+    assert!(failures.iter().all(|line| line.starts_with("FAIL request_mismatch: ")), "{}", verified.stdout);
 }
 
 #[test]

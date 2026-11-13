@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use dfh_agent::Rebuilder;
 use dfh_session::{Gpg, VerifyOptions, verify};
 
 use super::{Context, print, resolve};
@@ -22,7 +23,7 @@ pub fn run(context: &Context, session: &str, verbose: bool, seal_dir: SealDir) -
         SealDir::Given(dir) => Some(dir),
         SealDir::None => None,
     };
-    let options = VerifyOptions { gpg: gpg.as_ref(), seal_dir: seal_dir.as_deref(), rebuilder: None };
+    let options = VerifyOptions { gpg: gpg.as_ref(), seal_dir: seal_dir.as_deref(), rebuilder: Some(&Rebuilder) };
     let report = verify(&dir, &options)?;
     if !print(&report.render(verbose))? {
         return Ok(0);

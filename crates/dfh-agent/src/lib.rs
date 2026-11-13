@@ -13,6 +13,7 @@ mod netclass;
 mod policy;
 mod prompt;
 mod proxy;
+mod rebuild;
 mod runner;
 mod tools;
 mod truncate;
@@ -28,6 +29,7 @@ pub use policy::{
     BUILTIN_PROGRAMS, Decision, NetworkMode, PolicyRequest, Profile, RuleSet, Rules, decide, host_matches,
 };
 pub use prompt::{PromptEnv, system_prompt};
+pub use rebuild::Rebuilder;
 pub use runner::{
     CallHook, CallLogged, InputsHashed, MAX_STORED_OUTPUT, RunnerConfig, SandboxSettings, SharedSession, ToolCall,
     ToolOutcome, ToolRunner,

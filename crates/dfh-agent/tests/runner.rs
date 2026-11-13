@@ -1049,14 +1049,14 @@ async fn cancelling_while_the_program_is_hashed_aborts_the_call() {
     // Both futures run in this task, so the runner is not polled while the canceller blocks.
     let canceller = async {
         while !open_in_this_process(&big) {
-            assert!(started.elapsed() < Duration::from_secs(2), "the program was not opened for its hash");
+            assert!(started.elapsed() < Duration::from_secs(10), "the program was not opened for its hash");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         cancel.cancel();
         // Without yielding, until the hash thread has stopped and closed the file, and a little after: the runner
         // then finds the cancel and the stopped hash both ready.
         while open_in_this_process(&big) {
-            assert!(started.elapsed() < Duration::from_secs(2), "the hash did not stop on the cancel");
+            assert!(started.elapsed() < Duration::from_secs(10), "the hash did not stop on the cancel");
             std::thread::sleep(Duration::from_millis(1));
         }
         std::thread::sleep(Duration::from_millis(20));

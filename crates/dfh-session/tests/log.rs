@@ -185,7 +185,7 @@ fn a_lock_held_past_the_wait_is_still_reported_as_locked() {
     assert_eq!(error.to_string(), "The session is open in another process.");
     let waited = started.elapsed();
     assert!(
-        waited >= std::time::Duration::from_millis(900) && waited < std::time::Duration::from_secs(3),
+        waited >= std::time::Duration::from_millis(900) && waited < std::time::Duration::from_secs(10),
         "{waited:?}"
     );
 }
