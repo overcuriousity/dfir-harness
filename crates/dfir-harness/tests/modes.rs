@@ -59,10 +59,44 @@ fn entries(dir: &Path) -> Vec<Value> {
 }
 
 fn model_table(name: &str, url: &str, model: &str) -> String {
+    model_table_for("openai", name, url, model)
+}
+
+/// A `[models.<name>]` table for the wire format `api` ("openai" or "anthropic").
+fn model_table_for(api: &str, name: &str, url: &str, model: &str) -> String {
     format!(
-        "[models.{name}]\napi = \"openai\"\nbase_url = \"{url}\"\nname = \"{model}\"\ncontext_window = 65536\n\
+        "[models.{name}]\napi = \"{api}\"\nbase_url = \"{url}\"\nname = \"{model}\"\ncontext_window = 65536\n\
          max_tokens = 1024\n"
     )
+}
+
+/// The endpoint path the fake server saw for each scripted request.
+fn endpoints(env: &Env) -> Vec<String> {
+    env.server.raw_requests().into_iter().filter(|r| r.method == "POST").map(|r| r.path).collect()
+}
+
+/// Points the config at the fake server with the wire format `api`.
+fn use_api(env: &Env, api: &str) {
+    env.write_config(&format!(
+        "default_model = \"local\"\n\n{}",
+        model_table_for(api, "local", &env.server.url(), "fake-model")
+    ));
+}
+
+/// The path each wire format posts to.
+fn endpoint(api: &str) -> &'static str {
+    if api == "anthropic" { "/messages" } else { "/chat/completions" }
+}
+
+/// `verify` of the session in `dir`: its exit code and stdout, every request rebuilt.
+fn verified(env: &Env, dir: &Path) {
+    let verified = env.run(&["verify", dir.to_str().unwrap(), "--verbose"], None);
+    assert_eq!(verified.code, 0, "{}\n{}", verified.stdout, verified.stderr);
+    assert!(!verified.stdout.contains("request_unchecked"), "{}", verified.stdout);
+}
+
+fn read_note() -> Reply {
+    Reply::ToolCalls(vec![("read".into(), r#"{"path":"note.txt"}"#.into())])
 }
 
 impl Env {
@@ -193,6 +227,24 @@ fn print_mode_with_a_tool_call_prints_only_the_final_text() {
     assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
     assert_eq!(ran.stdout, "it says hello\n");
     assert!(types(&ran.entries()).contains(&"tool_result".to_string()));
+}
+
+#[test]
+fn print_mode_completes_a_run_with_a_tool_call_in_both_wire_formats() {
+    for api in ["openai", "anthropic"] {
+        let env = Env::new(vec![read_note(), text("it says hello")]);
+        use_api(&env, api);
+        let ran = env.run(&["-p", "what does note.txt say?"], None);
+        assert_eq!(ran.code, 0, "{api}: {}\n{}", ran.stdout, ran.stderr);
+        assert_eq!(ran.stdout, "it says hello\n", "{api}");
+        assert_eq!(endpoints(&env), [endpoint(api), endpoint(api)], "{api}");
+        assert_eq!(ran.entry("session")["data"]["model"]["api"], api);
+        let result = ran.entry("tool_result");
+        assert!(result["data"]["text"].as_str().unwrap().contains("hello"), "{api}: {result}");
+        // The second request carries the call's result back in the format's own shape.
+        assert!(env.received()[1].contains("hello"), "{api}: {}", env.received()[1]);
+        verified(&env, &ran.session_dir());
+    }
 }
 
 #[test]
@@ -355,6 +407,50 @@ fn json_mode_prints_the_session_header_then_one_event_per_line() {
     assert_eq!(kinds.first(), Some(&"run_start"), "{}", ran.stdout);
     assert!(kinds.contains(&"message_end"), "{}", ran.stdout);
     assert_eq!(lines.last().unwrap(), &json!({"type": "run_end", "outcome": "done"}));
+}
+
+#[test]
+fn json_mode_completes_a_run_with_a_tool_call_in_both_wire_formats() {
+    for api in ["openai", "anthropic"] {
+        let env = Env::new(vec![read_note(), text("it says hello")]);
+        use_api(&env, api);
+        let ran = env.run(&["--mode", "json", "what does note.txt say?"], None);
+        assert_eq!(ran.code, 0, "{api}: {}\n{}", ran.stdout, ran.stderr);
+        assert_eq!(endpoints(&env), [endpoint(api), endpoint(api)], "{api}");
+        let lines: Vec<Value> = ran.stdout.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let start = lines.iter().find(|line| line["type"] == "tool_start").unwrap_or_else(|| panic!("{api}"));
+        assert_eq!((&start["tool"], &start["arguments"]["path"]), (&json!("read"), &json!("note.txt")), "{api}");
+        let end = lines.iter().find(|line| line["type"] == "tool_end").unwrap();
+        assert_eq!((&end["call"], &end["is_error"]), (&start["call"], &json!(false)), "{api}: {end}");
+        let ends: Vec<&Value> = lines.iter().filter(|line| line["type"] == "message_end").collect();
+        let last = &ends.last().unwrap()["message"];
+        assert_eq!(last["content"], json!([{"type": "text", "text": "it says hello"}]), "{api}");
+        assert_eq!(lines.last().unwrap(), &json!({"type": "run_end", "outcome": "done"}), "{api}");
+        verified(&env, &ran.session_dir());
+    }
+}
+
+#[test]
+fn hash_inputs_writes_an_inputs_entry_at_start_and_close_and_the_session_verifies() {
+    let env = Env::new(vec![read_note(), text("done")]);
+    let evidence = env.root.join("evidence");
+    std::fs::create_dir(&evidence).unwrap();
+    std::fs::write(evidence.join("a"), "hello").unwrap();
+    let ran = env.run(&["-p", "--hash-inputs", "--ro", evidence.to_str().unwrap(), "hi"], None);
+    assert_eq!(ran.code, 0, "{}\n{}", ran.stdout, ran.stderr);
+    assert!(ran.stderr.lines().any(|line| line == "inputs: hashing the read-only inputs"), "{}", ran.stderr);
+    let logged = ran.entries();
+    let inputs: Vec<&Value> = logged.iter().filter(|entry| entry["type"] == "inputs").map(|e| &e["data"]).collect();
+    assert_eq!(inputs.len(), 2, "{:?}", types(&logged));
+    assert_eq!(
+        (&inputs[0]["phase"], &inputs[0]["files"], &inputs[0]["bytes"]),
+        (&json!("start"), &json!(1), &json!(5))
+    );
+    assert_eq!((&inputs[1]["phase"], &inputs[1]["matches"]), (&json!("close"), &json!(true)));
+    assert_eq!(inputs[0]["listing"], inputs[1]["listing"]);
+    assert_eq!(types(&logged)[..2], ["session", "inputs"]);
+    assert_eq!(types(&logged).last().unwrap(), "close");
+    verified(&env, &ran.session_dir());
 }
 
 #[test]
