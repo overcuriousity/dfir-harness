@@ -271,7 +271,7 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 | `tool_result` | agent, 2 | `{"call","exit","signal","timed_out","duration_ms","output":BlobRef\|null,"output_capped":bool,"truncated":bool,"applied":Applied\|null,"is_error":bool,"text","image":{"mime","data"}\|null}` |
 | `approval` | agent, 2 | `{"id":"a3","kind":"exec"\|"connect","call","subject","detail":{…},"answer":"once"\|"directory"\|"always"\|"deny"\|"timeout"\|"withdrawn","note"}` |
 | `net` | agent, 2 | `{"call","host","port","address","decision":"allow"\|"deny","by","bytes_up","bytes_down","duration_ms"}` |
-| `inputs` | agent, 3 | `{"phase":"start"\|"close","listing":BlobRef,"files","bytes","matches":bool\|null,"changed":[…]}` |
+| `inputs` | agent, 3 | `{"phase":"start"\|"close","listing":BlobRef,"files","bytes","matches":bool\|null,"changed":[…]}`; `start`: matches null, changed []; `close`: null too when the start hash failed; changed: at most 20 escaped paths |
 | `compaction` | agent, 4 | `{"summary","first_kept":"<entry id>","tokens_before"}` |
 | `model_change` | agent, 4 | `{"model":ModelIdentity}` |
 | `label` | agent, 4 | `{"target":"<entry id>","label":string\|null}` |
@@ -595,12 +595,18 @@ impl ToolRunner {
     pub fn set_call_hook(&mut self, hook: CallHook);
     pub async fn run(&self, call: ToolCall, provider_id: Option<String>, cancel: &CancellationToken,
                      on_output: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ToolOutcome>;
+    /// Lists and hashes the `--ro` paths in a worker (`ToolRequest::HashTree`, D18) for the `inputs` entries; not a
+    /// tool call (no id, no `tool_call`/`tool_result`, no hook). Refuses (`AgentError::HashInputs`) when the view
+    /// check fails; the timeout is `max_timeout_s`; with no `--ro` paths no worker runs and the listing is empty.
+    pub async fn hash_inputs(&self, cancel: &CancellationToken) -> Result<InputsHashed>;
     /// Logs a call that does not run (D25) and returns its error result: a `tool_call` entry with `policy` deny,
     /// `by` and `reason` = `message`, `sandbox` null, `network` false and the default limits, then the `tool_result`;
     /// the text is `[t12 error]` and `message`. It does not check the view (nothing is going to run).
     pub async fn reject(&self, tool: &str, arguments: serde_json::Value, provider_id: Option<String>,
                         by: &'static str, message: String) -> Result<ToolOutcome>;
 }
+pub struct InputsHashed { pub files: u64, pub bytes: u64,
+    pub listing: Vec<u8> }                                           // the worker's listing bytes (I4)
 pub struct CallLogged { pub call: String, pub tool: String, pub arguments: serde_json::Value, pub network: bool }
 pub type CallHook = Arc<dyn Fn(&CallLogged) + Send + Sync>;
 pub struct ToolOutcome { pub call: String, pub text: String, pub image: Option<(String, String)>,

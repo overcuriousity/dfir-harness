@@ -141,6 +141,15 @@ pub struct ToolOutcome {
     pub sandbox_change: Option<(String, String)>,
 }
 
+/// What [`ToolRunner::hash_inputs`] returns: the counts and the listing as the worker produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputsHashed {
+    pub files: u64,
+    pub bytes: u64,
+    /// One line per entry (I4); empty with no `--ro` paths.
+    pub listing: Vec<u8>,
+}
+
 pub struct ToolRunner {
     config: RunnerConfig,
     view: FsView,
@@ -356,6 +365,70 @@ impl ToolRunner {
         };
         let run = Run { id, request: prepared.request, limits, network: entry.network, expected, group };
         self.execute(run, cancel, on_output).await
+    }
+
+    /// Lists and hashes every `--ro` path in a worker (D18), for the `inputs` entries. It is not a tool call: no
+    /// id, no `tool_call` entry. It refuses when an input or a directory above one changed since the start, runs
+    /// under the sandbox's limits with `max_timeout_s` as its timeout, and fails with the reason when the worker
+    /// does. With no `--ro` paths it starts no worker.
+    pub async fn hash_inputs(&self, cancel: &CancellationToken) -> Result<InputsHashed> {
+        if self.view.ro_paths.is_empty() {
+            return Ok(InputsHashed { files: 0, bytes: 0, listing: Vec::new() });
+        }
+        let fail = |reason: String| Err(AgentError::HashInputs(reason));
+        if let Some(message) = self.guarded.iter().find_map(Guarded::changed) {
+            return fail(message);
+        }
+        let settings = &self.config.sandbox;
+        let limits = self.default_limits(settings.max_timeout_s.max(1));
+        let group = self.call_group("inputs", &limits);
+        let limits = Limits {
+            memory_mb: limits.memory_mb,
+            pids: limits.pids,
+            timeout_s: limits.timeout_s,
+            cgroup: group.as_ref().map(|group| group.path().to_path_buf()),
+        };
+        let request = WorkerRequest {
+            tool: ToolRequest::HashTree { roots: self.view.ro_paths.clone() },
+            call: CallKind::Analysis,
+            level: settings.level,
+            view: self.view.clone(),
+            limits,
+            env: settings.env.clone(),
+        };
+        let mut sink = Sink {
+            writer: None,
+            answer_max: usize::try_from(self.config.max_stored_output).unwrap_or(usize::MAX),
+            stored: 0,
+            cap: 0,
+            tail: Tail::default(),
+            answer: Some(Vec::new()),
+            on_output: None,
+            failed: None,
+        };
+        let waited = self.wait_worker(&request, &mut sink, cancel, group.as_ref()).await;
+        release(group).await;
+        let report = match waited {
+            Waited::Aborted => return fail("it was aborted".into()),
+            Waited::Failed(message) => {
+                return fail(format!("the sandbox worker failed: {}", message.trim_end_matches('.')));
+            }
+            Waited::Reported(report) => report,
+        };
+        if report.timed_out {
+            return fail(format!("it did not end within {} seconds", settings.max_timeout_s));
+        }
+        if let (None, Some(error)) = (report.exit, &report.error) {
+            return fail(error.trim_end_matches('.').to_owned());
+        }
+        let answer = sink.answer.unwrap_or_default();
+        match serde_json::from_slice::<BuiltinResult>(answer.trim_ascii()) {
+            Ok(BuiltinResult::Hashed { files, bytes, listing, .. }) => {
+                Ok(InputsHashed { files, bytes, listing: listing.into_bytes() })
+            }
+            Ok(BuiltinResult::Error { message }) => fail(message.trim_end_matches('.').to_owned()),
+            _ => fail("the sandbox worker gave no answer that could be read".into()),
+        }
     }
 
     /// Logs a call that does not run (D25) and returns its error result.
@@ -652,7 +725,8 @@ impl ToolRunner {
         };
         let started = Instant::now();
         let mut sink = Sink {
-            writer,
+            writer: Some(writer),
+            answer_max: BUILTIN_MAX,
             stored: 0,
             cap: if exec {
                 self.config.max_stored_output
@@ -673,6 +747,7 @@ impl ToolRunner {
         release(run.group).await;
         failure.check()?;
         let Sink { writer, stored, tail, answer, .. } = sink;
+        let Some(writer) = writer else { return Err(AgentError::Output(io::Error::other("the output has no writer"))) };
         let output = tokio::task::spawn_blocking(move || writer.finish())
             .await
             .map_err(|error| AgentError::Output(io::Error::other(error)))??;
@@ -1415,7 +1490,10 @@ type OnOutput<'a> = &'a mut (dyn FnMut(&[u8]) + Send);
 
 /// Where the worker's stdout goes: the blob up to the cap (D4), the tail, the caller, and for a built-in its answer.
 struct Sink<'a> {
-    writer: BlobWriter,
+    /// `None` for the hash of the inputs, whose answer is stored by the caller as the listing.
+    writer: Option<BlobWriter>,
+    /// The most of a built-in's answer that is kept.
+    answer_max: usize,
     stored: u64,
     cap: u64,
     tail: Tail,
@@ -1428,17 +1506,17 @@ impl Sink<'_> {
     fn push(&mut self, bytes: &[u8]) {
         let room = usize::try_from(self.cap.saturating_sub(self.stored)).unwrap_or(usize::MAX);
         let kept = &bytes[..bytes.len().min(room)];
-        if !kept.is_empty() {
-            match self.writer.write_all(kept) {
+        if let (false, Some(writer)) = (kept.is_empty(), &mut self.writer) {
+            match writer.write_all(kept) {
                 Ok(()) => self.stored += kept.len() as u64,
                 Err(error) => self.failed = Some(error),
             }
         }
         self.tail.push(bytes);
         if let Some(answer) = &mut self.answer
-            && answer.len() < BUILTIN_MAX
+            && answer.len() < self.answer_max
         {
-            answer.extend_from_slice(&bytes[..bytes.len().min(BUILTIN_MAX - answer.len())]);
+            answer.extend_from_slice(&bytes[..bytes.len().min(self.answer_max - answer.len())]);
         }
         if let Some(on_output) = &mut self.on_output {
             on_output(bytes);

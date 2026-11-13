@@ -33,6 +33,8 @@ pub enum AgentError {
     Output(std::io::Error),
     #[error("A session entry could not be encoded: {}.", sentence_tail(.0.to_string()))]
     Encode(#[from] serde_json::Error),
+    #[error("The read-only inputs could not be hashed: {}.", sentence_tail(.0.clone()))]
+    HashInputs(String),
     #[error("No model named `{0}` is configured; add a [models.{0}] table or choose another model.")]
     UnknownModel(String),
     #[error("The model client could not be set up: {}.", sentence_tail(.0.to_string()))]

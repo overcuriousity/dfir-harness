@@ -8,6 +8,7 @@ mod entries;
 mod error;
 mod events;
 mod facts;
+mod inputs;
 mod netclass;
 mod policy;
 mod prompt;
@@ -28,8 +29,8 @@ pub use policy::{
 };
 pub use prompt::{PromptEnv, system_prompt};
 pub use runner::{
-    CallHook, CallLogged, MAX_STORED_OUTPUT, RunnerConfig, SandboxSettings, SharedSession, ToolCall, ToolOutcome,
-    ToolRunner,
+    CallHook, CallLogged, InputsHashed, MAX_STORED_OUTPUT, RunnerConfig, SandboxSettings, SharedSession, ToolCall,
+    ToolOutcome, ToolRunner,
 };
 pub use tools::{parse_tool_call, tool_defs};
 

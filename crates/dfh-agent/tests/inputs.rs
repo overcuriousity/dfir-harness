@@ -1,0 +1,181 @@
+//! Hashing of the read-only inputs at start and at close (spec 8.5).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::fs;
+use std::path::PathBuf;
+
+use common::{Rig, types};
+use dfh_agent::Event;
+use dfh_provider::testkit::Reply;
+use dfh_sandbox::LevelRequest;
+use dfh_session::EntryType;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// A rig with `a` (5 bytes) and `sub/b` (empty) in an input directory, and the flag as given.
+async fn rig(hash: bool, level: LevelRequest) -> (Rig, PathBuf) {
+    let ro = std::cell::RefCell::new(PathBuf::new());
+    let rig = Rig::with(vec![], |config, base| {
+        let dir = base.join("evidence");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a"), "hello").unwrap();
+        fs::write(dir.join("sub/b"), "").unwrap();
+        config.runner.ro_paths = vec![dir.clone()];
+        config.runner.sandbox.level = level;
+        config.hash_inputs = hash;
+        *ro.borrow_mut() = dir;
+    })
+    .await;
+    (rig, ro.into_inner())
+}
+
+fn inputs(rig: &Rig) -> Vec<Value> {
+    rig.entries().into_iter().filter(|entry| entry.ty == EntryType::Inputs).map(|entry| entry.data).collect()
+}
+
+fn listing(rig: &Rig, entry: &Value) -> String {
+    let blob = entry["listing"]["blob"].as_str().unwrap();
+    fs::read_to_string(rig.session_dir.join("blobs").join(blob)).unwrap()
+}
+
+/// Shuts the agent down and returns every event up to its end.
+async fn shut_down(rig: &mut Rig) -> Vec<Event> {
+    rig.handle().clone().shutdown().await.unwrap();
+    let mut events = Vec::new();
+    while let Some(event) = rig.next_or_end().await {
+        events.push(event);
+    }
+    events
+}
+
+fn warnings(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Warning { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_inputs_are_listed_and_hashed_at_start() {
+    let (rig, ro) = rig(true, LevelRequest::Auto).await;
+    let entries = inputs(&rig);
+    assert_eq!(entries.len(), 1);
+    let start = &entries[0];
+    assert_eq!(start["phase"], "start");
+    assert_eq!((&start["files"], &start["bytes"]), (&json!(2), &json!(5)));
+    assert_eq!((&start["matches"], &start["changed"]), (&Value::Null, &json!([])));
+    let text = listing(&rig, start);
+    let ro = ro.display();
+    let expected = format!("{}  5  {ro}/a\n{EMPTY}  0  {ro}/sub/b\n", sha256_hex(b"hello"));
+    assert_eq!(text, expected);
+    assert_eq!(start["listing"]["size"], expected.len());
+    // Right after the session entry, before any prompt, and not a tool call.
+    assert_eq!(types(&rig.entries()), ["session", "inputs"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unchanged_inputs_match_at_close() {
+    let (mut rig, _) = rig(true, LevelRequest::Auto).await;
+    let events = shut_down(&mut rig).await;
+    assert_eq!(types(&rig.entries()), ["session", "inputs", "inputs", "close"]);
+    let entries = inputs(&rig);
+    assert_eq!(entries[1]["phase"], "close");
+    assert_eq!((&entries[1]["matches"], &entries[1]["changed"]), (&json!(true), &json!([])));
+    assert_eq!(entries[1]["listing"], entries[0]["listing"]);
+    assert!(warnings(&events).is_empty(), "{events:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_input_is_named_at_close() {
+    let (mut rig, ro) = rig(true, LevelRequest::Auto).await;
+    fs::write(ro.join("a"), "HELLO!").unwrap();
+    let events = shut_down(&mut rig).await;
+    let close = &inputs(&rig)[1];
+    assert_eq!(close["matches"], false);
+    assert_eq!(close["changed"], json!([format!("{}/a", ro.display())]));
+    assert_eq!((&close["files"], &close["bytes"]), (&json!(2), &json!(6)));
+    let warned = warnings(&events);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains('1'), "{}", warned[0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_and_removed_inputs_are_named_in_listing_order_and_at_most_twenty() {
+    let (mut rig, ro) = rig(true, LevelRequest::Auto).await;
+    fs::remove_file(ro.join("a")).unwrap();
+    for n in 0..25 {
+        fs::write(ro.join(format!("new{n:02}")), "x").unwrap();
+    }
+    let events = shut_down(&mut rig).await;
+    let close = &inputs(&rig)[1];
+    let changed: Vec<&str> = close["changed"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+    let ro = ro.display().to_string();
+    // `a` sorts before `new00`, and `sub/b` stays.
+    let mut expected = vec![format!("{ro}/a")];
+    expected.extend((0..19).map(|n| format!("{ro}/new{n:02}")));
+    assert_eq!(changed, expected);
+    assert!(warnings(&events)[0].contains("26"), "{:?}", warnings(&events));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_flag_no_inputs_entry_is_written() {
+    let (mut rig, _) = rig(false, LevelRequest::Auto).await;
+    shut_down(&mut rig).await;
+    assert_eq!(types(&rig.entries()), ["session", "close"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_sandbox_off_a_warning_says_hashing_is_the_only_detection() {
+    let (mut rig, _) = rig(true, LevelRequest::Off).await;
+    let first = rig.next().await;
+    let Event::Warning { message } = first else { panic!("{first:?}") };
+    assert!(message.contains("only"), "{message}");
+    assert_eq!(inputs(&rig).len(), 1);
+    shut_down(&mut rig).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_sandbox_on_there_is_no_such_warning_at_start() {
+    let (mut rig, _) = rig(true, LevelRequest::Auto).await;
+    let events = shut_down(&mut rig).await;
+    assert!(warnings(&events).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_read_only_paths_give_an_empty_listing() {
+    let mut rig = Rig::with(vec![Reply::Text("ok".into())], |config, _| config.hash_inputs = true).await;
+    let start = inputs(&rig).remove(0);
+    assert_eq!((&start["files"], &start["bytes"]), (&json!(0), &json!(0)));
+    assert_eq!(start["listing"]["size"], 0);
+    assert_eq!(listing(&rig, &start), "");
+    // A run in between writes neither a tool call nor anything else of the hash.
+    rig.run("hi").await;
+    shut_down(&mut rig).await;
+    assert_eq!(types(&rig.entries()).iter().filter(|t| *t == "tool_call").count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hash_that_fails_warns_and_writes_no_entry() {
+    let (mut rig, ro) = rig(true, LevelRequest::Auto).await;
+    // The input is swapped for another directory: the view check refuses the hash at close.
+    let moved = ro.with_file_name("evidence-moved");
+    fs::rename(&ro, &moved).unwrap();
+    fs::create_dir(&ro).unwrap();
+    let events = shut_down(&mut rig).await;
+    assert_eq!(inputs(&rig).len(), 1);
+    assert_eq!(types(&rig.entries()), ["session", "inputs", "close"]);
+    let warned = warnings(&events);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("could not be hashed"), "{}", warned[0]);
+}

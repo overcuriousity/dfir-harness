@@ -24,6 +24,7 @@ use crate::entries::{HarnessEntry, ModelRequestEntry, Purpose, SandboxEntry, Ses
 use crate::error::{AgentError, Result};
 use crate::events::{DeltaKind, Event, RunOutcome};
 use crate::facts;
+use crate::inputs;
 use crate::policy::{NetworkMode, Profile};
 use crate::prompt::{PromptEnv, system_prompt};
 use crate::proxy::BoxFuture;
@@ -101,7 +102,7 @@ impl Agent {
             seal_on_idle,
             gpg_key,
             seal_dir,
-            hash_inputs: _,
+            hash_inputs,
             interactive_approvals,
             harness_version,
         } = config;
@@ -190,6 +191,15 @@ impl Agent {
                 network: logged.network,
             });
         }));
+        // After the `session` entry and before any prompt; a failure warns and the session goes on.
+        let inputs_start = if hash_inputs {
+            let warn = |message: String| {
+                let _ = events.send(Event::Warning { message });
+            };
+            inputs::at_start(&runner, &session, &warn).await
+        } else {
+            None
+        };
         let core = Arc::new(Core {
             session,
             session_id,
@@ -204,6 +214,8 @@ impl Agent {
             current_call,
             seal,
             last_seal: Mutex::new(last_seal),
+            hash_inputs,
+            inputs_start,
         });
         let (commands, inbox) = unbounded_channel();
         tokio::spawn(actor(core, inbox, asking));
@@ -329,6 +341,10 @@ struct Core {
     seal: SealSettings,
     /// Tree size and signature of the newest seal.
     last_seal: Mutex<Option<(u64, bool)>>,
+    /// Hash the inputs at close as well.
+    hash_inputs: bool,
+    /// The listing of the `start` entry, for the comparison at close; `None` when it could not be made.
+    inputs_start: Option<Vec<u8>>,
 }
 
 /// Takes commands while a run goes on, so that questions are answered and state is reported during it. Runs
@@ -639,6 +655,10 @@ impl Core {
     /// Appends `close` and seals over it (spec 8.3: on close in either seal mode). A failed append still gets a
     /// seal over what is there; the first error is returned.
     async fn close(&self) -> Result<()> {
+        if self.hash_inputs {
+            let warn = |message: String| self.emit(Event::Warning { message });
+            inputs::at_close(&self.runner, &self.session, self.inputs_start.as_deref(), &warn).await;
+        }
         let closed = append(&self.session, EntryType::Close, &serde_json::json!({})).await;
         let sealed = self.seal(SealReason::Close).await;
         closed.and(sealed).map(drop)
