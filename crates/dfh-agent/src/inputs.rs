@@ -36,13 +36,17 @@ pub(crate) async fn at_start(
     warn: &(dyn Fn(String) + Sync),
 ) -> Result<Option<Vec<u8>>> {
     let listing = record("start", runner, session, None, warn).await?;
-    if listing.is_some() && runner.expected().level == "off" {
-        warn(OFF.into());
+    // Whether or not the hash worked: without a sandbox nothing else detects a change.
+    if let Some(message) = only_detection(&runner.expected().level) {
+        warn(message.into());
     }
     Ok(listing)
 }
 
-const OFF: &str = "The sandbox is off, so hashing the inputs is the only way to detect that they changed.";
+/// The start warning for a session whose calls run without a sandbox.
+fn only_detection(level: &str) -> Option<&'static str> {
+    (level == "off").then_some("The sandbox is off, so hashing the inputs is the only way to detect that they changed.")
+}
 
 /// Hashes the inputs again and writes the `close` entry, comparing with the listing of the start.
 pub(crate) async fn at_close(
@@ -206,6 +210,15 @@ mod tests {
         let session: SharedSession = std::sync::Arc::new(std::sync::Mutex::new(session));
         let stored = write(&session, "start", b"", 0, 0, None, vec![]).await;
         assert!(matches!(stored, Err(AgentError::Session(_))), "{stored:?}");
+    }
+
+    #[test]
+    fn only_a_session_without_a_sandbox_is_told_that_hashing_is_the_only_detection() {
+        // `at_start` asks this whether or not its hash worked (a failing start hash cannot be induced through
+        // the test rig, which starts the agent itself).
+        assert!(only_detection("off").is_some());
+        assert!(only_detection("full").is_none());
+        assert!(only_detection("degraded").is_none());
     }
 
     #[test]

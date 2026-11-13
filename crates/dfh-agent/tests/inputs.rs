@@ -194,6 +194,7 @@ async fn a_failed_hash_at_close_with_the_sandbox_off_does_not_repeat_the_only_de
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unreadable_entries_are_counted_in_a_warning() {
+    const NAME: &str = "unreadable_entries_are_counted_in_a_warning";
     let (mut rig, ro) = rig(true, LevelRequest::Auto).await;
     // A directory with mode 000 is unreadable, unless the test runs as root (checked below).
     let locked = ro.join("locked");
@@ -203,8 +204,7 @@ async fn unreadable_entries_are_counted_in_a_warning() {
     let readable = fs::read_dir(&locked).is_ok();
     fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     if readable {
-        // Running as root: the permission is not enforced, so there is nothing to count.
-        return;
+        return dfh_session::testkit::skip(NAME, "root, whose reads the permission bits do not stop");
     }
     assert!(warnings(&events).iter().any(|w| w.starts_with("1 entry under the read-only inputs could not be read")));
 }
