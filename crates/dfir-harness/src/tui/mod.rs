@@ -9,6 +9,7 @@ mod text;
 mod theme;
 mod transcript;
 
+mod approval;
 mod input;
 mod keys;
 mod status;

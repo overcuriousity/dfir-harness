@@ -49,6 +49,7 @@ impl App {
             key.modifiers.contains(KeyModifiers::ALT),
             key.modifiers.contains(KeyModifiers::SHIFT),
         );
+        self.clock = now;
         if let Some(actions) = self.overlay_key(key, now) {
             return actions;
         }

@@ -1,0 +1,20 @@
+---
+source: crates/dfir-harness/src/tui/approval.rs
+expression: "screen(&app, 60, 16)"
+---
+──────────────────────────────────────────────── ↓ 42 lines
+▲ Run a program?                                    a1 · t12
+  yara  /usr/bin/yara
+  yara argument-1 argument-2 argument-3 argument-4
+  argument-5 argument-6 argument-7 argument-8 argument-9
+  argument-10 argument-11 argument-12 argument-13
+  argument-14 argument-15 argument-16 argument-17
+  argument-18 argument-19 argument-20 argument-21
+  argument-22 argument-23 argument-24 argument-25
+  argument-26 argument-27 argument-28 argument-29
+  argument-30 argument-31 argument-32 argument-33
+  argument-34 argument-35 argument-36 argument-37
+  [o] once   [d] always in this directory   [a] always   [n]
+  no   [e] no, with a note
+›
+○ ready · local · 31% of 65k · ● sandbox full · net public

@@ -29,6 +29,11 @@ pub fn sanitise(text: &str) -> String {
     out
 }
 
+/// `sanitise`, for text that has to stay on one line: a newline becomes its picture too.
+pub fn one_line(text: &str) -> String {
+    sanitise(text).replace('\n', "␊")
+}
+
 /// The columns `text` takes on one row.
 pub fn width(text: &str) -> usize {
     text.graphemes(true).map(UnicodeWidthStr::width).sum()

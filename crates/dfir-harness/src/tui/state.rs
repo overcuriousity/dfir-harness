@@ -1,16 +1,17 @@
 //! The transcript model: what the agent's events have said so far.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
 use dfh_agent::{DeltaKind, Event, RunOutcome, State};
 use dfh_provider::{Block, Message, StopReason};
 use serde_json::Value;
 
+use super::approval::Dialog;
 use super::input::Input;
 use super::keys::Action;
-use super::text::sanitise;
+use super::text::{one_line, sanitise};
 use super::theme::{Status, Theme};
 
 /// The attempts the model client makes (spec 9).
@@ -63,6 +64,13 @@ pub struct App {
     pub(super) draft: String,
     /// When the first Ctrl+C of a quit came.
     pub(super) quit_armed: Option<Instant>,
+    /// The questions that wait for an answer; the first is shown.
+    pub(super) dialogs: VecDeque<Dialog>,
+    /// A page of a dialog's details and the last row they scroll to, as of the last draw.
+    pub(super) dialog_page: Cell<(usize, usize)>,
+    /// The time of the newest event, key or tick, for what counts down.
+    pub(super) clock: Instant,
+    pub(super) workdir: String,
 }
 
 impl App {
@@ -84,9 +92,24 @@ impl App {
             history_at: None,
             draft: String::new(),
             quit_armed: None,
+            dialogs: VecDeque::new(),
+            dialog_page: Cell::new((1, 0)),
+            clock: Instant::now(),
+            workdir: String::new(),
         };
         startup.into_iter().for_each(|item| app.push(item));
         app
+    }
+
+    /// The working directory, for the questions that name it.
+    pub fn with_workdir(mut self, workdir: &str) -> App {
+        workdir.clone_into(&mut self.workdir);
+        self
+    }
+
+    /// Time has passed: what counts down is drawn anew.
+    pub fn on_tick(&mut self, now: Instant) {
+        self.clock = now;
     }
 
     pub fn items(&self) -> &[Item] {
@@ -170,6 +193,7 @@ impl App {
 
     // No `_` arm: a new event has to be placed here before this compiles.
     pub fn on_event(&mut self, event: Event, now: Instant) {
+        self.clock = now;
         match event {
             Event::RunStart => self.state.busy = true,
             Event::RunEnd { outcome } => {
@@ -204,7 +228,7 @@ impl App {
             }
             Event::MessageEnd { message, .. } => self.message(message),
             Event::ToolStart { call, tool, arguments, network } => {
-                let summary = sanitise(&summary(&tool, &arguments));
+                let summary = one_line(&summary(&tool, &arguments));
                 self.known.insert(call.clone());
                 self.push(Item::Tool {
                     call,
@@ -329,12 +353,12 @@ impl App {
 
     /// The input has the keys: no dialog or picker is open.
     pub(super) fn typing(&self) -> bool {
-        true
+        self.dialogs.is_empty()
     }
 
     /// A key for whatever lies over the input; `None` when nothing does.
-    pub(super) fn overlay_key(&mut self, _key: crossterm::event::KeyEvent, _now: Instant) -> Option<Vec<Action>> {
-        None
+    pub(super) fn overlay_key(&mut self, key: crossterm::event::KeyEvent, now: Instant) -> Option<Vec<Action>> {
+        self.dialog_key(key, now)
     }
 
     pub(super) fn command(&mut self, _text: &str) -> Vec<Action> {
@@ -342,10 +366,6 @@ impl App {
     }
 
     pub(super) fn complete(&mut self) {}
-
-    fn asked(&mut self, _question: dfh_agent::Question, _now: Instant) {}
-
-    fn resolved(&mut self, _id: &str, _answer: &str, _now: Instant) {}
 }
 
 /// The text blocks of a message, an image as a placeholder.

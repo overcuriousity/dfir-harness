@@ -65,8 +65,7 @@ fn segments(state: &State, compacting: bool) -> Vec<Segment> {
         (false, false) => Segment::with(Status::Neutral, "ready"),
     };
     let mut segments = vec![activity, Segment::plain(state.model.clone())];
-    if state.context_window > 0 {
-        let percent = state.context_tokens.saturating_mul(100) / state.context_window;
+    if let Some(percent) = state.context_tokens.saturating_mul(100).checked_div(state.context_window) {
         let words = format!("{percent}% of {}", short(state.context_window));
         segments.push(match percent {
             95.. => Segment::with(Status::Failure, words),
