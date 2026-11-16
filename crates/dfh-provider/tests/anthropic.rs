@@ -495,8 +495,9 @@ async fn server_info_asks_models_with_the_key_and_version() {
     let server = FakeServer::start(vec![]).await;
     let mut model = config(&server.url());
     model.api_key = Some(KEY.into());
+    model.model = "fake".into();
     let client = Client::new(&model).unwrap();
-    assert_eq!(client.server_info().await, Some(json!({"data":[{"id":"fake"}]})));
+    assert_eq!(client.server_info().await, Some(json!({"id":"fake"})));
     let raw = server.raw_requests();
     assert_eq!((raw[0].method.as_str(), raw[0].path.as_str()), ("GET", "/models"));
     assert_eq!(raw[0].header("x-api-key"), Some(KEY));

@@ -68,8 +68,9 @@ async fn the_api_key_is_never_logged() {
         client.send(&body, &CancellationToken::new(), &mut |_| {}).await.unwrap();
         assert!(client.send(&body, &CancellationToken::new(), &mut |_| {}).await.is_err());
         client.send(&body, &CancellationToken::new(), &mut |_| {}).await.unwrap();
-        assert!(client.server_info().await.is_some());
+        client.server_info().await;
         let sent = server.raw_requests();
+        assert_eq!(sent.len(), 5, "{api:?}: the model requests and the question for the models");
         assert!(
             sent.iter().all(|r| r.header("authorization").or(r.header("x-api-key")).is_some_and(|v| v.contains(KEY))),
             "{api:?}: the key was sent"

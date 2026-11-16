@@ -379,7 +379,7 @@ async fn the_session_entry_records_the_facts_of_the_spec() {
         json!({
             "name": "local", "api": "openai", "base_url": rig.server.url(), "model": "fake-model",
             "max_tokens": 1024, "sampling": {}, "images": false, "context_window": 65536,
-            "file_sha256": null, "verified": false, "server": {"data": [{"id": "fake"}]},
+            "file_sha256": null, "verified": false, "server": {"id": "fake-model"},
         })
     );
     let prompt = data["system_prompt"].as_str().unwrap();

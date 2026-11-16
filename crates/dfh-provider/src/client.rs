@@ -157,14 +157,21 @@ impl Client {
         }
     }
 
-    /// `GET {base_url}/models` with the same authorisation: the parsed answer, or `None` on any failure.
+    /// `GET {base_url}/models` with the same authorisation: what the server says about this model, or `None`
+    /// on any failure. From an answer with a `data` array only the element whose `id` is the configured
+    /// model is kept (`None` without one): the list of a shared server names every model it hosts, and the
+    /// session records this one. An answer of another shape is kept whole.
     pub async fn server_info(&self) -> Option<Value> {
         let request = self.http.get(self.url("models")).timeout(INFO_TIMEOUT);
         let response = self.authorize(request).send().await.ok()?;
         if !response.status().is_success() {
             return None;
         }
-        serde_json::from_slice(&response.bytes().await.ok()?).ok()
+        let mut answer: Value = serde_json::from_slice(&response.bytes().await.ok()?).ok()?;
+        match answer.get_mut("data").and_then(Value::as_array_mut) {
+            Some(listed) => listed.iter_mut().find(|listed| listed["id"] == self.model.model.as_str()).map(Value::take),
+            None => Some(answer),
+        }
     }
 
     /// The key and, for Anthropic, the API version.
