@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the offline release bundles from the musl binaries in DIST/bin:
 # one archive per target (binary, install files, licences, SHA256SUMS) plus a vendored source archive.
-# Paths can be overridden: INSTALL_SH, AIRGAP, CONFIG.
+# Paths can be overridden: INSTALL_SH, AIRGAP, CONFIG, LICENSE.
 set -eu
 
 app=$1
@@ -10,9 +10,11 @@ dist=$3
 install_sh=${INSTALL_SH:-install.sh}
 airgap=${AIRGAP:-AIRGAP.md}
 config=${CONFIG:-config.example.toml}
+license=${LICENSE:-LICENSE}
 out="$dist/out"
 mkdir -p "$out"
 
+rm -rf "$dist/src"
 mkdir -p "$dist/src/.cargo"
 git archive --format=tar HEAD | tar -C "$dist/src" -xf -
 # The printed source replacement points at the build path; inside the archive it is ./vendor.
@@ -27,6 +29,8 @@ for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
   mkdir -p "$dir"
   install -m 0755 "$dist/bin/bin-$target/$app" "$dir/$app"
   printf '%s\n' "$app" > "$dir/name"
+  printf '%s\n' "$target" > "$dir/target"
+  cp "$license" "$dir/LICENSE"
   cp "$airgap" "$dir/AIRGAP.md"
   cp "$config" "$dir/config.example.toml"
   cp "$dist/THIRD-PARTY-LICENSES" "$dir/THIRD-PARTY-LICENSES"
