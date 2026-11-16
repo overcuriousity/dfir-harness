@@ -52,7 +52,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: shellcheck install.sh scripts/bundle.sh # repo-specific
+      - run: shellcheck install.sh scripts/*.sh # repo-specific
 
   sandbox:
     runs-on: ubuntu-latest
@@ -124,8 +124,36 @@ jobs:
         with:
           tool: cargo-zigbuild
       - run: cargo zigbuild --release --locked --target ${{ matrix.target }} --bin "$BIN"
+      - if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sh scripts/smoke.sh "target/${{ matrix.target }}/release/$BIN"
+      - if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user-static
+          sh scripts/smoke.sh "target/${{ matrix.target }}/release/$BIN" qemu-aarch64-static
+      - if: matrix.target == 'aarch64-unknown-linux-musl'
+        name: Clippy for aarch64, where the x86-only tests drop out
+        run: cargo-zigbuild clippy --target ${{ matrix.target }} --workspace --all-targets --all-features --locked -- -D warnings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.BIN }}-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ env.BIN }}
           if-no-files-found: error
+
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-about
+      - run: cargo build --locked --bin "$BIN"
+      - name: The committed THIRD-PARTY-LICENSES matches Cargo.lock
+        run: cargo about generate --locked about.hbs | diff -u THIRD-PARTY-LICENSES -
+      - run: BUNDLE_TEST_BUILD=1 sh scripts/test-bundle.sh
+      - run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sh scripts/test-install.sh
+      - run: sh scripts/test-docs.sh
