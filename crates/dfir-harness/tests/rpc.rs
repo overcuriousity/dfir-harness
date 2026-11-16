@@ -52,8 +52,13 @@ impl Client {
     }
 
     fn send_raw(&mut self, line: &str) {
+        self.send_bytes(line.as_bytes());
+    }
+
+    fn send_bytes(&mut self, line: &[u8]) {
         let stdin = self.stdin.as_mut().unwrap();
-        stdin.write_all(format!("{line}\n").as_bytes()).unwrap();
+        stdin.write_all(line).unwrap();
+        stdin.write_all(b"\n").unwrap();
         stdin.flush().unwrap();
     }
 
@@ -352,6 +357,20 @@ fn a_line_that_is_not_json_gets_an_error_response_with_a_null_id() {
 }
 
 #[test]
+fn a_line_that_is_not_utf8_gets_an_error_response_and_the_process_keeps_serving() {
+    let env = Env::new(vec![]);
+    let mut client = Client::start(&env, &[]);
+    client.send_bytes(b"{\"id\":\"1\",\"type\":\"get_state\",\"x\":\"\xff\xfe\"}");
+    assert_eq!(
+        client.line(),
+        json!({"type": "response", "id": null, "command": null, "success": false,
+               "error": "The line is not a JSON object: it is not UTF-8."})
+    );
+    client.ok("2", json!({"type": "get_state"}));
+    assert_eq!(client.close().0, 0);
+}
+
+#[test]
 fn a_missing_field_is_named() {
     let env = Env::new(vec![]);
     let mut client = Client::start(&env, &[]);
@@ -376,6 +395,26 @@ fn a_missing_field_is_named() {
     let (code, stderr) = client.close();
     assert_eq!(code, 0);
     assert_eq!(entries(&session_dir(&stderr)).len(), 2, "session and close: no command reached the agent");
+}
+
+#[test]
+fn a_message_that_is_empty_or_blank_is_refused_and_starts_no_run() {
+    let env = Env::new(vec![]);
+    let mut client = Client::start(&env, &[]);
+    for (name, message) in [("prompt", ""), ("prompt", " \n\t"), ("steer", ""), ("follow_up", "  ")] {
+        let response = client.call("1", json!({"type": name, "message": message}));
+        assert_eq!(
+            (response["success"].as_bool(), response["error"].as_str()),
+            (Some(false), Some(format!("`{name}` needs a non-empty `message`.").as_str())),
+            "{name} {message:?}"
+        );
+    }
+    let state = client.ok("2", json!({"type": "get_state"}));
+    assert_eq!(state["busy"], false);
+    let (code, stderr) = client.close();
+    assert_eq!(code, 0);
+    assert_eq!(entries(&session_dir(&stderr)).len(), 2, "session and close: no message reached the agent");
+    assert!(env.server.requests().is_empty());
 }
 
 #[test]
@@ -452,6 +491,16 @@ fn a_prompt_argument_is_refused_in_rpc_mode() {
     assert_eq!((ran.code, ran.stdout.as_str()), (2, ""));
     assert_eq!(ran.stderr, "RPC mode takes its prompts as commands on stdin, not as an argument.\n");
     assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn r_without_an_id_is_a_usage_error_in_rpc_mode_and_stdout_stays_empty() {
+    let env = Env::new(vec![text("ok")]);
+    let first = env.run(&["-p", "find the key"], None);
+    let ran = env.run(&["--mode", "rpc", "-r"], Some(""));
+    assert_eq!((ran.code, ran.stdout.as_str()), (2, ""));
+    assert_eq!(ran.stderr, "In RPC mode -r needs a session id; `dfir-harness sessions` lists them.\n");
+    assert_eq!(first.entries().len(), 5, "nothing was appended");
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! `run-tool`: one tool call from JSON on stdin, with no model, in a session of its own.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -10,6 +11,8 @@ use dfh_agent::{
 };
 use dfh_sandbox::{Applied, LevelRequest};
 use dfh_session::Session;
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
@@ -197,26 +200,100 @@ impl Approver for TtyApprover {
             if sender.is_closed() {
                 return;
             }
-            let _ = sender.send(ask_on(&mut tty, &question));
+            if let Some(answer) = ask_on(&mut tty, &question, &|| sender.is_closed()) {
+                let _ = sender.send(answer);
+            }
         });
         receiver
     }
 }
 
-fn ask_on(tty: &mut File, question: &Question) -> Answer {
+/// How often a waiting question looks whether it is still asked, in milliseconds.
+const LOOK_MS: u8 = 200;
+
+/// Asks until one of the choices is typed. `None` when `gone` says that the asker stopped waiting (a timeout, an
+/// abort): the question is taken back, so that the terminal is free for the next one.
+fn ask_on(tty: &mut File, question: &Question, gone: &dyn Fn() -> bool) -> Option<Answer> {
+    let denied = Some(Answer::Deny { note: None });
     loop {
-        if tty.write_all(prompt(question).as_bytes()).and_then(|()| tty.flush()).is_err() {
-            return Answer::Deny { note: None };
+        // What was typed before the question appeared answers nothing: it was not written with the question in view.
+        if discard_typed(tty).is_err() || say(tty, &prompt(question)).is_err() {
+            return denied;
         }
-        let mut line = String::new();
-        match BufReader::new(&*tty).read_line(&mut line) {
-            Ok(0) | Err(_) => return Answer::Deny { note: None },
-            Ok(_) => {}
-        }
-        if let Some(answer) = parse_answer(&line) {
-            return answer;
+        match read_line(tty, gone) {
+            Ok(Typed::Line(line)) => {
+                if let Some(answer) = parse_answer(&line) {
+                    return Some(answer);
+                }
+            }
+            Ok(Typed::Gone) => {
+                let _ = say(tty, "\nThis question is no longer open.\n");
+                return None;
+            }
+            Ok(Typed::Closed) | Err(_) => return denied,
         }
     }
+}
+
+fn say(mut tty: &File, text: &str) -> io::Result<()> {
+    tty.write_all(text.as_bytes())?;
+    tty.flush()
+}
+
+enum Typed {
+    Line(String),
+    /// The asker stopped waiting before a line was complete.
+    Gone,
+    /// The terminal has gone.
+    Closed,
+}
+
+/// Whether `tty` has something to read (or has gone) within `wait`.
+fn readable(tty: &File, wait: PollTimeout) -> io::Result<bool> {
+    let mut fds = [PollFd::new(tty.as_fd(), PollFlags::POLLIN)];
+    loop {
+        match poll(&mut fds, wait) {
+            Ok(ready) => return Ok(ready > 0),
+            Err(Errno::EINTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// One line, read byte by byte so that nothing after it is taken, and never blocking for longer than `LOOK_MS`.
+fn read_line(mut tty: &File, gone: &dyn Fn() -> bool) -> io::Result<Typed> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if gone() {
+            return Ok(Typed::Gone);
+        }
+        if !readable(tty, PollTimeout::from(LOOK_MS))? {
+            continue;
+        }
+        match tty.read(&mut byte) {
+            Ok(0) => return Ok(Typed::Closed),
+            Ok(_) if byte[0] == b'\n' => return Ok(Typed::Line(String::from_utf8_lossy(&line).into_owned())),
+            Ok(_) => line.push(byte[0]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Reads away the lines that wait in the terminal. A line that is still being typed stays with the terminal:
+/// only `tcflush` could drop it.
+fn discard_typed(mut tty: &File) -> io::Result<()> {
+    let mut typed = [0u8; 1024];
+    while readable(tty, PollTimeout::ZERO)? {
+        match tty.read(&mut typed) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 const CHOICES: &str = "[o]nce / [d]irectory / [a]lways / [n]o: ";
@@ -273,6 +350,11 @@ fn visible(text: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
     use super::*;
 
     fn question(kind: QuestionKind, subject: &str, detail: Value) -> Question {
@@ -307,6 +389,85 @@ mod tests {
         let text = prompt(&q);
         assert!(!text.chars().any(char::is_control), "{text:?}");
         assert!(text.contains(r"\u{1b}[2Jgone\n"), "{text}");
+    }
+
+    /// A socket pair in place of the terminal: the approver's end as a file, and the end the user types at.
+    fn terminal() -> (File, UnixStream) {
+        let (ours, user) = UnixStream::pair().unwrap();
+        user.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        (File::from(OwnedFd::from(ours)), user)
+    }
+
+    /// Reads what the approver wrote up to and including the next `marker`.
+    fn shown(user: &mut UnixStream, marker: &str) -> String {
+        let mut text = Vec::new();
+        let mut byte = [0u8; 1];
+        while !text.ends_with(marker.as_bytes()) {
+            assert_eq!(
+                user.read(&mut byte).unwrap(),
+                1,
+                "the terminal closed after {:?}",
+                String::from_utf8_lossy(&text)
+            );
+            text.push(byte[0]);
+        }
+        String::from_utf8(text).unwrap()
+    }
+
+    fn run(program: &str) -> Question {
+        question(QuestionKind::Exec, program, json!({"argv": [program]}))
+    }
+
+    #[test]
+    fn what_was_typed_before_a_question_appeared_does_not_answer_it() {
+        let (mut tty, mut user) = terminal();
+        user.write_all(b"o\nalways\n").unwrap();
+        let asking = std::thread::spawn(move || ask_on(&mut tty, &run("yara"), &|| false));
+        assert_eq!(shown(&mut user, CHOICES), format!("Run yara? {CHOICES}"));
+        user.write_all(b"n not now\n").unwrap();
+        assert_eq!(asking.join().unwrap(), Some(Answer::Deny { note: Some("not now".into()) }));
+    }
+
+    #[test]
+    fn a_question_whose_asker_stopped_waiting_is_taken_back_and_gives_no_answer() {
+        let (mut tty, mut user) = terminal();
+        let gone = Arc::new(AtomicBool::new(false));
+        let asker = gone.clone();
+        let asking = std::thread::spawn(move || ask_on(&mut tty, &run("yara"), &|| asker.load(Ordering::SeqCst)));
+        shown(&mut user, CHOICES);
+        gone.store(true, Ordering::SeqCst);
+        assert_eq!(shown(&mut user, ".\n"), "\nThis question is no longer open.\n");
+        assert_eq!(asking.join().unwrap(), None);
+    }
+
+    #[test]
+    fn questions_in_a_row_are_each_asked_and_answered_on_their_own() {
+        let (tty, mut user) = terminal();
+        let approver = TtyApprover { tty: Arc::new(Mutex::new(tty)) };
+        let programs = ["one", "two", "three"];
+        let mut waiting: Vec<(&str, oneshot::Receiver<Answer>)> =
+            programs.iter().map(|program| (*program, approver.ask(run(program)))).collect();
+        for _ in programs {
+            let prompt = shown(&mut user, CHOICES);
+            let program = programs.into_iter().find(|program| prompt == format!("Run {program}? {CHOICES}"));
+            let program = program.unwrap_or_else(|| panic!("one question at a time: {prompt:?}"));
+            // The second line is typed before the next question appears and must not answer it.
+            user.write_all(format!("n {program}\nalways\n").as_bytes()).unwrap();
+            let at = waiting.iter().position(|(asked, _)| *asked == program).unwrap();
+            let (_, receiver) = waiting.swap_remove(at);
+            assert_eq!(receiver.blocking_recv(), Ok(Answer::Deny { note: Some(program.to_string()) }));
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_none_of_the_choices_asks_again_and_a_closed_terminal_denies() {
+        let (mut tty, mut user) = terminal();
+        let asking = std::thread::spawn(move || ask_on(&mut tty, &run("yara"), &|| false));
+        shown(&mut user, CHOICES);
+        user.write_all(b"yes\n").unwrap();
+        assert_eq!(shown(&mut user, CHOICES), format!("Run yara? {CHOICES}"));
+        drop(user);
+        assert_eq!(asking.join().unwrap(), Some(Answer::Deny { note: None }));
     }
 
     #[test]

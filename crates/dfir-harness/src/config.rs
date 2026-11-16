@@ -319,6 +319,9 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
     };
     config.log.seal_dir = absolute_path(&config.log.seal_dir, home, "log.seal_dir")?;
     for (name, model) in &mut config.models {
+        for (key, value) in &model.sampling {
+            finite(value, &format!("models.{name}.sampling.{key}"))?;
+        }
         model.file = absolute_path(&model.file, home, &format!("models.{name}.file"))?;
         model.api_key_file = absolute_path(&model.api_key_file, home, &format!("models.{name}.api_key_file"))?;
         if !model.api_key_file.is_empty() {
@@ -333,6 +336,27 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
         }
     }
     Ok(config)
+}
+
+/// TOML has `nan` and `inf`, JSON has not: in a request such a value would silently become null.
+fn finite(value: &toml::Value, key: &str) -> Result<()> {
+    match value {
+        toml::Value::Float(x) if !x.is_finite() => {
+            let shown = if x.is_nan() {
+                "nan"
+            } else if *x > 0.0 {
+                "inf"
+            } else {
+                "-inf"
+            };
+            Err(bad(format!("{key} is {shown}, which no request can carry; set a finite number.")))
+        }
+        toml::Value::Array(items) => {
+            items.iter().enumerate().try_for_each(|(at, item)| finite(item, &format!("{key}[{at}]")))
+        }
+        toml::Value::Table(table) => table.iter().try_for_each(|(name, item)| finite(item, &format!("{key}.{name}"))),
+        _ => Ok(()),
+    }
 }
 
 #[derive(PartialEq)]
@@ -729,6 +753,26 @@ context_window = 65536
         let c =
             load(dir_with(MINIMUM).path(), &env(&[("DFIR_HARNESS__MODELS__LOCAL__SAMPLING__Top_P", "0.9")])).unwrap();
         assert_eq!(c.models["local"].sampling["Top_P"].as_float(), Some(0.9));
+    }
+
+    #[test]
+    fn a_sampling_value_that_is_not_a_finite_number_is_refused_naming_the_key() {
+        let cases = [
+            ("temperature = nan", "models.local.sampling.temperature", "nan"),
+            ("top_p = inf", "models.local.sampling.top_p", "inf"),
+            ("min_p = -inf", "models.local.sampling.min_p", "-inf"),
+            ("stop = [0.5, nan]", "models.local.sampling.stop[1]", "nan"),
+            ("logit_bias = { \"42\" = +inf }", "models.local.sampling.logit_bias.42", "inf"),
+        ];
+        for (line, key, value) in cases {
+            let d = dir_with(&format!("{MINIMUM}\n[models.local.sampling]\nseed = 7\n{line}\n"));
+            let err = load(d.path(), &BTreeMap::new()).unwrap_err().to_string();
+            assert_eq!(err, format!("config.toml: {key} is {value}, which no request can carry; set a finite number."));
+        }
+        let err = load(dir_with(MINIMUM).path(), &env(&[("DFIR_HARNESS__MODELS__LOCAL__SAMPLING__Top_P", "nan")]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("config.toml: models.local.sampling.Top_P is nan, "), "{err}");
     }
 
     #[test]

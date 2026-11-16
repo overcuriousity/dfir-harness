@@ -215,6 +215,67 @@ fn json_mode_prints_the_session_header_then_one_event_per_line() {
 }
 
 #[test]
+fn a_reader_that_leaves_after_the_first_line_ends_json_mode_quietly_with_a_closed_sealed_session() {
+    // dfir-harness --mode json hi | head -1
+    let pieces = (0..50).map(|n| format!("piece {n} ")).collect();
+    let env = Env::new(vec![Reply::Slow(pieces, Duration::from_millis(100))]);
+    let mut command = env.command(&["--mode", "json", "hi"]);
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut header = String::new();
+    stdout.read_line(&mut header).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&header).unwrap()["type"], "session");
+    drop(stdout);
+    let started = Instant::now();
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{stderr}");
+    assert!(started.elapsed() < Duration::from_secs(4), "the run was not cut short: {:?}", started.elapsed());
+    let unexpected: Vec<&str> = stderr
+        .lines()
+        .filter(|line| {
+            !["session: ", "sandbox: ", "warning: at the level "].iter().any(|known| line.starts_with(known))
+        })
+        .collect();
+    assert!(unexpected.is_empty(), "{stderr}");
+    let dir = session_line(&stderr).unwrap();
+    let logged = entries(&dir);
+    assert_eq!(types(&logged), ["session", "message", "model_request", "message", "close"]);
+    assert_eq!(logged[3]["data"]["stop"], "aborted");
+    assert!(sealed_to_the_end(&dir));
+}
+
+#[test]
+fn a_warning_of_the_agent_is_a_warning_line_on_stderr_in_print_and_json_mode() {
+    for mode in [&["-p"][..], &["--mode", "json"]] {
+        let env = Env::new(vec![text("hello")]);
+        // A seal folder that is missing (an unmounted drive): every seal warns that its copy was not written.
+        let seal_dir = env.root.join("no\u{1b}[31mdrive");
+        env.write_config(&format!(
+            "default_model = \"local\"\n\n[log]\nseal_dir = {}\n\n{}",
+            json!(seal_dir),
+            env.model("local", "fake-model")
+        ));
+        let ran = env.run(&[mode, &["hi"][..]].concat(), None);
+        assert_eq!(ran.code, 0, "{mode:?}: {}", ran.stderr);
+        let warnings: Vec<&str> = ran.stderr.lines().filter(|line| line.starts_with("warning: ")).collect();
+        // The seal after the run and the seal on close.
+        assert_eq!(warnings.len(), 2, "{mode:?}: {}", ran.stderr);
+        for warning in warnings {
+            assert!(warning.contains("no\\x1b[31mdrive"), "{mode:?}: the escape character is shown: {warning}");
+            assert!(!warning.contains('\u{1b}'), "{mode:?}: {warning:?}");
+        }
+        if mode.contains(&"json") {
+            let events: Vec<Value> = ran.stdout.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            let event = events.iter().find(|event| event["type"] == "warning").expect("the warning as an event");
+            assert!(event["message"].as_str().unwrap().contains("no\u{1b}[31mdrive"), "{event}");
+        } else {
+            assert_eq!(ran.stdout, "hello\n", "print mode keeps warnings off stdout");
+        }
+    }
+}
+
+#[test]
 fn json_mode_completes_a_run_with_a_tool_call_in_both_wire_formats() {
     for api in ["openai", "anthropic"] {
         let env = Env::new(vec![read_note(), text("it says hello")]);
