@@ -1,7 +1,9 @@
 //! Print mode (`-p`) and JSON mode (`--mode json`): one prompt, one run, then the session is closed and sealed.
+//! RPC mode (`--mode rpc`): commands on stdin until it closes.
 
 mod json;
 mod print;
+mod rpc;
 
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -20,26 +22,34 @@ use crate::{setup, term};
 const SIGNALLED: i32 = 130;
 
 pub fn run(context: &Context, args: &AgentArgs) -> Result<i32> {
-    let json = match (args.mode, args.print) {
-        (Some(Mode::Json), _) => true,
-        (Some(Mode::Rpc), _) => return Err(CliError::Usage("RPC mode arrives in stage 4.".into())),
-        (None, true) => false,
+    let shown = match (args.mode, args.print) {
+        (Some(Mode::Json), _) => Shown::Json,
+        (Some(Mode::Rpc), _) => Shown::Rpc,
+        (None, true) => Shown::Print,
         (None, false) => {
             return Err(CliError::Usage(
-                "The terminal interface arrives in stage 5; use -p or --mode json until then.".into(),
+                "The terminal interface arrives in stage 5; use -p, --mode json or --mode rpc until then.".into(),
             ));
         }
     };
-    let prompt = prompt(args.prompt.as_deref())?;
+    let prompt = match shown {
+        Shown::Rpc if args.prompt.is_some() => {
+            return Err(CliError::Usage("RPC mode takes its prompts as commands on stdin, not as an argument.".into()));
+        }
+        Shown::Rpc => None,
+        Shown::Print | Shown::Json => Some(prompt(args.prompt.as_deref())?),
+    };
     let exe = std::env::current_exe().map_err(|source| CliError::Io { path: "/proc/self/exe".into(), source })?;
     let workdir = std::env::current_dir().map_err(|source| CliError::Io { path: ".".into(), source })?;
     let source = source(context, args, &workdir)?;
-    let config = setup::agent_config(&context.config, args, exe, workdir)?;
+    let mut config = setup::agent_config(&context.config, args, exe, workdir)?;
+    // The client answers `approval_request` events; print and JSON mode have nobody to ask.
+    config.interactive_approvals = shown == Shown::Rpc;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| CliError::Message(format!("The async runtime could not start: {error}.")))?;
-    let launch = Launch { source, config_dir: context.config.config_dir.clone(), prompt, json };
+    let launch = Launch { source, config_dir: context.config.config_dir.clone(), prompt, shown };
     let code = runtime.block_on(drive(config, launch));
     // A signal during the close ends the process at once: no waiting for a seal that gpg still holds.
     runtime.shutdown_background();
@@ -115,9 +125,22 @@ fn prompt(argument: Option<&str>) -> Result<String> {
     Ok(text)
 }
 
+/// What a mode writes to stdout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// The final text.
+    Print,
+    /// A header line, then the events of the one run.
+    Json,
+    /// Responses and every event.
+    Rpc,
+}
+
 /// How the conversation with the agent ended, before the session is closed.
 enum Ending {
     Run(RunOutcome),
+    /// RPC mode: the client closed stdin.
+    Eof,
     Signalled,
     /// The reader of stdout has gone (`… | head -1`).
     Closed,
@@ -125,7 +148,7 @@ enum Ending {
 
 /// What the modes show of the events.
 struct Output {
-    json: bool,
+    shown: Shown,
     stdout_open: bool,
     /// The run has ended; JSON mode prints no event after its `RunEnd`.
     ended: bool,
@@ -138,17 +161,29 @@ struct Output {
 struct Launch {
     source: SessionSource,
     config_dir: PathBuf,
-    prompt: String,
-    json: bool,
+    /// `None` in RPC mode.
+    prompt: Option<String>,
+    shown: Shown,
 }
 
 impl Output {
     /// Shows `event`; returns the outcome when it ends the run.
     fn show(&mut self, event: &Event) -> Result<Option<RunOutcome>> {
-        if let Event::Warning { message } = event {
-            eprintln!("warning: {}", term::line(message));
+        match self.shown {
+            // In RPC mode a warning is an event like the others.
+            Shown::Rpc => {}
+            Shown::Print | Shown::Json => {
+                if let Event::Warning { message } = event {
+                    eprintln!("warning: {}", term::line(message));
+                }
+            }
         }
-        if self.json && self.stdout_open && !self.ended {
+        let wanted = match self.shown {
+            Shown::Print => false,
+            Shown::Json => !self.ended,
+            Shown::Rpc => true,
+        };
+        if wanted && self.stdout_open {
             self.stdout_open = json::event(event)?;
         }
         self.print.observe(event);
@@ -172,7 +207,7 @@ async fn drive(config: AgentConfig, launch: Launch) -> Result<i32> {
         workdir: config.runner.workdir.clone(),
         ro_paths: config.runner.ro_paths.clone(),
     };
-    let json = launch.json;
+    let shown = launch.shown;
     let source = launch.source;
     if config.hash_inputs && !config.runner.ro_paths.is_empty() {
         // The start hash can take as long as `max_timeout_s`: without this line the tool would look hung.
@@ -191,16 +226,16 @@ async fn drive(config: AgentConfig, launch: Launch) -> Result<i32> {
         }
     };
     let (handle, mut events) = started.map_err(start_error)?;
-    let mut output = Output { json, stdout_open: true, ended: false, print, session_dir: None };
+    let mut output = Output { shown, stdout_open: true, ended: false, print, session_dir: None };
     let ended = converse(&handle, &mut events, launch.prompt, &mut output, &mut signals, reach, signalled).await;
     let mut code = match &ended {
-        Ok(Ending::Run(RunOutcome::Done)) => 0,
+        Ok(Ending::Run(RunOutcome::Done) | Ending::Eof) => 0,
         Ok(Ending::Signalled) => SIGNALLED,
         Ok(Ending::Run(_) | Ending::Closed) | Err(_) => 1,
     };
     // The run's result is shown before the session closes: a failure to close must not hide it.
     let shown = match &ended {
-        Ok(Ending::Run(outcome)) if !json => output.print.finish(*outcome),
+        Ok(Ending::Run(outcome)) if shown == Shown::Print => output.print.finish(*outcome),
         _ => Ok(()),
     };
     let closed = tokio::select! {
@@ -247,7 +282,7 @@ struct Reach {
 async fn converse(
     handle: &AgentHandle,
     events: &mut UnboundedReceiver<Event>,
-    prompt: String,
+    prompt: Option<String>,
     output: &mut Output,
     signals: &mut Signals,
     reach: Reach,
@@ -265,7 +300,10 @@ async fn converse(
     if signalled || signals.arrived().await {
         return Ok(Ending::Signalled);
     }
-    if output.json && !json::header(&state)? {
+    let Some(prompt) = prompt else {
+        return rpc::serve(handle, events, output, signals).await;
+    };
+    if output.shown == Shown::Json && !json::header(&state)? {
         return Ok(Ending::Closed);
     }
     handle.prompt(prompt, Vec::new());

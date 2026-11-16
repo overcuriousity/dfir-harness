@@ -183,3 +183,25 @@ async fn resuming_with_another_model_records_it_in_the_resume_entry() {
     assert_eq!(rig.server.requests()[0]["model"], "other-model");
     assert_eq!(of_type(&rig, EntryType::ModelRequest).last().unwrap()["model"], "second");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branching_to_before_the_resume_keeps_the_requests_rebuildable() {
+    let mut rig = Rig::new(vec![text("ok")]).await;
+    rig.run("hi").await;
+    let answer = rig.entries().pop().unwrap().id;
+    let (dirs, session_dir) = rig.into_dirs().await;
+    // The resuming process has another profile, so another system prompt and tool list.
+    let mut rig = Rig::attach(dirs, &session_dir, vec![text("again")], |config, _| {
+        config.runner.profile = Profile::Triage;
+    })
+    .await;
+    rig.handle().branch(answer).await.unwrap();
+    rig.run("once more").await;
+    let entries = rig.entries();
+    let recorded = entries.iter().rfind(|entry| entry.ty == EntryType::ModelChange).expect("the basis in use");
+    assert_eq!(recorded.data["profile"], "triage");
+    let index = entries.iter().rposition(|entry| entry.ty == EntryType::ModelRequest).unwrap();
+    let logged = dfh_session::merkle::parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
+    use dfh_session::RequestRebuilder;
+    assert_eq!(dfh_agent::Rebuilder.rebuild(&entries, index), Some(logged));
+}

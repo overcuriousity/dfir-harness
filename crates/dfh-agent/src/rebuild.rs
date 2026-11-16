@@ -21,7 +21,7 @@ use crate::policy::Profile;
 pub struct Rebuilder;
 
 /// What a `session`, `resume` or `model_change` entry says about the requests after it. `model` is null in the
-/// `session` entry of `run-tool`; a `model_change` entry has neither prompt nor profile (I3).
+/// `session` entry of `run-tool`.
 #[derive(Deserialize)]
 struct Basis {
     #[serde(default)]
@@ -46,16 +46,8 @@ impl RequestRebuilder for Rebuilder {
             return None;
         }
         let branch = branch(&entries[..index], entry.parent.as_deref())?;
-        let bases = branch
-            .iter()
-            .rev()
-            .filter(|entry| matches!(entry.ty, EntryType::Session | EntryType::Resume | EntryType::ModelChange))
-            .map(|entry| Basis::deserialize(&entry.data))
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        let identity = bases.first()?.model.clone()?;
-        let system_prompt = bases.iter().find_map(|basis| basis.system_prompt.as_deref())?;
-        let profile = bases.iter().find_map(|basis| basis.profile)?;
+        let (identity, system_prompt, profile) = basis(&branch)?;
+        let system_prompt = system_prompt.as_str();
         let model = ModelConfig {
             name: identity.name,
             api: identity.api,
@@ -81,6 +73,22 @@ impl RequestRebuilder for Rebuilder {
         let body = request_body(&model, &built);
         Some(Sha256::digest(body_bytes(&body)).into())
     }
+}
+
+/// What the requests after `branch` are built with: the model of its newest `session`, `resume` or `model_change`
+/// entry, and the newest system prompt and profile such an entry records. `None` when one of them is missing.
+pub(crate) fn basis(branch: &[&Entry]) -> Option<(ModelIdentity, String, Profile)> {
+    let bases = branch
+        .iter()
+        .rev()
+        .filter(|entry| matches!(entry.ty, EntryType::Session | EntryType::Resume | EntryType::ModelChange))
+        .map(|entry| Basis::deserialize(&entry.data))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let identity = bases.first()?.model.clone()?;
+    let system_prompt = bases.iter().find_map(|basis| basis.system_prompt.clone())?;
+    let profile = bases.iter().find_map(|basis| basis.profile)?;
+    Some((identity, system_prompt, profile))
 }
 
 /// The entries from the root to `leaf`, root first, following `parent` within `entries`; `None` when a parent is

@@ -421,7 +421,7 @@ fn without_p_or_mode_the_binary_says_the_tui_arrives_in_stage_5() {
         let ran = env.run(args, None);
         assert_eq!(
             (ran.code, ran.stderr.as_str()),
-            (2, "The terminal interface arrives in stage 5; use -p or --mode json until then.\n")
+            (2, "The terminal interface arrives in stage 5; use -p, --mode json or --mode rpc until then.\n")
         );
     }
     assert!(env.sessions().is_empty());

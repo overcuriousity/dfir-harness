@@ -21,7 +21,9 @@ use tokio_util::sync::CancellationToken;
 use crate::approval::{Answer, Approver, DenyAll, Question};
 use crate::compaction::{self, CompactionEntry, budget, needs_compaction};
 use crate::context::{BuildOptions, CONTEXT_BUILDER_VERSION, build_request, context_tokens};
-use crate::entries::{HarnessEntry, ModelChangeEntry, ModelRequestEntry, Purpose, SandboxEntry, SessionEntry};
+use crate::entries::{
+    HarnessEntry, ModelChangeEntry, ModelIdentity, ModelRequestEntry, Purpose, SandboxEntry, SessionEntry,
+};
 use crate::error::{AgentError, Result};
 use crate::events::{DeltaKind, Event, RunOutcome};
 use crate::facts;
@@ -29,6 +31,7 @@ use crate::inputs;
 use crate::policy::{NetworkMode, Profile};
 use crate::prompt::{PromptEnv, system_prompt};
 use crate::proxy::BoxFuture;
+use crate::rebuild::basis;
 use crate::runner::{CallLogged, RunnerConfig, SharedSession, ToolCall, ToolOutcome, ToolRunner};
 use crate::tools::{parse_tool_call, tool_list};
 use crate::tree::{LabelEntry, TreeNode, tree};
@@ -61,7 +64,7 @@ pub enum SessionSource {
     Attach { dir: PathBuf },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct State {
     pub session_id: String,
     pub session_dir: PathBuf,
@@ -138,7 +141,7 @@ impl Agent {
             profile: runner.profile,
             sandbox: SandboxEntry { requested: requested.to_owned(), available: available.clone() },
             network: runner.network,
-            model: Some(identity),
+            model: Some(identity.clone()),
             system_prompt: Some(prompt.clone()),
             builder: Some(CONTEXT_BUILDER_VERSION),
         };
@@ -212,7 +215,7 @@ impl Agent {
             session_id,
             dir,
             runner,
-            active: Mutex::new(Arc::new(Active { config: model, client })),
+            active: Mutex::new(Arc::new(Active { config: model, client, identity })),
             models,
             model_files,
             queues: Mutex::new(Queues::default()),
@@ -307,8 +310,9 @@ impl AgentHandle {
         self.request(Command::Tree).await
     }
 
-    /// Moves the leaf to `entry_id`: the next prompt continues from there. Nothing is written; the entries of the
-    /// branch left behind stay in the log. Refused while a run is in progress.
+    /// Moves the leaf to `entry_id`: the next prompt continues from there. The entries of the branch left behind
+    /// stay in the log; a `model_change` entry is written where the new branch does not record the model, prompt
+    /// and profile in use. Refused while a run is in progress.
     pub async fn branch(&self, entry_id: String) -> Result<()> {
         self.request(|reply| Command::Branch { entry: entry_id, reply }).await?
     }
@@ -355,6 +359,8 @@ struct Prompt {
 struct Active {
     config: ModelConfig,
     client: Client,
+    /// As the newest `session`, `resume` or `model_change` entry of this process records it.
+    identity: ModelIdentity,
 }
 
 /// What waits for the running agent: steering messages go in after the tool calls of the current message,
@@ -825,8 +831,13 @@ impl Core {
         };
         let client = Client::new(&config).map_err(AgentError::Model)?;
         let identity = facts::identity(&config, self.model_files.get(&name).map(PathBuf::as_path), &client).await?;
-        append(&self.session, EntryType::ModelChange, &ModelChangeEntry { model: identity }).await?;
-        *lock(&self.active) = Arc::new(Active { config, client });
+        let change = ModelChangeEntry {
+            model: identity.clone(),
+            system_prompt: self.system_prompt.clone(),
+            profile: self.profile,
+        };
+        append(&self.session, EntryType::ModelChange, &change).await?;
+        *lock(&self.active) = Arc::new(Active { config, client, identity });
         self.emit(Event::ModelChanged { model: name });
         Ok(())
     }
@@ -989,15 +1000,29 @@ impl Core {
         tree(session.entries(), &session.branch())
     }
 
+    /// Moves the leaf. The requests that follow are built with this process's model, prompt and profile; where
+    /// the new branch's own record says otherwise (it lies before a model change or a resume), a `model_change`
+    /// entry records them there, so that `verify` rebuilds those requests.
     async fn branch(&self, entry: String) -> Result<()> {
         let session = self.session.clone();
-        tokio::task::spawn_blocking(move || match lock(&session).set_leaf(&entry) {
-            Ok(()) => Ok(()),
-            Err(dfh_session::SessionError::NotFound(_)) => Err(AgentError::UnknownEntry(entry)),
-            Err(other) => Err(other.into()),
+        let active = self.active();
+        let in_use = (active.identity.clone(), self.system_prompt.clone(), self.profile);
+        tokio::task::spawn_blocking(move || {
+            let mut session = lock(&session);
+            match session.set_leaf(&entry) {
+                Ok(()) => {}
+                Err(dfh_session::SessionError::NotFound(_)) => return Err(AgentError::UnknownEntry(entry)),
+                Err(other) => return Err(other.into()),
+            }
+            if basis(&session.branch()).as_ref() != Some(&in_use) {
+                let (model, system_prompt, profile) = in_use;
+                let change = serde_json::to_value(ModelChangeEntry { model, system_prompt, profile })?;
+                session.append(EntryType::ModelChange, change)?;
+            }
+            Ok(())
         })
         .await
-        .map_err(AgentError::Task)?
+        .map_err(AgentError::LogTask)?
     }
 
     async fn label(&self, target: String, label: Option<String>) -> Result<()> {

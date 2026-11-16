@@ -55,7 +55,9 @@ async fn changing_the_model_appends_its_identity_and_uses_it_for_the_next_reques
     assert_eq!(identity["name"], "second");
     assert_eq!(identity["model"], "other-model");
     assert_eq!(identity["base_url"].as_str(), Some(other.url().as_str()));
-    assert_eq!(change.data.as_object().unwrap().len(), 1);
+    let keys: Vec<&String> = change.data.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["model", "profile", "system_prompt"]);
+    assert_eq!(change.data["system_prompt"], rig.entries()[0].data["system_prompt"]);
     assert_eq!(rig.next().await, Event::ModelChanged { model: "second".into() });
     let state = rig.handle().state().await.unwrap();
     assert_eq!(state.model, "second");
@@ -184,4 +186,28 @@ async fn the_context_window_of_the_new_model_decides_about_compaction() {
     assert!(matches!(events.last(), Some(Event::RunEnd { outcome: RunOutcome::Done })));
     assert_eq!(of_type(&rig, EntryType::Compaction).len(), 1);
     assert_eq!(other.requests().len(), 2, "the summary and the turn went to the new model");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branching_to_before_a_model_change_records_the_model_in_use_on_the_new_branch() {
+    let (mut rig, other) = two_models(vec![text("one")], vec![text("two")], Api::Openai, |_, _| {}).await;
+    rig.run("first").await;
+    let answer = rig.entries().remove(1).id;
+    rig.handle().set_model("second".into()).await.unwrap();
+    let changed = rig.entries().len();
+    rig.handle().branch(answer.clone()).await.unwrap();
+    assert_eq!(rig.entries().len(), changed + 1);
+    let recorded = rig.entries().pop().unwrap();
+    assert_eq!((recorded.ty, recorded.parent.as_deref()), (EntryType::ModelChange, Some(answer.as_str())));
+    assert_eq!(recorded.data["model"]["name"], "second");
+    // Back on the branch that has the change, and to an entry of the model in use: nothing more is written.
+    let before = rig.entries().len();
+    rig.handle().branch(recorded.id.clone()).await.unwrap();
+    assert_eq!(rig.entries().len(), before);
+    rig.run("second").await;
+    assert_eq!(other.requests().len(), 1);
+    let entries = rig.entries();
+    let index = entries.iter().rposition(|entry| entry.ty == EntryType::ModelRequest).unwrap();
+    let logged = parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
+    assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged));
 }
