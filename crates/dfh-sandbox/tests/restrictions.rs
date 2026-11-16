@@ -2,8 +2,10 @@
 
 mod common;
 
+#[cfg(target_arch = "x86_64")]
 use std::fs;
 use std::io::Write;
+#[cfg(target_arch = "x86_64")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -21,6 +23,7 @@ use nix::unistd::Pid;
 const EPERM: i32 = 1;
 const ENOSYS: i32 = 38;
 const USERNS: &str = "user namespaces";
+#[cfg(target_arch = "x86_64")]
 const X32_BIT: i64 = 0x4000_0000;
 const CLONE_NEWUSER: i64 = 0x1000_0000;
 const SIGCHLD: i64 = 17;
@@ -294,6 +297,7 @@ fn a_call_in_a_call_group_runs_inside_it_without_the_memory_rlimit() {
 }
 
 /// A static 32-bit x86 program that calls `exit(0)` through `int 0x80`.
+#[cfg(target_arch = "x86_64")]
 fn elf32_exit() -> Vec<u8> {
     const BASE: u32 = 0x0804_8000;
     const HEADERS: u32 = 52 + 32;
