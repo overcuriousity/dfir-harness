@@ -268,10 +268,8 @@ fn a_usage_error_exits_2() {
 fn later_stage_commands_say_when_they_arrive() {
     let Some(env) = Env::new(false) else { return };
     for (args, code, text) in [
-        (&["sessions"][..], 1, "sessions arrives in stage 4."),
         (&["hello"][..], 2, "The terminal interface arrives in stage 5; use -p or --mode json until then."),
         (&["--mode", "rpc", "hello"][..], 2, "RPC mode arrives in stage 4."),
-        (&["-p", "-c", "hello"][..], 2, "Resuming a session arrives in stage 4."),
     ] {
         let ran = env.run(args);
         assert_eq!((ran.code, ran.stderr.trim_end()), (code, text), "{args:?}");

@@ -5,6 +5,7 @@ use dfh_provider::{Block, Message, StopReason, without_userinfo};
 
 use crate::commands::print;
 use crate::error::Result;
+use crate::term;
 
 #[derive(Default)]
 pub struct Print {
@@ -44,7 +45,7 @@ impl Print {
             RunOutcome::Error | RunOutcome::Aborted => Ok(()),
         };
         if let Some(sentence) = self.sentence(outcome) {
-            eprintln!("{sentence}");
+            eprintln!("{}", term::line(&sentence));
         }
         printed
     }

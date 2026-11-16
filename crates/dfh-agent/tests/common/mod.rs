@@ -26,7 +26,8 @@ pub struct Rig {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub session_dir: PathBuf,
-    _root: tempfile::TempDir,
+    pub sessions: PathBuf,
+    root: Option<tempfile::TempDir>,
 }
 
 /// The model of the rig: the fake server's base URL in the given wire format.
@@ -115,14 +116,59 @@ impl Rig {
     /// `adjust` sees the configuration and the base directory before the agent starts.
     pub async fn with(script: Vec<Reply>, adjust: impl FnOnce(&mut AgentConfig, &Path)) -> Rig {
         let dirs = dirs();
+        let source = SessionSource::New { sessions_root: dirs.sessions.clone() };
+        Rig::start(dirs, source, script, adjust).await
+    }
+
+    /// An agent attached to the session at `session_dir`, in `dirs`, against a new fake server.
+    pub async fn attach(
+        dirs: Dirs,
+        session_dir: &Path,
+        script: Vec<Reply>,
+        adjust: impl FnOnce(&mut AgentConfig, &Path),
+    ) -> Rig {
+        Rig::start(dirs, SessionSource::Attach { dir: session_dir.to_path_buf() }, script, adjust).await
+    }
+
+    async fn start(
+        dirs: Dirs,
+        source: SessionSource,
+        script: Vec<Reply>,
+        adjust: impl FnOnce(&mut AgentConfig, &Path),
+    ) -> Rig {
         let server = FakeServer::start(script).await;
         let mut config = agent_config(&dirs, &server.url());
         adjust(&mut config, &dirs.base);
-        let source = SessionSource::New { sessions_root: dirs.sessions.clone() };
         let (handle, events) = dfh_agent::Agent::start(config, source).await.unwrap();
         let session_dir = handle.state().await.unwrap().session_dir;
+        let sessions = dirs.sessions.clone();
         let Dirs { root, base, work, config_dir, data_dir, .. } = dirs;
-        Rig { server, handle: Some(handle), events, base, work, config_dir, data_dir, session_dir, _root: root }
+        Rig {
+            server,
+            handle: Some(handle),
+            events,
+            base,
+            work,
+            config_dir,
+            data_dir,
+            sessions,
+            session_dir,
+            root: Some(root),
+        }
+    }
+
+    /// Shuts the agent down (close and seal) and hands back the directories and the session's, for an attach.
+    pub async fn into_dirs(mut self) -> (Dirs, PathBuf) {
+        self.handle.take().expect("the rig still holds its handle").shutdown().await.unwrap();
+        let dirs = Dirs {
+            root: self.root.take().expect("the rig still holds its directories"),
+            base: self.base.clone(),
+            work: self.work.clone(),
+            config_dir: self.config_dir.clone(),
+            data_dir: self.data_dir.clone(),
+            sessions: self.sessions.clone(),
+        };
+        (dirs, self.session_dir.clone())
     }
 
     pub fn handle(&self) -> &AgentHandle {

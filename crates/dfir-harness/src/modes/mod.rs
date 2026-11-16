@@ -6,14 +6,15 @@ mod print;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
-use dfh_agent::{Agent, AgentConfig, AgentHandle, Event, RunOutcome, SessionSource};
+use dfh_agent::{Agent, AgentConfig, AgentError, AgentHandle, Event, RunOutcome, SessionSource};
+use dfh_session::SessionError;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::cli::{AgentArgs, Mode};
-use crate::commands::{Context, exposure_warning};
+use crate::commands::{Context, exposure_warning, print, resolve, sessions};
 use crate::error::{CliError, Result};
-use crate::setup;
+use crate::{setup, term};
 
 /// The exit code after SIGINT or SIGTERM.
 const SIGNALLED: i32 = 130;
@@ -29,27 +30,70 @@ pub fn run(context: &Context, args: &AgentArgs) -> Result<i32> {
             ));
         }
     };
-    if args.continue_last || args.resume.is_some() {
-        return Err(CliError::Usage("Resuming a session arrives in stage 4.".into()));
-    }
     let prompt = prompt(args.prompt.as_deref())?;
     let exe = std::env::current_exe().map_err(|source| CliError::Io { path: "/proc/self/exe".into(), source })?;
     let workdir = std::env::current_dir().map_err(|source| CliError::Io { path: ".".into(), source })?;
+    let source = source(context, args, &workdir)?;
     let config = setup::agent_config(&context.config, args, exe, workdir)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| CliError::Message(format!("The async runtime could not start: {error}.")))?;
-    let launch = Launch {
-        sessions_root: context.config.sessions_root.clone(),
-        config_dir: context.config.config_dir.clone(),
-        prompt,
-        json,
-    };
+    let launch = Launch { source, config_dir: context.config.config_dir.clone(), prompt, json };
     let code = runtime.block_on(drive(config, launch));
     // A signal during the close ends the process at once: no waiting for a seal that gpg still holds.
     runtime.shutdown_background();
     code
+}
+
+/// The session to work in: a new one, the newest of this directory (`-c`) or the one named (`-r ID`). Every
+/// refusal comes before anything is appended to a session.
+fn source(context: &Context, args: &AgentArgs, workdir: &Path) -> Result<SessionSource> {
+    let sessions_root = context.config.sessions_root.clone();
+    let canonical = workdir.canonicalize().map_err(|source| CliError::Io { path: workdir.to_path_buf(), source })?;
+    if args.continue_last {
+        return Ok(match dfh_session::list_sessions(&sessions_root, Some(&canonical))?.into_iter().next() {
+            Some(newest) => SessionSource::Attach { dir: newest.dir },
+            None => {
+                eprintln!("No earlier session here; starting a new one.");
+                SessionSource::New { sessions_root }
+            }
+        });
+    }
+    match &args.resume {
+        None => Ok(SessionSource::New { sessions_root }),
+        // Stage 5 replaces the list with a picker.
+        Some(None) => {
+            print(&sessions::listing(&sessions_root, &canonical)?)?;
+            Err(CliError::Message("Pass a session id to -r.".into()))
+        }
+        Some(Some(id)) => {
+            let dir = resolve(context, id)?;
+            belongs_here(&dir, &canonical)?;
+            Ok(SessionSource::Attach { dir })
+        }
+    }
+}
+
+/// A session continues only in the directory it was started in: its tool calls, rules and paths refer to it.
+fn belongs_here(session_dir: &Path, workdir: &Path) -> Result<()> {
+    let entries = dfh_session::read_entries(session_dir)?;
+    let recorded = entries.first().and_then(|entry| entry.data["workdir"].as_str());
+    match recorded {
+        Some(recorded) if Path::new(recorded) != workdir => Err(CliError::Message(format!(
+            "The session belongs to {}; start dfir-harness there.",
+            term::line(recorded)
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// A session that another process holds is refused in the session crate's own sentence.
+fn start_error(error: AgentError) -> CliError {
+    match error {
+        AgentError::Session(locked @ SessionError::Locked(_)) => CliError::Session(locked),
+        other => other.into(),
+    }
 }
 
 /// The argument, else stdin when it is not a terminal; empty is a usage error.
@@ -92,7 +136,7 @@ struct Output {
 
 /// What `run` passes on to the agent's task.
 struct Launch {
-    sessions_root: PathBuf,
+    source: SessionSource,
     config_dir: PathBuf,
     prompt: String,
     json: bool,
@@ -102,7 +146,7 @@ impl Output {
     /// Shows `event`; returns the outcome when it ends the run.
     fn show(&mut self, event: &Event) -> Result<Option<RunOutcome>> {
         if let Event::Warning { message } = event {
-            eprintln!("warning: {message}");
+            eprintln!("warning: {}", term::line(message));
         }
         if self.json && self.stdout_open && !self.ended {
             self.stdout_open = json::event(event)?;
@@ -129,7 +173,7 @@ async fn drive(config: AgentConfig, launch: Launch) -> Result<i32> {
         ro_paths: config.runner.ro_paths.clone(),
     };
     let json = launch.json;
-    let source = SessionSource::New { sessions_root: launch.sessions_root };
+    let source = launch.source;
     if config.hash_inputs && !config.runner.ro_paths.is_empty() {
         // The start hash can take as long as `max_timeout_s`: without this line the tool would look hung.
         eprintln!("inputs: hashing the read-only inputs");
@@ -146,7 +190,7 @@ async fn drive(config: AgentConfig, launch: Launch) -> Result<i32> {
             (start.await, true)
         }
     };
-    let (handle, mut events) = started?;
+    let (handle, mut events) = started.map_err(start_error)?;
     let mut output = Output { json, stdout_open: true, ended: false, print, session_dir: None };
     let ended = converse(&handle, &mut events, launch.prompt, &mut output, &mut signals, reach, signalled).await;
     let mut code = match &ended {

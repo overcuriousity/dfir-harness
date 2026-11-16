@@ -593,6 +593,7 @@ dependencies = [
 name = "dfir-harness"
 version = "2026.11.0"
 dependencies = [
+ "chrono",
  "clap",
  "crossterm",
  "dfh-agent",

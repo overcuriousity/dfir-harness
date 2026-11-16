@@ -189,10 +189,7 @@ fn a_request_hash_that_does_not_rebuild_is_a_failure() {
     let report = run(Some(&same));
     assert!(codes(&report, Level::Fail).is_empty() && codes(&report, Level::Note).is_empty());
 
-    for rebuilder in [
-        Some(&Rebuilder { version: 2, hash: Some([8u8; 32]) } as &dyn RequestRebuilder),
-        None,
-    ] {
+    for rebuilder in [Some(&Rebuilder { version: 2, hash: Some([8u8; 32]) } as &dyn RequestRebuilder), None] {
         let report = run(rebuilder);
         assert!(codes(&report, Level::Fail).is_empty());
         assert_eq!(codes(&report, Level::Note), BTreeSet::from(["request_unchecked"]));
