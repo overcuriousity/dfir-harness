@@ -22,7 +22,8 @@ pub(super) async fn serve(
     output: &mut Output,
     signals: &mut Signals,
 ) -> Result<Ending> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    // Lines as bytes: one that is not UTF-8 is answered like any other malformed line.
+    let mut lines = BufReader::new(tokio::io::stdin()).split(b'\n');
     // The questions the client has been shown and not yet seen resolved.
     let mut open: HashSet<String> = HashSet::new();
     let mut pending = JoinSet::new();
@@ -47,10 +48,15 @@ pub(super) async fn serve(
                     return Ok(Ending::Closed);
                 }
             }
-            line = lines.next_line() => match line {
-                Ok(Some(line)) if line.trim().is_empty() => {}
-                Ok(Some(line)) => {
+            line = lines.next_segment() => match line.map(|line| line.map(String::from_utf8)) {
+                Ok(Some(Ok(line))) if line.trim().is_empty() => {}
+                Ok(Some(Ok(line))) => {
                     if !command(handle, &line, &open, &mut pending)? {
+                        return Ok(Ending::Closed);
+                    }
+                }
+                Ok(Some(Err(_))) => {
+                    if !Asked::nobody().respond(Err(not_an_object(Some("it is not UTF-8"))))? {
                         return Ok(Ending::Closed);
                     }
                 }
@@ -77,6 +83,11 @@ struct Asked {
 }
 
 impl Asked {
+    /// For a line that names neither an id nor a command.
+    fn nobody() -> Asked {
+        Asked { id: Value::Null, name: Value::Null }
+    }
+
     /// Writes the response line; `false` when the reader of stdout has gone.
     fn respond(&self, result: std::result::Result<Value, String>) -> Result<bool> {
         let mut response = Map::new();
@@ -103,10 +114,8 @@ impl Asked {
 fn command(handle: &AgentHandle, line: &str, open: &HashSet<String>, pending: &mut JoinSet<()>) -> Result<bool> {
     let fields = match serde_json::from_str::<Value>(line) {
         Ok(Value::Object(fields)) => fields,
-        Ok(_) => return Asked { id: Value::Null, name: Value::Null }.respond(Err(not_an_object(None))),
-        Err(error) => {
-            return Asked { id: Value::Null, name: Value::Null }.respond(Err(not_an_object(Some(&error.to_string()))));
-        }
+        Ok(_) => return Asked::nobody().respond(Err(not_an_object(None))),
+        Err(error) => return Asked::nobody().respond(Err(not_an_object(Some(&error.to_string())))),
     };
     let id = fields.get("id").cloned().unwrap_or(Value::Null);
     let Some(name) = fields.get("type").and_then(Value::as_str) else {

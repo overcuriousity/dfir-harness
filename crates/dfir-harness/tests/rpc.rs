@@ -52,8 +52,13 @@ impl Client {
     }
 
     fn send_raw(&mut self, line: &str) {
+        self.send_bytes(line.as_bytes());
+    }
+
+    fn send_bytes(&mut self, line: &[u8]) {
         let stdin = self.stdin.as_mut().unwrap();
-        stdin.write_all(format!("{line}\n").as_bytes()).unwrap();
+        stdin.write_all(line).unwrap();
+        stdin.write_all(b"\n").unwrap();
         stdin.flush().unwrap();
     }
 
@@ -345,6 +350,20 @@ fn a_line_that_is_not_json_gets_an_error_response_with_a_null_id() {
         }
     }
     client.send_raw("");
+    client.ok("2", json!({"type": "get_state"}));
+    assert_eq!(client.close().0, 0);
+}
+
+#[test]
+fn a_line_that_is_not_utf8_gets_an_error_response_and_the_process_keeps_serving() {
+    let env = Env::new(vec![]);
+    let mut client = Client::start(&env, &[]);
+    client.send_bytes(b"{\"id\":\"1\",\"type\":\"get_state\",\"x\":\"\xff\xfe\"}");
+    assert_eq!(
+        client.line(),
+        json!({"type": "response", "id": null, "command": null, "success": false,
+               "error": "The line is not a JSON object: it is not UTF-8."})
+    );
     client.ok("2", json!({"type": "get_state"}));
     assert_eq!(client.close().0, 0);
 }
