@@ -36,6 +36,12 @@ pub fn run(context: &Context, args: &AgentArgs) -> Result<i32> {
         Shown::Rpc if args.prompt.is_some() => {
             return Err(CliError::Usage("RPC mode takes its prompts as commands on stdin, not as an argument.".into()));
         }
+        // The session table is no protocol line, and nothing else may reach stdout in RPC mode.
+        Shown::Rpc if matches!(args.resume, Some(None)) => {
+            return Err(CliError::Usage(
+                "In RPC mode -r needs a session id; `dfir-harness sessions` lists them.".into(),
+            ));
+        }
         Shown::Rpc => None,
         Shown::Print | Shown::Json => Some(prompt(args.prompt.as_deref())?),
     };

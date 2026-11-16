@@ -472,6 +472,16 @@ fn a_prompt_argument_is_refused_in_rpc_mode() {
 }
 
 #[test]
+fn r_without_an_id_is_a_usage_error_in_rpc_mode_and_stdout_stays_empty() {
+    let env = Env::new(vec![text("ok")]);
+    let first = env.run(&["-p", "find the key"], None);
+    let ran = env.run(&["--mode", "rpc", "-r"], Some(""));
+    assert_eq!((ran.code, ran.stdout.as_str()), (2, ""));
+    assert_eq!(ran.stderr, "In RPC mode -r needs a session id; `dfir-harness sessions` lists them.\n");
+    assert_eq!(first.entries().len(), 5, "nothing was appended");
+}
+
+#[test]
 fn a_command_followed_at_once_by_the_end_of_stdin_is_still_answered() {
     // printf '%s\n' '{"id":"1","type":"get_state"}' | dfir-harness --mode rpc
     let env = Env::new(vec![]);
