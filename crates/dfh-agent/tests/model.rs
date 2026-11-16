@@ -127,6 +127,55 @@ async fn thinking_from_the_previous_model_is_not_replayed() {
     assert!(body.contains("first") && !body.contains("c2lnbmVk") && !body.contains("let me see"), "{body}");
 }
 
+/// A reply that starts with a redacted thinking block, in the Anthropic format.
+fn redacted_thinking_reply() -> Reply {
+    let frames = [
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant",
+            "model":"fake-model","content":[],"stop_reason":null,"stop_sequence":null,
+            "usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"redacted_thinking","data":"b3BhcXVl"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"first"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},
+            "usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ];
+    Reply::Sse(frames.iter().map(Value::to_string).collect())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redacted_thinking_goes_back_to_the_model_that_wrote_it_and_to_no_other() {
+    let (mut rig, other) = two_models(
+        vec![redacted_thinking_reply(), text("again"), text("back")],
+        vec![text("two")],
+        Api::Anthropic,
+        |_, _| {},
+    )
+    .await;
+    rig.run("one").await;
+    assert_eq!(of_type(&rig, EntryType::Message)[1]["content"][0]["redacted"], "b3BhcXVl", "the log keeps it");
+    rig.run("two").await;
+    let replayed = &rig.server.requests()[1]["messages"][1]["content"][0];
+    assert_eq!(replayed, &json!({"type": "redacted_thinking", "data": "b3BhcXVl"}));
+    rig.handle().set_model("second".into()).await.unwrap();
+    rig.run("three").await;
+    let body = other.requests()[0].to_string();
+    assert!(body.contains("first") && !body.contains("b3BhcXVl") && !body.contains("redacted_thinking"), "{body}");
+    // Back at the model that wrote it: the change in between has broken the block's binding (D24).
+    rig.handle().set_model("local".into()).await.unwrap();
+    rig.run("four").await;
+    let body = rig.server.requests()[2].to_string();
+    assert!(body.contains("first") && !body.contains("b3BhcXVl"), "{body}");
+    let entries = rig.entries();
+    for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.ty == EntryType::ModelRequest) {
+        let logged = parse_hex(entry.data["body_sha256"].as_str().unwrap()).unwrap();
+        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_without_image_input_gets_placeholders_for_earlier_images() {
     let (mut rig, other) = two_models(vec![text("a picture")], vec![text("ok")], Api::Openai, |local, second| {

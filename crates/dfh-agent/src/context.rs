@@ -582,6 +582,38 @@ pub(crate) mod tests {
         assert!(matches!(&request.messages[1], Message::Assistant { content, .. } if content == &[text_block("O")]));
     }
 
+    #[test]
+    fn redacted_thinking_of_another_model_is_not_in_the_request_or_its_body() {
+        let redacted =
+            |data: &str| Block::Thinking { text: String::new(), signature: None, redacted: Some(data.into()) };
+        let by = |model: &str, content: Vec<Block>| Message::Assistant {
+            content,
+            model: model.into(),
+            served: None,
+            usage: Usage::default(),
+            stop: StopReason::Stop,
+            error: None,
+        };
+        let mut log = Log::new();
+        log.message(user("q1"));
+        log.message(by("other", vec![redacted("opaque-foreign"), text_block("O")]));
+        log.message(user("q2"));
+        log.message(by(MODEL, vec![redacted("opaque-own"), text_block("A")]));
+        let model = model(Api::Anthropic, true);
+        let request = build(&log, &model, true);
+        assert_eq!(
+            request.messages,
+            [
+                user("q1"),
+                by("other", vec![text_block("O")]),
+                user("q2"),
+                by(MODEL, vec![redacted("opaque-own"), text_block("A")])
+            ]
+        );
+        let body = dfh_provider::request_body(&model, &request).to_string();
+        assert!(body.contains("opaque-own") && !body.contains("opaque-foreign"), "{body}");
+    }
+
     fn thinking_log() -> Log {
         let mut log = Log::new();
         log.message(user("q"));
