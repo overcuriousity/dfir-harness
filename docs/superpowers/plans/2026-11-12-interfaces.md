@@ -159,6 +159,7 @@ pub struct Gpg { /* binary, home */ }
 impl Gpg {
     pub fn find(home: Option<&Path>) -> Option<Gpg>;
     pub fn allow_tty(self, allow: bool) -> Gpg;    // default false: gpg gets --no-tty and never takes the terminal
+    pub fn without_pinentry(self, without: bool) -> Gpg; // --pinentry-mode error: only a cached passphrase or PIN
     pub fn clearsign(&self, key: &str, text: &str) -> Result<String>;
     pub fn detach_sign(&self, key: &str, data: &[u8]) -> Result<String>;
     pub fn verify_clearsigned(&self, block: &str) -> SignatureCheck;
@@ -744,7 +745,8 @@ pub const SUMMARY_SYSTEM: &str; pub const SUMMARY_INSTRUCTION: &str; // part of 
 
 pub struct AgentConfig { pub runner: RunnerConfig, pub models: BTreeMap<String, ModelConfig>, pub model: String,
     pub model_files: BTreeMap<String, PathBuf>, pub context_file: Option<String>, pub seal_on_idle: bool,
-    pub gpg_key: Option<String>, pub seal_dir: Option<PathBuf>, pub hash_inputs: bool,
+    pub gpg_key: Option<String>, pub gpg_without_pinentry: bool, // the interface without DISPLAY/WAYLAND_DISPLAY
+    pub seal_dir: Option<PathBuf>, pub hash_inputs: bool,
     pub cancel_start: CancellationToken,                             // cancels the start hash only
     pub interactive_approvals: bool, pub harness_version: String }
 
