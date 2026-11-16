@@ -148,6 +148,7 @@ enum Part {
 /// The reply as it builds up from the events.
 pub(crate) struct Stream {
     model: String,
+    served: Option<String>,
     key: Option<String>,
     parts: Vec<Part>,
     /// The stream's block index of each entry of `parts`.
@@ -162,6 +163,7 @@ impl Stream {
     pub fn new(model: &ModelConfig) -> Stream {
         Stream {
             model: model.model.clone(),
+            served: None,
             key: model.api_key.clone(),
             parts: Vec::new(),
             indexes: Vec::new(),
@@ -181,6 +183,8 @@ impl Stream {
         };
         match value["type"].as_str().unwrap_or("") {
             "message_start" => {
+                let served = value["message"]["model"].as_str().filter(|name| !name.is_empty());
+                self.served = served.map(str::to_string);
                 let usage = &value["message"]["usage"];
                 self.usage = Some(Usage {
                     input: usage["input_tokens"].as_u64().unwrap_or(0),
@@ -360,7 +364,7 @@ impl Stream {
             }
         }
         let usage = self.usage.unwrap_or_else(|| Usage { output: estimate_tokens(chars, 0), ..Usage::default() });
-        Message::Assistant { content, model: self.model, usage, stop, error }
+        Message::Assistant { content, model: self.model, served: self.served, usage, stop, error }
     }
 }
 

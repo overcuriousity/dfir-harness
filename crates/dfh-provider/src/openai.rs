@@ -156,6 +156,7 @@ struct CallFragments {
 /// The reply as it builds up from the chunks.
 pub(crate) struct Stream {
     model: String,
+    served: Option<String>,
     key: Option<String>,
     parts: Vec<Part>,
     calls: Vec<CallFragments>,
@@ -168,6 +169,7 @@ impl Stream {
     pub fn new(model: &ModelConfig) -> Stream {
         Stream {
             model: model.model.clone(),
+            served: None,
             key: model.api_key.clone(),
             parts: Vec::new(),
             calls: Vec::new(),
@@ -199,6 +201,9 @@ impl Stream {
                 code: code.unwrap_or_else(|| stream_error_code(&text)),
                 body: server_text(&text, self.key.as_deref(), ERROR_TEXT_MAX),
             });
+        }
+        if self.served.is_none() {
+            self.served = chunk["model"].as_str().filter(|name| !name.is_empty()).map(str::to_string);
         }
         if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
             self.usage = Some(read_usage(usage));
@@ -331,7 +336,7 @@ impl Stream {
                 .sum();
             Usage { output: estimate_tokens(chars, 0), ..Usage::default() }
         });
-        Message::Assistant { content, model: self.model, usage, stop, error: None }
+        Message::Assistant { content, model: self.model, served: self.served, usage, stop, error: None }
     }
 }
 

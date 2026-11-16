@@ -78,6 +78,7 @@ async fn a_prompt_with_a_text_answer_is_one_turn() {
     assert_eq!(messages[0], json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}));
     assert_eq!(messages[1]["content"], json!([{"type": "text", "text": "hello"}]));
     assert_eq!(messages[1]["model"], "fake-model");
+    assert_eq!(messages[1]["served"], "fake");
 }
 
 #[tokio::test(flavor = "multi_thread")]

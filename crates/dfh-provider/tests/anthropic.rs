@@ -46,7 +46,14 @@ fn request(messages: Vec<Message>, tools: Vec<ToolDef>) -> Request {
 }
 
 fn assistant_by(model: &str, content: Vec<Block>) -> Message {
-    Message::Assistant { content, model: model.into(), usage: Usage::default(), stop: StopReason::ToolUse, error: None }
+    Message::Assistant {
+        content,
+        model: model.into(),
+        served: None,
+        usage: Usage::default(),
+        stop: StopReason::ToolUse,
+        error: None,
+    }
 }
 
 fn assistant(content: Vec<Block>) -> Message {

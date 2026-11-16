@@ -38,14 +38,14 @@ pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> Request {
     let messages = context(branch)
         .into_iter()
         .map(|(index, message)| match message {
-            Message::Assistant { content, model, usage, stop, error } => {
+            Message::Assistant { content, model, served, usage, stop, error } => {
                 let keep = replay && model == options.model.model && fence.is_none_or(|fence| index > fence);
                 let content = if keep {
                     content
                 } else {
                     content.into_iter().filter(|block| !matches!(block, Block::Thinking { .. })).collect()
                 };
-                Message::Assistant { content, model, usage, stop, error }
+                Message::Assistant { content, model, served, usage, stop, error }
             }
             Message::ToolResult { call_id, tool, content, is_error } if !options.model.images => {
                 Message::ToolResult { call_id, tool, content: image_placeholders(content), is_error }
@@ -374,7 +374,7 @@ mod tests {
     }
 
     fn assistant_with(content: Vec<Block>, stop: StopReason, usage: Usage) -> Message {
-        Message::Assistant { content, model: MODEL.into(), usage, stop, error: None }
+        Message::Assistant { content, model: MODEL.into(), served: None, usage, stop, error: None }
     }
 
     fn result_message(call_id: &str, content: Vec<Block>, is_error: bool) -> Message {
@@ -552,6 +552,7 @@ mod tests {
         let other = Message::Assistant {
             content: vec![thinking("o"), text_block("O")],
             model: "other".into(),
+            served: None,
             usage: Usage::default(),
             stop: StopReason::Stop,
             error: None,

@@ -42,7 +42,14 @@ fn request(messages: Vec<Message>, tools: Vec<ToolDef>) -> Request {
 }
 
 fn assistant(content: Vec<Block>) -> Message {
-    Message::Assistant { content, model: "m".into(), usage: Usage::default(), stop: StopReason::ToolUse, error: None }
+    Message::Assistant {
+        content,
+        model: "m".into(),
+        served: None,
+        usage: Usage::default(),
+        stop: StopReason::ToolUse,
+        error: None,
+    }
 }
 
 fn call(id: &str, arguments: Value) -> Block {

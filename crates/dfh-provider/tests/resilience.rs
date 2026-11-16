@@ -645,6 +645,62 @@ async fn send_big(model: ModelConfig) -> (Result<Message, ProviderError>, Vec<St
     (outcome, events)
 }
 
+/// The configured and the served model of an assistant message.
+fn models(message: &Message) -> (&str, Option<&str>) {
+    match message {
+        Message::Assistant { model, served, .. } => (model, served.as_deref()),
+        other => panic!("not an assistant message: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_reply_names_the_model_the_server_reports_beside_the_configured_one() {
+    for api in APIS {
+        let (_, outcome, _) = run(api, 0, vec![Reply::Text("Hello".into())]).await;
+        assert_eq!(models(&outcome.unwrap()), ("m", Some("fake")), "{api:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_reply_of_a_server_that_reports_no_model_has_no_served_model() {
+    for api in APIS {
+        let (_, outcome, _) = run(api, 0, vec![Reply::Sse(complete_frames(api, "Hello"))]).await;
+        assert_eq!(models(&outcome.unwrap()), ("m", None), "{api:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_served_model_is_the_first_one_the_stream_reports() {
+    let mut frames = complete_frames(Api::Openai, "Hello");
+    frames.insert(0, r#"{"model":"","choices":[]}"#.into());
+    frames.insert(1, r#"{"model":"first","choices":[]}"#.into());
+    frames.insert(2, r#"{"model":"second","choices":[]}"#.into());
+    let (_, outcome, _) = run(Api::Openai, 0, vec![Reply::Sse(frames)]).await;
+    assert_eq!(models(&outcome.unwrap()), ("m", Some("first")));
+}
+
+#[test]
+fn the_served_model_of_an_earlier_reply_is_not_part_of_a_request() {
+    let reply = |served: Option<&str>| Message::Assistant {
+        content: vec![text("Hello")],
+        model: "m".into(),
+        served: served.map(Into::into),
+        usage: Default::default(),
+        stop: StopReason::Stop,
+        error: None,
+    };
+    for api in APIS {
+        let model = config(api, "http://127.0.0.1:1");
+        let body = |served| {
+            let mut request = request();
+            request.messages.push(reply(served));
+            dfh_provider::request_body(&model, &request)
+        };
+        assert_eq!(body(Some("served-name")), body(None), "{api:?}");
+        assert!(!body(Some("served-name")).to_string().contains("served"), "{api:?}");
+    }
+}
+
 const KEY: &str = "sk-very-secret-0123456789";
 
 /// Runs `script` against `api` with `key` as the API key and no idle timeout.
