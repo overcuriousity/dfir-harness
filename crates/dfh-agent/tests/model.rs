@@ -211,3 +211,33 @@ async fn branching_to_before_a_model_change_records_the_model_in_use_on_the_new_
     let logged = parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
     assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_change_that_waits_for_its_server_can_be_aborted() {
+    // A server that accepts and never answers `GET /models`.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let rig = Rig::with(vec![], |config: &mut AgentConfig, _| {
+        let mut second = model(&url, Api::Openai);
+        second.name = "second".into();
+        config.models.insert("second".into(), second);
+    })
+    .await;
+    let handle = rig.handle().clone();
+    let change = tokio::spawn(async move { handle.set_model("second".into()).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(rig.handle().state().await.unwrap().busy);
+    rig.handle().abort().unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), change).await.expect("the change ends").unwrap();
+    assert_eq!(error.unwrap_err().to_string(), "The model change was aborted.");
+    assert!(of_type(&rig, EntryType::ModelChange).is_empty());
+    let state = rig.handle().state().await.unwrap();
+    assert_eq!((state.model.as_str(), state.busy), ("local", false));
+    silent.abort();
+}

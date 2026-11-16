@@ -178,3 +178,26 @@ async fn a_branched_session_verifies_and_its_request_hashes_rebuild() {
     assert_eq!(report.exit_code(), 0, "{}", report.render(true));
     assert!(!report.render(true).contains("request_"), "{}", report.render(true));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_label_written_during_a_run_is_kept_and_the_run_goes_on() {
+    let slow = Reply::Slow(vec!["a".into(), "b".into()], std::time::Duration::from_millis(300));
+    let mut rig = Rig::new(vec![slow, text("again")]).await;
+    let session = nth(&rig, EntryType::Session, 0);
+    rig.handle().prompt("hi".into(), vec![]);
+    while !matches!(rig.next().await, dfh_agent::Event::MessageStart { .. }) {}
+    rig.handle().label(session.clone(), Some("start".into())).await.unwrap();
+    let events = rig.until_run_end().await;
+    assert!(matches!(events.last(), Some(dfh_agent::Event::RunEnd { outcome: dfh_agent::RunOutcome::Done })));
+    assert_eq!(tree(&rig).await.iter().find(|node| node.id == session).unwrap().label.as_deref(), Some("start"));
+    assert_eq!(rig.handle().messages().await.unwrap().len(), 2);
+    rig.run("more").await;
+    let body = rig.server.requests()[1].to_string();
+    assert!(body.contains("ab") && !body.contains("start"), "{body}");
+    let (_dirs, session_dir) = rig.into_dirs().await;
+    let entries = dfh_session::read_entries(&session_dir).unwrap();
+    for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.ty == EntryType::ModelRequest) {
+        let logged = parse_hex(entry.data["body_sha256"].as_str().unwrap()).unwrap();
+        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+    }
+}

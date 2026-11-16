@@ -57,10 +57,14 @@ pub enum Event {
         answer: String,
     },
     CompactionStart,
+    /// Every `CompactionStart` is followed by one.
     CompactionEnd {
-        entry: String,
+        /// The id of the `compaction` entry; `None` when the compaction failed.
+        entry: Option<String>,
         tokens_before: u64,
         tokens_after: u64,
+        /// Why no summary was written, as the end of a sentence.
+        error: Option<String>,
     },
     Retry {
         attempt: u32,
