@@ -124,6 +124,12 @@ pub(crate) struct ModelIdentity {
     pub server: Option<Value>,
 }
 
+/// The `model_change` payload (I3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ModelChangeEntry {
+    pub model: ModelIdentity,
+}
+
 /// The `model_request` payload: the hash of the exact body sent and what is needed to rebuild it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ModelRequestEntry {

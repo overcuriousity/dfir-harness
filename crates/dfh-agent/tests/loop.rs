@@ -604,6 +604,18 @@ async fn state_reports_model_context_use_and_seal_position() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn after_a_thinking_binding_error_the_run_replays_no_thinking() {
+    let script = vec![signed_thinking_reply(), refused(), calls(&[("read", r#"{"path":"note.txt"}"#)]), text("done")];
+    let mut rig = Rig::with(script, |config, _| anthropic(config)).await;
+    assert_eq!(outcome(&rig.run("q1").await), RunOutcome::Done);
+    assert_eq!(outcome(&rig.run("q2").await), RunOutcome::Done);
+    let replayed: Vec<Value> =
+        of_type(&rig, EntryType::ModelRequest).iter().map(|r| r["thinking_replayed"].clone()).collect();
+    assert_eq!(replayed, [json!(true), json!(true), json!(false), json!(false)]);
+    assert!(!rig.server.requests()[3].to_string().contains("thinking"), "the turn after the tool call");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_second_thinking_binding_error_is_not_retried_and_ends_the_run_as_an_error() {
     let script = vec![signed_thinking_reply(), refused(), refused()];
     let mut rig = Rig::with(script, |config, _| anthropic(config)).await;

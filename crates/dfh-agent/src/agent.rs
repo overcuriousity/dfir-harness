@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::approval::{Answer, Approver, DenyAll, Question};
 use crate::compaction::{self, CompactionEntry, budget, needs_compaction};
 use crate::context::{BuildOptions, CONTEXT_BUILDER_VERSION, build_request, context_tokens};
-use crate::entries::{HarnessEntry, ModelRequestEntry, Purpose, SandboxEntry, SessionEntry};
+use crate::entries::{HarnessEntry, ModelChangeEntry, ModelRequestEntry, Purpose, SandboxEntry, SessionEntry};
 use crate::error::{AgentError, Result};
 use crate::events::{DeltaKind, Event, RunOutcome};
 use crate::facts;
@@ -33,7 +33,6 @@ use crate::runner::{CallLogged, RunnerConfig, SharedSession, ToolCall, ToolOutco
 use crate::tools::{parse_tool_call, tool_list};
 use crate::tree::{LabelEntry, TreeNode, tree};
 
-const LATER: &str = "stage 4";
 const CUT_OFF: &str = "The reply was cut off at the output limit before this call was complete. Issue it again.";
 
 pub struct AgentConfig {
@@ -213,8 +212,10 @@ impl Agent {
             session_id,
             dir,
             runner,
-            client,
-            model,
+            active: Mutex::new(Arc::new(Active { config: model, client })),
+            models,
+            model_files,
+            queues: Mutex::new(Queues::default()),
             system_prompt: prompt,
             profile,
             network,
@@ -233,7 +234,9 @@ impl Agent {
 }
 
 enum Command {
-    Prompt { text: String, images: Vec<(String, String)> },
+    Message { lane: Lane, prompt: Prompt },
+    Abort,
+    SetModel { name: String, reply: oneshot::Sender<Result<()>> },
     Answer { id: String, answer: Answer },
     State(oneshot::Sender<State>),
     Messages(oneshot::Sender<Vec<(String, Message)>>),
@@ -251,21 +254,26 @@ pub struct AgentHandle {
 }
 
 impl AgentHandle {
-    /// Starts a run; while one is running, the prompt waits for it to end.
+    /// Starts a run; while one is running, the prompt is a follow-up.
     pub fn prompt(&self, text: String, images: Vec<(String, String)>) {
-        self.send(Command::Prompt { text, images });
+        self.send(Command::Message { lane: Lane::FollowUp, prompt: Prompt { text, images } });
     }
 
-    pub fn steer(&self, _text: String) -> Result<()> {
-        Err(AgentError::NotYet(LATER))
+    /// A message for the running agent: it goes in after the tool calls of the current message, none of which is
+    /// skipped. While idle it starts a run.
+    pub fn steer(&self, text: String) -> Result<()> {
+        self.tell(Command::Message { lane: Lane::Steering, prompt: Prompt { text, images: Vec::new() } })
     }
 
-    pub fn follow_up(&self, _text: String) -> Result<()> {
-        Err(AgentError::NotYet(LATER))
+    /// A message for when the current run would end: it continues the run instead. While idle it starts one.
+    pub fn follow_up(&self, text: String) -> Result<()> {
+        self.tell(Command::Message { lane: Lane::FollowUp, prompt: Prompt { text, images: Vec::new() } })
     }
 
+    /// Ends what is running: the model stream is dropped, the worker's process tree killed, an open question
+    /// withdrawn, both queues emptied. While idle it does nothing.
     pub fn abort(&self) -> Result<()> {
-        Err(AgentError::NotYet(LATER))
+        self.tell(Command::Abort)
     }
 
     /// Answers the question of an `ApprovalRequest`; an id that is not open is ignored.
@@ -288,8 +296,10 @@ impl AgentHandle {
         self.request(Command::Compact).await?
     }
 
-    pub async fn set_model(&self, _name: String) -> Result<()> {
-        Err(AgentError::NotYet(LATER))
+    /// Uses the model `name` from the next request on and records it in a `model_change` entry. Refused while a
+    /// run is in progress.
+    pub async fn set_model(&self, name: String) -> Result<()> {
+        self.request(|reply| Command::SetModel { name, reply }).await?
     }
 
     /// Every entry of the session, in log order.
@@ -319,6 +329,10 @@ impl AgentHandle {
         self.request(Command::Shutdown).await?
     }
 
+    fn tell(&self, command: Command) -> Result<()> {
+        self.commands.send(command).map_err(|_| AgentError::Stopped)
+    }
+
     fn send(&self, command: Command) {
         if self.commands.send(command).is_err() {
             tracing::debug!("a command reached an agent that has stopped");
@@ -337,6 +351,26 @@ struct Prompt {
     images: Vec<(String, String)>,
 }
 
+/// A model and the client that talks to it.
+struct Active {
+    config: ModelConfig,
+    client: Client,
+}
+
+/// What waits for the running agent: steering messages go in after the tool calls of the current message,
+/// follow-ups one at a time when the run would end.
+#[derive(Default)]
+struct Queues {
+    steering: VecDeque<Prompt>,
+    follow_ups: VecDeque<Prompt>,
+}
+
+#[derive(Clone, Copy)]
+enum Lane {
+    Steering,
+    FollowUp,
+}
+
 struct SealSettings {
     on_idle: bool,
     gpg_key: Option<String>,
@@ -349,8 +383,11 @@ struct Core {
     session_id: String,
     dir: PathBuf,
     runner: ToolRunner,
-    client: Client,
-    model: ModelConfig,
+    /// The model in use; `set_model` replaces it between runs.
+    active: Mutex<Arc<Active>>,
+    models: BTreeMap<String, ModelConfig>,
+    model_files: BTreeMap<String, PathBuf>,
+    queues: Mutex<Queues>,
     system_prompt: String,
     profile: Profile,
     network: NetworkMode,
@@ -366,32 +403,55 @@ struct Core {
     inputs_start: Option<Vec<u8>>,
 }
 
-/// Takes commands while a run goes on, so that questions are answered and state is reported during it. Runs
-/// one prompt at a time; a prompt that arrives during a run waits for it.
+/// Takes commands while a run goes on, so that questions are answered, messages queued and state reported during
+/// it. One thing runs at a time: a run, or a compaction or model change asked for outside one.
 async fn actor(core: Arc<Core>, mut inbox: UnboundedReceiver<Command>, asking: Option<Arc<Asking>>) {
-    let mut queue: VecDeque<Prompt> = VecDeque::new();
     let mut running: Option<BoxFuture<'static, ()>> = None;
     let mut cancel = CancellationToken::new();
     let reply = loop {
-        if running.is_none()
-            && let Some(prompt) = queue.pop_front()
-        {
-            cancel = CancellationToken::new();
-            running = Some(Box::pin(core.clone().run(prompt, cancel.clone())));
+        // What arrived between a run's last look at the queues and its end starts the next run.
+        if running.is_none() {
+            let waiting = core.take_next();
+            if !waiting.is_empty() {
+                cancel = CancellationToken::new();
+                running = Some(Box::pin(core.clone().run(waiting, cancel.clone())));
+            }
         }
         tokio::select! {
             () = until_done(&mut running) => running = None,
             command = inbox.recv() => match command {
                 None => break None,
                 Some(Command::Shutdown(reply)) => break Some(reply),
-                Some(Command::Prompt { text, images }) => queue.push_back(Prompt { text, images }),
+                Some(Command::Message { lane, prompt }) => {
+                    if running.is_some() {
+                        core.enqueue(lane, prompt);
+                    } else {
+                        cancel = CancellationToken::new();
+                        running = Some(Box::pin(core.clone().run(vec![prompt], cancel.clone())));
+                    }
+                }
+                Some(Command::Abort) => {
+                    cancel.cancel();
+                    core.clear_queues();
+                }
+                Some(Command::SetModel { name, reply }) => {
+                    if running.is_some() {
+                        let _ = reply.send(Err(AgentError::Busy));
+                    } else {
+                        cancel = CancellationToken::new();
+                        let core = core.clone();
+                        running = Some(Box::pin(async move {
+                            let _ = reply.send(core.set_model(name).await);
+                        }));
+                    }
+                }
                 Some(Command::Answer { id, answer }) => match &asking {
                     Some(asking) => asking.answer(&id, answer),
                     None => tracing::debug!(%id, "an answer arrived, but no question is asked"),
                 },
                 Some(Command::State(reply)) => {
-                    let (core, busy, follow_ups) = (core.clone(), running.is_some(), queue.len());
-                    match tokio::task::spawn_blocking(move || core.state(busy, follow_ups)).await {
+                    let (core, busy) = (core.clone(), running.is_some());
+                    match tokio::task::spawn_blocking(move || core.state(busy)).await {
                         Ok(state) => {
                             let _ = reply.send(state);
                         }
@@ -484,11 +544,75 @@ impl Core {
         let _ = self.events.send(event);
     }
 
-    async fn run(self: Arc<Core>, prompt: Prompt, cancel: CancellationToken) {
-        let mut content = vec![Block::Text { text: prompt.text }];
-        content.extend(prompt.images.into_iter().map(|(mime, data)| Block::Image { mime, data }));
+    fn active(&self) -> Arc<Active> {
+        lock(&self.active).clone()
+    }
+
+    fn queued(&self) -> (usize, usize) {
+        let queues = lock(&self.queues);
+        (queues.steering.len(), queues.follow_ups.len())
+    }
+
+    /// The `Queue` event goes out under the lock, so that the events tell the changes in their order.
+    fn changed(&self, queues: &Queues) {
+        self.emit(Event::Queue { steering: queues.steering.len(), follow_ups: queues.follow_ups.len() });
+    }
+
+    fn enqueue(&self, lane: Lane, prompt: Prompt) {
+        let mut queues = lock(&self.queues);
+        match lane {
+            Lane::Steering => queues.steering.push_back(prompt),
+            Lane::FollowUp => queues.follow_ups.push_back(prompt),
+        }
+        self.changed(&queues);
+    }
+
+    fn take_steering(&self) -> Vec<Prompt> {
+        let mut queues = lock(&self.queues);
+        let taken: Vec<Prompt> = queues.steering.drain(..).collect();
+        if !taken.is_empty() {
+            self.changed(&queues);
+        }
+        taken
+    }
+
+    fn take_follow_up(&self) -> Option<Prompt> {
+        let mut queues = lock(&self.queues);
+        let taken = queues.follow_ups.pop_front();
+        if taken.is_some() {
+            self.changed(&queues);
+        }
+        taken
+    }
+
+    /// What starts the next run: every steering message, else one follow-up.
+    fn take_next(&self) -> Vec<Prompt> {
+        let steering = self.take_steering();
+        if steering.is_empty() { self.take_follow_up().into_iter().collect() } else { steering }
+    }
+
+    fn clear_queues(&self) {
+        let mut queues = lock(&self.queues);
+        if !queues.steering.is_empty() || !queues.follow_ups.is_empty() {
+            *queues = Queues::default();
+            self.changed(&queues);
+        }
+    }
+
+    /// Appends each of `prompts` as a user message; whether there was any.
+    async fn say(&self, prompts: Vec<Prompt>) -> Result<bool> {
+        let any = !prompts.is_empty();
+        for prompt in prompts {
+            let mut content = vec![Block::Text { text: prompt.text }];
+            content.extend(prompt.images.into_iter().map(|(mime, data)| Block::Image { mime, data }));
+            append(&self.session, EntryType::Message, &Message::User { content }).await?;
+        }
+        Ok(any)
+    }
+
+    async fn run(self: Arc<Core>, first: Vec<Prompt>, cancel: CancellationToken) {
         // `RunStart` reports the prompt's entry: a prompt that could not be logged has no run to start.
-        let outcome = match append(&self.session, EntryType::Message, &Message::User { content }).await {
+        let outcome = match self.say(first).await {
             Ok(_) => {
                 self.emit(Event::RunStart);
                 self.turns(&cancel).await
@@ -509,12 +633,14 @@ impl Core {
 
     /// Turns until the model answers without a tool call, or the run ends otherwise.
     async fn turns(&self, cancel: &CancellationToken) -> Result<RunOutcome> {
+        // D24: once the server has refused a replayed thinking block, the run replays none.
+        let mut replay = true;
         loop {
             if cancel.is_cancelled() {
                 return Ok(RunOutcome::Aborted);
             }
             self.emit(Event::TurnStart);
-            let message = self.reply(cancel).await?;
+            let message = self.reply(cancel, &mut replay).await?;
             let entry = append(&self.session, EntryType::Message, &message).await?;
             self.emit(Event::MessageEnd { entry: entry.id, message: message.clone() });
             let (content, stop) = match &message {
@@ -542,8 +668,17 @@ impl Core {
                     self.run_calls(&calls, cancel).await?;
                     if cancel.is_cancelled() {
                         Some(RunOutcome::Aborted)
+                    } else if self.say(self.take_steering()).await? || !calls.is_empty() {
+                        None
                     } else {
-                        calls.is_empty().then_some(RunOutcome::Done)
+                        // The run would end here: a follow-up continues it.
+                        match self.take_follow_up() {
+                            Some(next) => {
+                                self.say(vec![next]).await?;
+                                None
+                            }
+                            None => Some(RunOutcome::Done),
+                        }
                     }
                 }
             };
@@ -557,13 +692,13 @@ impl Core {
     /// Builds the request from the branch, logs its hash, sends it and returns the reply: the assistant message,
     /// or one with `stop: error` for a failure. A context that has outgrown the budget is compacted first; an
     /// overflow answer compacts once and sends again.
-    async fn reply(&self, cancel: &CancellationToken) -> Result<Message> {
-        let mut replay = true;
+    async fn reply(&self, cancel: &CancellationToken, replay: &mut bool) -> Result<Message> {
+        let active = self.active();
         let mut started = false;
         let mut compacted = false;
         loop {
             let tokens = context_tokens(&lock(&self.session).branch());
-            if !compacted && needs_compaction(tokens, &budget(self.model.context_window)) {
+            if !compacted && needs_compaction(tokens, &budget(active.config.context_window)) {
                 compacted = true;
                 if let Compacted::Failed(why) = self.compact(cancel).await? {
                     self.emit(Event::Warning { message: AgentError::Compaction(why).to_string() });
@@ -574,19 +709,19 @@ impl Core {
                 let options = BuildOptions {
                     system_prompt: &self.system_prompt,
                     profile: self.profile,
-                    model: &self.model,
-                    replay_thinking: replay,
+                    model: &active.config,
+                    replay_thinking: *replay,
                 };
-                request_body(&self.model, &build_request(&session.branch(), &options))
+                request_body(&active.config, &build_request(&session.branch(), &options))
             };
-            self.log_request(&body, Purpose::Turn, replay).await?;
+            self.log_request(&body, Purpose::Turn, *replay).await?;
             if !started {
                 self.emit(Event::MessageStart { role: "assistant".into() });
                 started = true;
             }
             let mut received = Received::default();
             let events = &self.events;
-            let sent = self.client.send(&body, cancel, &mut |event| received.forward(event, events)).await;
+            let sent = active.client.send(&body, cancel, &mut |event| received.forward(event, events)).await;
             let failed = match sent {
                 Ok(message) => return Ok(message),
                 Err(ProviderError::Overflow(_)) if compacted => {
@@ -594,7 +729,7 @@ impl Core {
                 }
                 Err(ProviderError::Overflow(text)) => {
                     compacted = true;
-                    let name = &self.model.name;
+                    let name = &active.config.name;
                     match self.compact(cancel).await? {
                         Compacted::Done => continue,
                         Compacted::Nothing => format!(
@@ -608,25 +743,26 @@ impl Core {
                         ),
                     }
                 }
-                Err(ProviderError::Status { code, body }) if replay && is_thinking_binding_error(code, &body) => {
+                Err(ProviderError::Status { code, body }) if *replay && is_thinking_binding_error(code, &body) => {
                     let message = "The server refused a replayed thinking block; the request is sent again \
                                    without thinking blocks."
                         .to_owned();
                     self.emit(Event::Warning { message });
-                    replay = false;
+                    *replay = false;
                     continue;
                 }
                 Err(error) => error.to_string(),
             };
-            return Ok(received.into_error(&self.model.model, failed));
+            return Ok(received.into_error(&active.config.model, failed));
         }
     }
 
     async fn log_request(&self, body: &Value, purpose: Purpose, thinking_replayed: bool) -> Result<()> {
+        let active = self.active();
         let request = ModelRequestEntry {
             body_sha256: hex::encode(Sha256::digest(body_bytes(body))),
-            model: self.model.name.clone(),
-            sampling: self.model.sampling.clone(),
+            model: active.config.name.clone(),
+            sampling: active.config.sampling.clone(),
             builder: CONTEXT_BUILDER_VERSION,
             purpose,
             thinking_replayed,
@@ -637,16 +773,17 @@ impl Core {
     /// Asks the model for a summary of the older part of the branch and appends the `compaction` entry. The log
     /// gets the request's hash before it is sent, and no `compaction` entry unless a summary came back.
     async fn compact(&self, cancel: &CancellationToken) -> Result<Compacted> {
+        let active = self.active();
         let (planned, tokens_before) = {
             let session = lock(&self.session);
             let branch = session.branch();
-            let planned = compaction::plan(&branch, self.model.context_window)
+            let planned = compaction::plan(&branch, active.config.context_window)
                 .map(|(request, cut)| (request, branch[cut].id.clone()));
             (planned, context_tokens(&branch))
         };
         let Some((request, first_kept)) = planned else { return Ok(Compacted::Nothing) };
         self.emit(Event::CompactionStart);
-        let body = request_body(&self.model, &request);
+        let body = request_body(&active.config, &request);
         self.log_request(&body, Purpose::Compaction, false).await?;
         let events = &self.events;
         let mut forward = |event: StreamEvent| {
@@ -654,7 +791,7 @@ impl Core {
                 let _ = events.send(Event::Retry { attempt, delay_ms, reason });
             }
         };
-        let summary = match self.client.send(&body, cancel, &mut forward).await {
+        let summary = match active.client.send(&body, cancel, &mut forward).await {
             Err(error) => return Ok(Compacted::Failed(error.to_string())),
             Ok(Message::Assistant { stop: StopReason::Aborted, .. }) => {
                 return Ok(Compacted::Failed("it was aborted".to_owned()));
@@ -678,6 +815,20 @@ impl Core {
         let tokens_after = context_tokens(&lock(&self.session).branch());
         self.emit(Event::CompactionEnd { entry: entry.id, tokens_before, tokens_after });
         Ok(Compacted::Done)
+    }
+
+    /// The client and identity are made first, so that a model that cannot be used leaves no entry.
+    async fn set_model(&self, name: String) -> Result<()> {
+        let Some(config) = self.models.get(&name).cloned() else {
+            let known = self.models.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+            return Err(AgentError::NoSuchModel { name, known });
+        };
+        let client = Client::new(&config).map_err(AgentError::Model)?;
+        let identity = facts::identity(&config, self.model_files.get(&name).map(PathBuf::as_path), &client).await?;
+        append(&self.session, EntryType::ModelChange, &ModelChangeEntry { model: identity }).await?;
+        *lock(&self.active) = Arc::new(Active { config, client });
+        self.emit(Event::ModelChanged { model: name });
+        Ok(())
     }
 
     /// `AgentHandle::compact`: a compaction outside a run, sealed like one when the session seals on idle.
@@ -806,7 +957,9 @@ impl Core {
     }
 
     /// Reads the session; called on a blocking thread, since an append may hold the lock while it syncs.
-    fn state(&self, busy: bool, follow_ups: usize) -> State {
+    fn state(&self, busy: bool) -> State {
+        let active = self.active();
+        let (steering, follow_ups) = self.queued();
         let session = lock(&self.session);
         let (sealed_size, seal_signed) = match *lock(&self.last_seal) {
             Some((size, signed)) => (size, Some(signed)),
@@ -815,15 +968,15 @@ impl Core {
         State {
             session_id: self.session_id.clone(),
             session_dir: self.dir.clone(),
-            model: self.model.name.clone(),
+            model: active.config.name.clone(),
             busy,
             context_tokens: context_tokens(&session.branch()),
-            context_window: self.model.context_window,
+            context_window: active.config.context_window,
             sandbox: self.runner.expected().summary(),
             layers: self.runner.expected().clone(),
             network: self.network,
             profile: self.profile,
-            steering: 0,
+            steering,
             follow_ups,
             sealed_size,
             tree_size: session.head().size,

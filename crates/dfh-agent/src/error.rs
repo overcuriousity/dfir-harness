@@ -51,8 +51,8 @@ pub enum AgentError {
     NothingToCompact,
     #[error("The conversation could not be compacted: {}.", sentence_tail(.0.clone()))]
     Compaction(String),
-    #[error("This is not available yet; it comes with {0}.")]
-    NotYet(&'static str),
+    #[error("No model named `{name}`. The models are: {known}.")]
+    NoSuchModel { name: String, known: String },
 }
 
 pub type Result<T> = std::result::Result<T, AgentError>;
