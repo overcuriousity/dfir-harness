@@ -8,7 +8,7 @@ use common::Rig;
 use dfh_agent::{Rebuilder, TreeNode};
 use dfh_provider::testkit::Reply;
 use dfh_session::merkle::parse_hex;
-use dfh_session::{EntryType, RequestRebuilder, VerifyOptions, verify};
+use dfh_session::{EntryType, VerifyOptions, verify};
 
 fn text(t: &str) -> Reply {
     Reply::Text(t.into())
@@ -171,7 +171,7 @@ async fn a_branched_session_verifies_and_its_request_hashes_rebuild() {
     assert_eq!(requests.len(), 5);
     for index in requests {
         let logged = parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
-        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
     }
     let report =
         verify(&session_dir, &VerifyOptions { gpg: None, seal_dir: None, rebuilder: Some(&Rebuilder) }).unwrap();
@@ -214,6 +214,6 @@ async fn a_label_written_during_a_run_is_kept_and_the_run_goes_on() {
     let entries = dfh_session::read_entries(&session_dir).unwrap();
     for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.ty == EntryType::ModelRequest) {
         let logged = parse_hex(entry.data["body_sha256"].as_str().unwrap()).unwrap();
-        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
     }
 }

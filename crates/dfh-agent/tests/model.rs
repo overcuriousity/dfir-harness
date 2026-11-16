@@ -10,8 +10,8 @@ use common::{Rig, model};
 use dfh_agent::{AgentConfig, Event, Rebuilder, RunOutcome};
 use dfh_provider::testkit::{FakeServer, Reply};
 use dfh_provider::{Api, ModelConfig};
+use dfh_session::EntryType;
 use dfh_session::merkle::parse_hex;
-use dfh_session::{EntryType, RequestRebuilder};
 use serde_json::{Value, json};
 
 fn text(t: &str) -> Reply {
@@ -172,7 +172,7 @@ async fn redacted_thinking_goes_back_to_the_model_that_wrote_it_and_to_no_other(
     let entries = rig.entries();
     for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.ty == EntryType::ModelRequest) {
         let logged = parse_hex(entry.data["body_sha256"].as_str().unwrap()).unwrap();
-        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
     }
 }
 
@@ -211,7 +211,7 @@ async fn request_hashes_after_a_model_change_rebuild_in_verify() {
     assert_eq!(requests.len(), 3);
     for index in requests {
         let logged = parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
-        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
     }
 }
 
@@ -262,7 +262,7 @@ async fn verify_rebuilds_every_request_after_two_compactions_across_a_model_chan
     let entries = dfh_session::read_entries(&session_dir).unwrap();
     for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.ty == EntryType::ModelRequest) {
         let logged = parse_hex(entry.data["body_sha256"].as_str().unwrap()).unwrap();
-        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
     }
     let options = dfh_session::VerifyOptions { gpg: None, seal_dir: None, rebuilder: Some(&Rebuilder) };
     let report = dfh_session::verify(&session_dir, &options).unwrap();
@@ -313,7 +313,7 @@ async fn branching_to_before_a_model_change_records_the_model_in_use_on_the_new_
     let entries = rig.entries();
     let index = entries.iter().rposition(|entry| entry.ty == EntryType::ModelRequest).unwrap();
     let logged = parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
-    assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged));
+    assert_eq!(common::rebuilt(&entries, index), Some(logged));
 }
 
 #[tokio::test(flavor = "multi_thread")]

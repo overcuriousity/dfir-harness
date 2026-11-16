@@ -202,6 +202,5 @@ async fn branching_to_before_the_resume_keeps_the_requests_rebuildable() {
     assert_eq!(recorded.data["profile"], "triage");
     let index = entries.iter().rposition(|entry| entry.ty == EntryType::ModelRequest).unwrap();
     let logged = dfh_session::merkle::parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
-    use dfh_session::RequestRebuilder;
-    assert_eq!(dfh_agent::Rebuilder.rebuild(&entries, index), Some(logged));
+    assert_eq!(common::rebuilt(&entries, index), Some(logged));
 }
