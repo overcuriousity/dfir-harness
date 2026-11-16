@@ -175,12 +175,7 @@ fn context(branch: &[&Entry]) -> Vec<(usize, Message)> {
     }
     // An entry that does not parse is left out here and below. That is safe: `verify` compares the hash of the
     // body rebuilt from the log with the logged one, so any difference from what was sent shows there.
-    let calls: BTreeMap<String, CallData> = branch
-        .iter()
-        .filter(|entry| entry.ty == EntryType::ToolCall)
-        .filter_map(|entry| CallData::deserialize(&entry.data).ok())
-        .map(|call| (call.call.clone(), call))
-        .collect();
+    let calls = recorded_calls(branch, start);
     // The index of the newest assistant message, and its calls without a result.
     let mut open: (usize, Vec<Open>) = (0, Vec::new());
     for (index, entry) in branch.iter().enumerate().skip(start) {
@@ -218,6 +213,32 @@ fn context(branch: &[&Entry]) -> Vec<(usize, Message)> {
     }
     close(&mut open, &mut out);
     out
+}
+
+/// The `tool_call` entry of each call that a result from `start` on names: the newest on the branch that parses.
+/// Read from the leaf, and only as far as those results need, so that a context does not cost the reading of
+/// every call that was compacted away before it.
+fn recorded_calls(branch: &[&Entry], start: usize) -> BTreeMap<String, CallData> {
+    let mut wanted: BTreeSet<&str> = branch
+        .iter()
+        .skip(start)
+        .filter(|entry| entry.ty == EntryType::ToolResult)
+        .filter_map(|entry| entry.data["call"].as_str())
+        .collect();
+    let mut calls = BTreeMap::new();
+    for entry in branch.iter().rev().filter(|entry| entry.ty == EntryType::ToolCall) {
+        if wanted.is_empty() {
+            break;
+        }
+        let named = entry.data["call"].as_str().filter(|call| wanted.contains(call));
+        if let Some(call) = named
+            && let Ok(recorded) = CallData::deserialize(&entry.data)
+        {
+            wanted.remove(call);
+            calls.insert(recorded.call.clone(), recorded);
+        }
+    }
+    calls
 }
 
 /// The calls of an assistant message. A repeated id is renamed in the request (the log keeps it), so that no
@@ -772,6 +793,28 @@ pub(crate) mod tests {
             assert_eq!(calls, sent, "{ids:?}");
             assert_eq!(results, sent, "the results of {ids:?}");
         }
+    }
+
+    #[test]
+    fn a_result_is_answered_through_the_newest_entry_that_records_its_call() {
+        let mut log = Log::new();
+        log.message(user("old"));
+        let kept = log.message(user("q"));
+        log.push(EntryType::Compaction, json!({"summary": "S", "first_kept": kept, "tokens_before": 1}));
+        log.message(assistant_with(vec![tool_call("c1"), tool_call("c2")], StopReason::ToolUse, Usage::default()));
+        log.call("t1", "c9", "write");
+        log.call("t1", "c1", "read");
+        // An entry that names the call and does not parse is passed over.
+        log.push(EntryType::ToolCall, json!({"call": "t1", "provider_id": "c2"}));
+        log.result("t1", "[t1 ok]", None);
+        let request = build(&log, &model(Api::Openai, true), true);
+        assert_eq!(
+            request.messages[3..],
+            [
+                result_message("c1", vec![text_block("[t1 ok]")], false),
+                result_message("c2", vec![text_block("Aborted before this call ran.")], true)
+            ]
+        );
     }
 
     #[test]
