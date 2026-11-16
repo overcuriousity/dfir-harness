@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval::{Answer, Approver, DenyAll, Question};
+use crate::compaction::{self, CompactionEntry, budget, needs_compaction};
 use crate::context::{BuildOptions, CONTEXT_BUILDER_VERSION, build_request, context_tokens};
 use crate::entries::{HarnessEntry, ModelRequestEntry, Purpose, SandboxEntry, SessionEntry};
 use crate::error::{AgentError, Result};
@@ -238,6 +239,7 @@ enum Command {
     Messages(oneshot::Sender<Vec<(String, Message)>>),
     Seal(oneshot::Sender<Result<Option<SealOutcome>>>),
     Tree(oneshot::Sender<Vec<TreeNode>>),
+    Compact(oneshot::Sender<Result<()>>),
     Branch { entry: String, reply: oneshot::Sender<Result<()>> },
     Label { entry: String, label: Option<String>, reply: oneshot::Sender<Result<()>> },
     Shutdown(oneshot::Sender<Result<()>>),
@@ -280,8 +282,10 @@ impl AgentHandle {
         self.request(Command::Messages).await
     }
 
+    /// Summarises the older part of the conversation now. Refused while a run is in progress, and when there is
+    /// nothing to cut.
     pub async fn compact(&self) -> Result<()> {
-        Err(AgentError::NotYet(LATER))
+        self.request(Command::Compact).await?
     }
 
     pub async fn set_model(&self, _name: String) -> Result<()> {
@@ -415,6 +419,17 @@ async fn actor(core: Arc<Core>, mut inbox: UnboundedReceiver<Command>, asking: O
                         Err(error) => tracing::warn!(%error, "the tree could not be read"),
                     }
                 }
+                Some(Command::Compact(reply)) => {
+                    if running.is_some() {
+                        let _ = reply.send(Err(AgentError::Busy));
+                    } else {
+                        cancel = CancellationToken::new();
+                        let (core, cancel) = (core.clone(), cancel.clone());
+                        running = Some(Box::pin(async move {
+                            let _ = reply.send(core.compact_on_request(&cancel).await);
+                        }));
+                    }
+                }
                 Some(Command::Branch { entry, reply }) => {
                     let moved = if running.is_some() { Err(AgentError::Busy) } else { core.branch(entry).await };
                     let _ = reply.send(moved);
@@ -445,6 +460,15 @@ async fn until_done(running: &mut Option<BoxFuture<'static, ()>>) {
         Some(run) => run.await,
         None => std::future::pending().await,
     }
+}
+
+/// How a compaction ended.
+enum Compacted {
+    Done,
+    /// The whole context is recent.
+    Nothing,
+    /// The summary did not arrive; why, as the end of a sentence.
+    Failed(String),
 }
 
 /// A tool call of the newest assistant message.
@@ -490,10 +514,7 @@ impl Core {
                 return Ok(RunOutcome::Aborted);
             }
             self.emit(Event::TurnStart);
-            let Some(message) = self.reply(cancel).await? else {
-                self.emit(Event::TurnEnd);
-                return Ok(RunOutcome::Error);
-            };
+            let message = self.reply(cancel).await?;
             let entry = append(&self.session, EntryType::Message, &message).await?;
             self.emit(Event::MessageEnd { entry: entry.id, message: message.clone() });
             let (content, stop) = match &message {
@@ -534,11 +555,20 @@ impl Core {
     }
 
     /// Builds the request from the branch, logs its hash, sends it and returns the reply: the assistant message,
-    /// one with `stop: error` for a failure, or `None` for an overflow (stage 4 compacts there).
-    async fn reply(&self, cancel: &CancellationToken) -> Result<Option<Message>> {
+    /// or one with `stop: error` for a failure. A context that has outgrown the budget is compacted first; an
+    /// overflow answer compacts once and sends again.
+    async fn reply(&self, cancel: &CancellationToken) -> Result<Message> {
         let mut replay = true;
         let mut started = false;
+        let mut compacted = false;
         loop {
+            let tokens = context_tokens(&lock(&self.session).branch());
+            if !compacted && needs_compaction(tokens, &budget(self.model.context_window)) {
+                compacted = true;
+                if let Compacted::Failed(why) = self.compact(cancel).await? {
+                    self.emit(Event::Warning { message: AgentError::Compaction(why).to_string() });
+                }
+            }
             let body = {
                 let session = lock(&self.session);
                 let options = BuildOptions {
@@ -549,15 +579,7 @@ impl Core {
                 };
                 request_body(&self.model, &build_request(&session.branch(), &options))
             };
-            let request = ModelRequestEntry {
-                body_sha256: hex::encode(Sha256::digest(body_bytes(&body))),
-                model: self.model.name.clone(),
-                sampling: self.model.sampling.clone(),
-                builder: CONTEXT_BUILDER_VERSION,
-                purpose: Purpose::Turn,
-                thinking_replayed: replay,
-            };
-            append(&self.session, EntryType::ModelRequest, &request).await?;
+            self.log_request(&body, Purpose::Turn, replay).await?;
             if !started {
                 self.emit(Event::MessageStart { role: "assistant".into() });
                 started = true;
@@ -565,16 +587,26 @@ impl Core {
             let mut received = Received::default();
             let events = &self.events;
             let sent = self.client.send(&body, cancel, &mut |event| received.forward(event, events)).await;
-            match sent {
-                Ok(message) => return Ok(Some(message)),
+            let failed = match sent {
+                Ok(message) => return Ok(message),
+                Err(ProviderError::Overflow(_)) if compacted => {
+                    "The conversation does not fit the context window even after compaction.".to_owned()
+                }
                 Err(ProviderError::Overflow(text)) => {
-                    let message = format!(
-                        "The request does not fit the context window of model `{}`: {}",
-                        self.model.name,
-                        text.trim()
-                    );
-                    self.emit(Event::Warning { message });
-                    return Ok(None);
+                    compacted = true;
+                    let name = &self.model.name;
+                    match self.compact(cancel).await? {
+                        Compacted::Done => continue,
+                        Compacted::Nothing => format!(
+                            "The conversation does not fit the context window of model `{name}`, and there is \
+                             nothing older to summarise: {}",
+                            text.trim()
+                        ),
+                        Compacted::Failed(why) => format!(
+                            "The conversation does not fit the context window of model `{name}`, and it could not \
+                             be compacted: {why}"
+                        ),
+                    }
                 }
                 Err(ProviderError::Status { code, body }) if replay && is_thinking_binding_error(code, &body) => {
                     let message = "The server refused a replayed thinking block; the request is sent again \
@@ -582,10 +614,85 @@ impl Core {
                         .to_owned();
                     self.emit(Event::Warning { message });
                     replay = false;
+                    continue;
                 }
-                Err(error) => return Ok(Some(received.into_error(&self.model.model, error.to_string()))),
-            }
+                Err(error) => error.to_string(),
+            };
+            return Ok(received.into_error(&self.model.model, failed));
         }
+    }
+
+    async fn log_request(&self, body: &Value, purpose: Purpose, thinking_replayed: bool) -> Result<()> {
+        let request = ModelRequestEntry {
+            body_sha256: hex::encode(Sha256::digest(body_bytes(body))),
+            model: self.model.name.clone(),
+            sampling: self.model.sampling.clone(),
+            builder: CONTEXT_BUILDER_VERSION,
+            purpose,
+            thinking_replayed,
+        };
+        append(&self.session, EntryType::ModelRequest, &request).await.map(drop)
+    }
+
+    /// Asks the model for a summary of the older part of the branch and appends the `compaction` entry. The log
+    /// gets the request's hash before it is sent, and no `compaction` entry unless a summary came back.
+    async fn compact(&self, cancel: &CancellationToken) -> Result<Compacted> {
+        let (planned, tokens_before) = {
+            let session = lock(&self.session);
+            let branch = session.branch();
+            let planned = compaction::plan(&branch, self.model.context_window)
+                .map(|(request, cut)| (request, branch[cut].id.clone()));
+            (planned, context_tokens(&branch))
+        };
+        let Some((request, first_kept)) = planned else { return Ok(Compacted::Nothing) };
+        self.emit(Event::CompactionStart);
+        let body = request_body(&self.model, &request);
+        self.log_request(&body, Purpose::Compaction, false).await?;
+        let events = &self.events;
+        let mut forward = |event: StreamEvent| {
+            if let StreamEvent::Retry { attempt, delay_ms, reason } = event {
+                let _ = events.send(Event::Retry { attempt, delay_ms, reason });
+            }
+        };
+        let summary = match self.client.send(&body, cancel, &mut forward).await {
+            Err(error) => return Ok(Compacted::Failed(error.to_string())),
+            Ok(Message::Assistant { stop: StopReason::Aborted, .. }) => {
+                return Ok(Compacted::Failed("it was aborted".to_owned()));
+            }
+            Ok(Message::Assistant { content, .. }) => content
+                .into_iter()
+                .filter_map(|block| match block {
+                    Block::Text { text } => Some(text),
+                    _ => None,
+                })
+                .collect::<String>(),
+            Ok(_) => String::new(),
+        };
+        let summary = summary.trim().to_owned();
+        if summary.is_empty() {
+            return Ok(Compacted::Failed("the model returned no summary".to_owned()));
+        }
+        let entry =
+            append(&self.session, EntryType::Compaction, &CompactionEntry { summary, first_kept, tokens_before })
+                .await?;
+        let tokens_after = context_tokens(&lock(&self.session).branch());
+        self.emit(Event::CompactionEnd { entry: entry.id, tokens_before, tokens_after });
+        Ok(Compacted::Done)
+    }
+
+    /// `AgentHandle::compact`: a compaction outside a run, sealed like one when the session seals on idle.
+    async fn compact_on_request(&self, cancel: &CancellationToken) -> Result<()> {
+        let compacted = match self.compact(cancel).await? {
+            Compacted::Done => Ok(()),
+            Compacted::Nothing => return Err(AgentError::NothingToCompact),
+            Compacted::Failed(why) => Err(AgentError::Compaction(why)),
+        };
+        if self.seal.on_idle
+            && let Err(error) = self.seal(SealReason::Idle).await
+        {
+            self.emit(Event::Warning { message: error.to_string() });
+        }
+        compacted
     }
 
     /// The tool calls of a message, one at a time, in order.

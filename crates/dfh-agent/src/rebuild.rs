@@ -12,6 +12,7 @@ use dfh_session::{Entry, EntryType, Hash, RequestRebuilder};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::compaction::plan;
 use crate::context::{BuildOptions, CONTEXT_BUILDER_VERSION, build_request};
 use crate::entries::{ModelIdentity, ModelRequestEntry, Purpose};
 use crate::policy::Profile;
@@ -36,13 +37,12 @@ impl RequestRebuilder for Rebuilder {
         CONTEXT_BUILDER_VERSION
     }
 
-    /// `None` for an entry that is not a turn's request of this builder version, a request with no model before it,
+    /// `None` for an entry that is not a request of this builder version, a request with no model before it,
     /// and a broken parent chain (which `verify` reports by itself).
     fn rebuild(&self, entries: &[Entry], index: usize) -> Option<Hash> {
         let entry = entries.get(index).filter(|entry| entry.ty == EntryType::ModelRequest)?;
         let request = ModelRequestEntry::deserialize(&entry.data).ok()?;
-        // A compaction's request is rebuilt from stage 4 on.
-        if request.builder != CONTEXT_BUILDER_VERSION || request.purpose != Purpose::Turn {
+        if request.builder != CONTEXT_BUILDER_VERSION {
             return None;
         }
         let branch = branch(&entries[..index], entry.parent.as_deref())?;
@@ -69,9 +69,16 @@ impl RequestRebuilder for Rebuilder {
             proxy: None,
             sampling: identity.sampling,
         };
-        let options =
-            BuildOptions { system_prompt, profile, model: &model, replay_thinking: request.thinking_replayed };
-        let body = request_body(&model, &build_request(&branch, &options));
+        let built = match request.purpose {
+            Purpose::Turn => {
+                let options =
+                    BuildOptions { system_prompt, profile, model: &model, replay_thinking: request.thinking_replayed };
+                build_request(&branch, &options)
+            }
+            // What a compaction summarises follows from the branch and the window alone.
+            Purpose::Compaction => plan(&branch, model.context_window)?.0,
+        };
+        let body = request_body(&model, &built);
         Some(Sha256::digest(body_bytes(&body)).into())
     }
 }

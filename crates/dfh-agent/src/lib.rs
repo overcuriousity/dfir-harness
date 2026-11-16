@@ -3,6 +3,7 @@
 mod agent;
 mod allow;
 mod approval;
+mod compaction;
 mod context;
 mod entries;
 mod error;
@@ -22,6 +23,9 @@ mod truncate;
 pub use agent::{Agent, AgentConfig, AgentHandle, SessionSource, State};
 pub use allow::{AllowFile, Rule, Scope};
 pub use approval::{Answer, Approver, DenyAll, Question, QuestionKind};
+pub use compaction::{
+    Budget, SUMMARY_INSTRUCTION, SUMMARY_SYSTEM, budget, cut_point, needs_compaction, summary_request,
+};
 pub use context::{BuildOptions, CONTEXT_BUILDER_VERSION, build_request, context_tokens};
 pub use error::{AgentError, Result};
 pub use events::{DeltaKind, Event, RunOutcome};

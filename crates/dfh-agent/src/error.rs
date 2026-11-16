@@ -47,6 +47,10 @@ pub enum AgentError {
     Busy,
     #[error("No entry of this session has the id `{0}`.")]
     UnknownEntry(String),
+    #[error("Nothing to compact yet.")]
+    NothingToCompact,
+    #[error("The conversation could not be compacted: {}.", sentence_tail(.0.clone()))]
+    Compaction(String),
     #[error("This is not available yet; it comes with {0}.")]
     NotYet(&'static str),
 }
