@@ -167,6 +167,8 @@ pub struct ToolRunner {
     /// What a call is expected to run under: the probe's layers, or nothing at the level `off`.
     expected: Applied,
     delegation: Option<Delegation>,
+    /// The session's blobs directory, as `Session::blob_path` names a blob in it.
+    blobs: PathBuf,
     /// The inputs, the masked paths a path of the view shows and the directories above them, checked before
     /// every call.
     guarded: Vec<Guarded>,
@@ -244,6 +246,7 @@ impl ToolRunner {
             available,
             expected,
             delegation,
+            blobs,
             guarded,
             ids,
             runtime_dir,
@@ -362,7 +365,7 @@ impl ToolRunner {
         entry.policy = PolicyEntry { outcome: "allow", by, reason: None };
         entry.sandbox = Some(expected.clone());
         self.log_call(&entry, true).await?;
-        let group = self.call_group(&id, &entry.limits);
+        let group = self.call_group(&id, &entry.limits).await;
         let limits = Limits {
             memory_mb: entry.limits.memory_mb,
             pids: entry.limits.pids,
@@ -388,7 +391,7 @@ impl ToolRunner {
         }
         let settings = &self.config.sandbox;
         let limits = self.default_limits(settings.max_timeout_s.max(1));
-        let group = self.call_group("inputs", &limits);
+        let group = self.call_group("inputs", &limits).await;
         let grouped = group.is_some();
         let mut expected = self.expected.clone();
         expected.cgroup = self.delegation.is_some();
@@ -486,7 +489,7 @@ impl ToolRunner {
         entry: &mut ToolCallEntry,
         cancel: &CancellationToken,
     ) -> std::result::Result<Prepared, NotRun> {
-        let rules = self.rules();
+        let rules = self.rules().await;
         let decide_for = |request: &PolicyRequest| {
             Some(Decided::from(decide(self.config.profile, self.config.network, &rules, request)))
         };
@@ -581,11 +584,19 @@ impl ToolRunner {
     }
 
     /// A broken allow file costs questions, not safety: without its rules everything that is not built in asks.
-    fn rules(&self) -> Rules {
-        self.allow.load().unwrap_or_else(|error| {
-            tracing::warn!(%error, "the allow file could not be loaded; deciding without its rules");
-            Rules::default()
-        })
+    async fn rules(&self) -> Rules {
+        let allow = self.allow.clone();
+        match tokio::task::spawn_blocking(move || allow.load()).await {
+            Ok(Ok(rules)) => rules,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the allow file could not be loaded; deciding without its rules");
+                Rules::default()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "reading the allow file failed; deciding without its rules");
+                Rules::default()
+            }
+        }
     }
 
     /// A relative path is taken in the working directory; `.` and `..` are resolved by their names, so that the
@@ -664,14 +675,19 @@ impl ToolRunner {
 
     /// Without a group (none delegated, or the kernel refuses one) the call runs under rlimits (R4); the worker's
     /// report then says `cgroup: false`.
-    fn call_group(&self, id: &str, limits: &LimitsEntry) -> Option<CallGroup> {
-        let delegation = self.delegation.as_ref()?;
+    async fn call_group(&self, id: &str, limits: &LimitsEntry) -> Option<CallGroup> {
+        let delegation = self.delegation.clone()?;
         let limits =
             Limits { memory_mb: limits.memory_mb, pids: limits.pids, timeout_s: limits.timeout_s, cgroup: None };
-        match delegation.call_group(&format!("{}-{id}", std::process::id()), &limits) {
-            Ok(group) => Some(group),
-            Err(error) => {
+        let name = format!("{}-{id}", std::process::id());
+        match tokio::task::spawn_blocking(move || delegation.call_group(&name, &limits)).await {
+            Ok(Ok(group)) => Some(group),
+            Ok(Err(error)) => {
                 tracing::warn!(%error, "the call runs without a call group");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "making the call group failed; the call runs without one");
                 None
             }
         }
@@ -707,12 +723,18 @@ impl ToolRunner {
             let text = format!("[{} error]\n{message}", run.id);
             return self.finish(run.id, Finished { text, is_error: true, ..Finished::default() }).await;
         }
-        let writer = lock(&self.session).blob_writer();
+        // On a blocking thread: an append may hold the session lock while it syncs, and the writer creates a file.
+        let session = self.session.clone();
+        let writer = tokio::task::spawn_blocking(move || lock(&session).blob_writer()).await;
         let writer = match writer {
-            Ok(writer) => writer,
-            Err(error) => {
+            Ok(Ok(writer)) => writer,
+            Ok(Err(error)) => {
                 release(run.group).await;
                 return Err(error.into());
+            }
+            Err(error) => {
+                release(run.group).await;
+                return Err(AgentError::Output(io::Error::other(error)));
             }
         };
         let call_cancel = cancel.child_token();
@@ -770,7 +792,7 @@ impl ToolRunner {
             .await
             .map_err(|error| AgentError::Output(io::Error::other(error)))??;
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let blob_path = lock(&self.session).blob_path(&output.blob);
+        let blob_path = self.blobs.join(&output.blob);
         let capped = tail.total_bytes() > stored;
         let mut finished = Finished { output: Some(output), capped, duration_ms: elapsed, ..Finished::default() };
         let id = &run.id;
