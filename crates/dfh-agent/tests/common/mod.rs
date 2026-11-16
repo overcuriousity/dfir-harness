@@ -182,7 +182,7 @@ impl Rig {
 
     /// Sends `prompt` and collects the events up to and including `RunEnd`.
     pub async fn run(&mut self, prompt: &str) -> Vec<Event> {
-        self.handle().prompt(prompt.into(), vec![]);
+        self.handle().prompt(prompt.into(), vec![]).unwrap();
         self.until_run_end().await
     }
 
@@ -223,6 +223,22 @@ impl Drop for Rig {
             let _ = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(handle.shutdown()));
         }
     }
+}
+
+/// The hash `verify`'s rebuilder gives for the request at `index`, from the branch that ends at its parent;
+/// `None` also when there is no such entry or its branch is broken.
+pub fn rebuilt(entries: &[Entry], index: usize) -> Option<dfh_session::Hash> {
+    use dfh_session::RequestRebuilder;
+    let request = entries.get(index)?;
+    let mut branch = Vec::new();
+    let mut next = request.parent.as_deref();
+    while let Some(id) = next {
+        let entry = entries[..index].iter().find(|entry| entry.id == id)?;
+        branch.push(entry);
+        next = entry.parent.as_deref();
+    }
+    branch.reverse();
+    dfh_agent::Rebuilder.rebuild(&branch, request)
 }
 
 /// The `type` of each event.

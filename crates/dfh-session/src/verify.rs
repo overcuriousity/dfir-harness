@@ -120,8 +120,10 @@ fn escape(text: &str) -> String {
 
 pub trait RequestRebuilder {
     fn builder_version(&self) -> u32;
-    /// SHA-256 of the body the request entry at `index` must have had; None when it cannot be rebuilt.
-    fn rebuild(&self, entries: &[Entry], index: usize) -> Option<Hash>;
+    /// SHA-256 of the body the `model_request` entry `request` must have had; None when it cannot be rebuilt.
+    /// `branch` is what the request was built from: the entries from the first one to the request's parent, root
+    /// first, each the parent of the next.
+    fn rebuild(&self, branch: &[&Entry], request: &Entry) -> Option<Hash>;
 }
 
 #[derive(Clone, Copy, Default)]
@@ -538,7 +540,8 @@ fn check_copies(local: &Path, copies: &Path, report: &mut Report) {
 
 /// Check 8: each `model_request` hash rebuilds from the log when the context builder version matches.
 fn check_requests(entries: &[(usize, Entry)], rebuilder: Option<&dyn RequestRebuilder>, report: &mut Report) {
-    let parsed: Vec<Entry> = entries.iter().map(|(_, entry)| entry.clone()).collect();
+    let parsed: Vec<&Entry> = entries.iter().map(|(_, entry)| entry).collect();
+    let mut branches = Branches::new(&parsed);
     for (position, (index, entry)) in entries.iter().enumerate() {
         if entry.ty != EntryType::ModelRequest {
             continue;
@@ -552,7 +555,7 @@ fn check_requests(entries: &[(usize, Entry)], rebuilder: Option<&dyn RequestRebu
                 builder.map_or("unknown".to_string(), |b| b.to_string()),
                 rebuilder.builder_version()
             )),
-            Some(rebuilder) => match rebuilder.rebuild(&parsed, position) {
+            Some(rebuilder) => match branches.before(position).and_then(|branch| rebuilder.rebuild(branch, entry)) {
                 Some(hash) => Ok(hash),
                 // A request this build wrote the builder for should rebuild: say so where it is read.
                 None => {
@@ -585,6 +588,94 @@ fn check_requests(entries: &[(usize, Entry)], rebuilder: Option<&dyn RequestRebu
             ),
         }
     }
+}
+
+/// The branch of one request after another. A log is mostly one line of entries, so the branch of a request is
+/// the branch of the request before it and a few entries more; walking each from its leaf to the root would
+/// make the check quadratic in the length of the log.
+struct Branches<'a> {
+    log: &'a [&'a Entry],
+    /// Where the parent of each entry is; `None` when an id occurs twice, since which entry an id names then
+    /// depends on the request, and each branch is walked by itself.
+    up: Option<Vec<Link>>,
+    /// The newest branch, root first, and the position of each of its entries.
+    path: Vec<&'a Entry>,
+    positions: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum Link {
+    Root,
+    At(usize),
+    /// The parent is not an earlier entry.
+    Broken,
+}
+
+impl<'a> Branches<'a> {
+    fn new(log: &'a [&'a Entry]) -> Branches<'a> {
+        let mut at: HashMap<&str, usize> = HashMap::with_capacity(log.len());
+        let mut unique = true;
+        let mut up = Vec::with_capacity(log.len());
+        for (position, entry) in log.iter().enumerate() {
+            up.push(match entry.parent.as_deref() {
+                None => Link::Root,
+                Some(parent) => at.get(parent).map_or(Link::Broken, |&parent| Link::At(parent)),
+            });
+            unique &= at.insert(entry.id.as_str(), position).is_none();
+        }
+        // An id that is used again later can also be the parent that an entry before its second use names.
+        Branches { log, up: unique.then_some(up), path: Vec::new(), positions: Vec::new() }
+    }
+
+    /// The entries from the first one to the parent of the entry at `index`, root first; `None` when a parent on
+    /// the way is missing or does not come before its child.
+    fn before(&mut self, index: usize) -> Option<&[&'a Entry]> {
+        let Some(up) = &self.up else {
+            self.path = walk(&self.log[..index], self.log[index].parent.as_deref())?;
+            return Some(&self.path);
+        };
+        // Up from the request until an entry of the newest branch: the two share everything above it.
+        let mut fresh = Vec::new();
+        let mut link = up[index];
+        let shared = loop {
+            match link {
+                Link::Broken => return None,
+                Link::Root => break 0,
+                Link::At(position) => match self.positions.binary_search(&position) {
+                    Ok(depth) => break depth + 1,
+                    Err(_) => {
+                        fresh.push(position);
+                        link = up[position];
+                    }
+                },
+            }
+        };
+        self.positions.truncate(shared);
+        self.path.truncate(shared);
+        for position in fresh.into_iter().rev() {
+            self.positions.push(position);
+            self.path.push(self.log[position]);
+        }
+        Some(&self.path)
+    }
+}
+
+/// The entries from the root to `leaf`, root first, following `parent` within `entries`; `None` when a parent is
+/// missing or does not come before its child.
+fn walk<'a>(entries: &[&'a Entry], leaf: Option<&str>) -> Option<Vec<&'a Entry>> {
+    let positions: HashMap<&str, usize> =
+        entries.iter().enumerate().map(|(position, entry)| (entry.id.as_str(), position)).collect();
+    let mut path = Vec::new();
+    let mut before = entries.len();
+    let mut next = leaf;
+    while let Some(id) = next {
+        let position = *positions.get(id).filter(|&&position| position < before)?;
+        path.push(entries[position]);
+        before = position;
+        next = entries[position].parent.as_deref();
+    }
+    path.reverse();
+    Some(path)
 }
 
 /// Check 9, for an export folder: `MANIFEST.sha256` lists exactly the folder's files with their SHA-256, and is signed.
@@ -700,5 +791,68 @@ fn check_listing(target: &Path, manifest: &[u8], report: &mut Report) {
     }
     for path in files.keys().filter(|path| !listed.contains_key(path.as_str())) {
         mismatch(format!("{path} is not listed in {MANIFEST}"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// A log of `len` entries with the ids `0`, `1` …; `parent(i)` names the parent of entry `i`.
+    fn log(len: usize, parent: impl Fn(usize) -> Option<String>) -> Vec<Entry> {
+        (0..len)
+            .map(|at| Entry {
+                v: FORMAT,
+                seq: at as u64,
+                id: at.to_string(),
+                parent: parent(at),
+                t: "2026-11-12T10:40:00.000Z".into(),
+                mono_ms: 0,
+                ty: EntryType::Message,
+                data: serde_json::Value::Null,
+            })
+            .collect()
+    }
+
+    fn ids(branch: Option<&[&Entry]>) -> Option<Vec<String>> {
+        branch.map(|branch| branch.iter().map(|entry| format!("{}@{}", entry.id, entry.seq)).collect())
+    }
+
+    /// The branch before every entry, taken in order as `verify` does, is the one a walk from that entry finds.
+    fn assert_branches_as_walked(entries: &[Entry]) {
+        let log: Vec<&Entry> = entries.iter().collect();
+        let mut branches = Branches::new(&log);
+        for index in 0..log.len() {
+            let walked = walk(&log[..index], log[index].parent.as_deref());
+            assert_eq!(ids(branches.before(index)), ids(walked.as_deref()), "before entry {index}");
+        }
+    }
+
+    /// A parent for each entry that jumps between a few lines of entries; some are missing or come later.
+    fn scattered(at: usize) -> Option<String> {
+        let roll = at.wrapping_mul(2_654_435_761) >> 7;
+        match roll % 23 {
+            _ if at == 0 => None,
+            0 => None,
+            1 => Some((at + 3).to_string()),
+            2 => Some("nowhere".to_string()),
+            3..=8 => Some((roll % at).to_string()),
+            _ => Some((at - 1).to_string()),
+        }
+    }
+
+    #[test]
+    fn the_branch_of_each_request_in_turn_is_the_one_a_walk_from_it_finds() {
+        assert_branches_as_walked(&log(400, |at| at.checked_sub(1).map(|parent| parent.to_string())));
+        assert_branches_as_walked(&log(400, scattered));
+    }
+
+    #[test]
+    fn a_log_with_an_id_used_twice_gives_the_branches_a_walk_finds() {
+        let mut entries = log(60, scattered);
+        entries[40].id = "7".into();
+        entries[55].id = "41".into();
+        assert_branches_as_walked(&entries);
     }
 }

@@ -1,12 +1,16 @@
+//! The terminal interface (no flag), in `tui`.
 //! Print mode (`-p`) and JSON mode (`--mode json`): one prompt, one run, then the session is closed and sealed.
 //! RPC mode (`--mode rpc`): commands on stdin until it closes.
 
 mod json;
 mod print;
 mod rpc;
+mod tui;
 
+use std::fs::{File, TryLockError};
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use dfh_agent::{Agent, AgentConfig, AgentError, AgentHandle, Event, RunOutcome, SessionSource};
 use dfh_session::SessionError;
@@ -26,15 +30,17 @@ pub fn run(context: &Context, args: &AgentArgs) -> Result<i32> {
         (Some(Mode::Json), _) => Shown::Json,
         (Some(Mode::Rpc), _) => Shown::Rpc,
         (None, true) => Shown::Print,
-        (None, false) => {
-            return Err(CliError::Usage(
-                "The terminal interface arrives in stage 5; use -p, --mode json or --mode rpc until then.".into(),
-            ));
-        }
+        (None, false) => return tui::run(context, args),
     };
     let prompt = match shown {
         Shown::Rpc if args.prompt.is_some() => {
             return Err(CliError::Usage("RPC mode takes its prompts as commands on stdin, not as an argument.".into()));
+        }
+        // The session table is no protocol line, and nothing else may reach stdout in RPC mode.
+        Shown::Rpc if matches!(args.resume, Some(None)) => {
+            return Err(CliError::Usage(
+                "In RPC mode -r needs a session id; `dfir-harness sessions` lists them.".into(),
+            ));
         }
         Shown::Rpc => None,
         Shown::Print | Shown::Json => Some(prompt(args.prompt.as_deref())?),
@@ -63,7 +69,10 @@ fn source(context: &Context, args: &AgentArgs, workdir: &Path) -> Result<Session
     let canonical = workdir.canonicalize().map_err(|source| CliError::Io { path: workdir.to_path_buf(), source })?;
     if args.continue_last {
         return Ok(match dfh_session::list_sessions(&sessions_root, Some(&canonical))?.into_iter().next() {
-            Some(newest) => SessionSource::Attach { dir: newest.dir },
+            Some(newest) => {
+                not_held(&newest.dir)?;
+                SessionSource::Attach { dir: newest.dir }
+            }
             None => {
                 eprintln!("No earlier session here; starting a new one.");
                 SessionSource::New { sessions_root }
@@ -72,7 +81,7 @@ fn source(context: &Context, args: &AgentArgs, workdir: &Path) -> Result<Session
     }
     match &args.resume {
         None => Ok(SessionSource::New { sessions_root }),
-        // Stage 5 replaces the list with a picker.
+        // Print and JSON mode; the terminal interface opens a picker instead.
         Some(None) => {
             print(&sessions::listing(&sessions_root, &canonical)?)?;
             Err(CliError::Message("Pass a session id to -r.".into()))
@@ -80,6 +89,7 @@ fn source(context: &Context, args: &AgentArgs, workdir: &Path) -> Result<Session
         Some(Some(id)) => {
             let dir = resolve(context, id)?;
             belongs_here(&dir, &canonical)?;
+            not_held(&dir)?;
             Ok(SessionSource::Attach { dir })
         }
     }
@@ -95,6 +105,27 @@ fn belongs_here(session_dir: &Path, workdir: &Path) -> Result<()> {
             term::line(recorded)
         ))),
         _ => Ok(()),
+    }
+}
+
+/// As long as the session crate waits: a lock can outlive the process that held it for a moment.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// Refuses a session that another process holds before the sandbox is probed and the model server asked. The
+/// lock is released at once; the attach takes it for good and refuses in the same sentence if it is lost meanwhile.
+fn not_held(session_dir: &Path) -> Result<()> {
+    let path = session_dir.join("log.jsonl");
+    let log = File::open(&path).map_err(|source| CliError::Io { path: path.clone(), source })?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match log.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => return Err(SessionError::Locked(session_dir.to_path_buf()).into()),
+            Err(TryLockError::Error(source)) => return Err(CliError::Io { path, source }),
+        }
     }
 }
 
@@ -264,7 +295,7 @@ async fn drive(config: AgentConfig, launch: Launch) -> Result<i32> {
 }
 
 /// The sentence for a signal that arrives while the session closes.
-fn not_closed(dir: Option<&Path>) -> String {
+pub(crate) fn not_closed(dir: Option<&Path>) -> String {
     let session = dir.map_or_else(|| "the session".to_string(), |dir| format!("the session {}", dir.display()));
     format!("A signal arrived while {session} was closing, so it is not closed; the next attach recovers it.")
 }
@@ -306,7 +337,7 @@ async fn converse(
     if output.shown == Shown::Json && !json::header(&state)? {
         return Ok(Ending::Closed);
     }
-    handle.prompt(prompt, Vec::new());
+    handle.prompt(prompt, Vec::new())?;
     loop {
         tokio::select! {
             biased;

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -152,6 +152,42 @@ fn run_tool_denies_what_would_ask_when_there_is_no_terminal() {
     assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
     assert!(ran.stdout.starts_with("[t1 denied]"), "{}", ran.stdout);
     assert_eq!(ran.entry("tool_call")["data"]["policy"]["by"], "no_approver");
+}
+
+#[test]
+fn on_a_terminal_a_line_typed_before_the_question_appeared_does_not_answer_it() {
+    // script(1) gives the harness a real controlling terminal and types what arrives on its own stdin.
+    let Some(script) = ["/usr/bin/script", "/bin/script"].into_iter().find(|path| Path::new(path).exists()) else {
+        eprintln!("SKIPPED: script(1), to run the harness on a terminal");
+        return;
+    };
+    let env = Env::new();
+    let call = env.data.path().join("call.json");
+    std::fs::write(&call, r#"{"tool":"exec","argv":["sh","-c","echo ran"]}"#).unwrap();
+    let mut command = Command::new(script);
+    command
+        .args(["-qec", &format!("'{BIN}' run-tool < '{}'", call.display()), "/dev/null"])
+        .current_dir(env.work.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("XDG_DATA_HOME", env.data.path())
+        .env("XDG_CONFIG_HOME", &env.config);
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut typed = child.stdin.take().unwrap();
+    typed.write_all(b"o\n").unwrap();
+    let mut screen = child.stdout.take().unwrap();
+    let mut shown = Vec::new();
+    let mut byte = [0u8; 1];
+    while !shown.ends_with(b"[n]o: ") {
+        assert_eq!(screen.read(&mut byte).unwrap(), 1, "no question: {}", String::from_utf8_lossy(&shown));
+        shown.push(byte[0]);
+    }
+    typed.write_all(b"n later\n").unwrap();
+    screen.read_to_end(&mut shown).unwrap();
+    let shown = String::from_utf8_lossy(&shown);
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{shown}");
+    assert!(shown.contains("Run sh -c 'echo ran'? ") && shown.contains("[t1 denied]"), "{shown}");
+    assert!(shown.contains("Denied by the user: later") && !shown.contains("exit=0"), "{shown}");
 }
 
 #[test]
@@ -359,6 +395,41 @@ fn a_tool_call_that_is_not_json_is_refused_in_one_sentence() {
     assert_eq!(ran.code, 1);
     let last = ran.stderr.lines().last().unwrap();
     assert!(last.starts_with("stdin does not hold a tool call") && last.ends_with('.'), "{}", ran.stderr);
+}
+
+#[test]
+fn a_start_that_the_probe_refuses_leaves_no_session_and_no_tools_directory() {
+    let env = Env::new();
+    let ran = env.run_tool(&["--ro", "."], r#"{"tool":"read","path":"note.txt"}"#);
+    assert_eq!((ran.code, ran.stdout.as_str()), (1, ""), "{}", ran.stderr);
+    assert!(ran.stderr.starts_with("The working directory ") && ran.stderr.lines().count() == 1, "{}", ran.stderr);
+    assert!(ran.stderr.contains(" lies inside the read-only input "), "{}", ran.stderr);
+    assert_eq!(std::fs::read_dir(env.data.path()).unwrap().count(), 0, "nothing was created");
+}
+
+#[test]
+fn a_start_that_is_refused_once_the_session_exists_leaves_it_closed_and_sealed() {
+    // The session's stored outputs would lie in /tmp, which is known only when the session has its directory.
+    let mut env = Env::new();
+    let tools = tempdir();
+    env.data = tempfile::Builder::new().prefix("run-tool-").tempdir_in("/tmp").unwrap();
+    std::fs::create_dir_all(env.harness_config_dir()).unwrap();
+    std::fs::write(
+        env.harness_config_dir().join("config.toml"),
+        format!("[sandbox]\ntools_dir = \"{}\"\n", tools.path().display()),
+    )
+    .unwrap();
+    let ran = env.run_tool(&[], r#"{"tool":"read","path":"note.txt"}"#);
+    assert_eq!((ran.code, ran.stdout.as_str()), (1, ""), "{}", ran.stderr);
+    let last = ran.stderr.lines().last().unwrap();
+    assert!(last.starts_with("The stored outputs directory ") && last.contains(" lies in /tmp, "), "{}", ran.stderr);
+    let types: Vec<Value> = ran.entries().into_iter().map(|entry| entry["type"].clone()).collect();
+    assert_eq!(types, ["session", "close"]);
+    let seals: Vec<String> = std::fs::read_dir(ran.session_dir().join("seals"))
+        .unwrap()
+        .map(|seal| seal.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(seals.len() == 1 && seals[0].starts_with("2_"), "{seals:?}");
 }
 
 #[test]

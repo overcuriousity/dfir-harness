@@ -33,10 +33,21 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Compaction: the older part of the context is summarised by the model when the estimate exceeds the window minus the reserve, once after a context-overflow answer, and on request. `verify` rebuilds compaction requests too.
 - Steering and follow-up messages for a running agent, abort (model stream dropped, the worker's process tree killed, open questions withdrawn, queues emptied), and changing the model inside a session (`model_change` entry).
 - RPC mode (`--mode rpc`): JSON commands on stdin, responses and events as JSON lines on stdout, approvals answered by the client.
+- The terminal interface, the mode without `-p` or `--mode`: a streaming transcript, a multi-line input with history, an approval dialog, a status line, and the commands `/model`, `/compact`, `/seal`, `/tree`, `/resume`, `/new` and `/quit`. Enter sends or steers, Alt+Enter queues a follow-up, Esc aborts; Ctrl+O and Ctrl+T expand tool output and thinking.
+- The interface never sends a control character of model or tool text to the terminal, marks a cited result id that does not exist, and uses only the terminal's own sixteen colours (none with `NO_COLOR`); every state is a symbol as well.
+- `AgentHandle::replay`: a branch as the events that reported it; a user message is reported as a `MessageEnd` event.
 - `session` and `resume` entries record the session id; both verifiers fail `entry_session` when it is another session's.
 - Assistant messages record the model name the server reports (`served`) beside the configured one.
 
 ### Changed
+
+- Every `CompactionStart` event is followed by a `CompactionEnd`; a failed one has no entry and carries the error.
+- An abort ends a model change that is hashing the model file or waiting for the server, and a compaction ends the run as aborted.
+- The agent answers state, messages, tree, seal and label requests while a run goes on.
+- Tool output reaches the modes in events of at most 8 KiB, at most every 50 ms for slow output.
+- `RequestRebuilder::rebuild` takes the request's branch; `verify` walks each branch once.
+- `-r` without an id opens the resume picker of the interface; in RPC mode it is a usage error.
+- `AgentHandle::prompt` reports an agent that has stopped.
 
 - The input listing escapes paths, lists `error`, `mount`, `link` and `special` lines, walks each file once and walks a root that is a mount point.
 - Run flags before `run-tool` apply to it; other agent arguments before a subcommand are a usage error.
@@ -54,3 +65,11 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - The raw argument text repeated in a tool-call validation error is clipped to 200 characters.
 - A cancel while a program is hashed always ends as an aborted call.
 - An input equal to a bound path is named as reachable in a network call.
+- A call id that a model repeats is renamed without colliding with an id the model chose itself.
+- A tool-call id that an approval already names is not given to another call after a crash.
+- In the input listing a name that holds ` -> ` can no longer read as a link.
+- An unknown finish reason of a server is shown without the API key and clipped.
+- One session with an unreadable log no longer makes `sessions`, `-c` and `-r` fail.
+- RPC mode answers a line that is not UTF-8 and refuses an empty message; a resume refused because the session is open elsewhere asks neither the sandbox nor the model server first.
+- A sampling value that is not a finite number is refused when the configuration is loaded.
+- `run-tool` on a terminal discards what was typed before a question appeared and frees the terminal when a question is withdrawn.

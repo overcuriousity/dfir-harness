@@ -15,7 +15,7 @@ use dfh_sandbox::{
     Applied, BuiltinResult, CallKind, FsView, LevelRequest, Limits, NetworkRoute, TextEdit, ToolRequest, WorkerReport,
     WorkerRequest, probe_command, resolve_program, worker_command,
 };
-use dfh_session::{BlobWriter, EntryType, Session};
+use dfh_session::{BlobWriter, Entry, EntryType, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -167,6 +167,8 @@ pub struct ToolRunner {
     /// What a call is expected to run under: the probe's layers, or nothing at the level `off`.
     expected: Applied,
     delegation: Option<Delegation>,
+    /// The session's blobs directory, as `Session::blob_path` names a blob in it.
+    blobs: PathBuf,
     /// The inputs, the masked paths a path of the view shows and the directories above them, checked before
     /// every call.
     guarded: Vec<Guarded>,
@@ -199,9 +201,9 @@ impl ToolRunner {
         let mut config = config;
         config.workdir = real(&config.workdir, "working directory")?;
         config.ro_paths = config.ro_paths.iter().map(|path| real(path, "read-only path")).collect::<Result<_>>()?;
-        let (session_dir, blobs) = {
+        let (session_dir, blobs, ids) = {
             let session = lock(&session);
-            (session.dir().to_path_buf(), session.blobs_dir())
+            (session.dir().to_path_buf(), session.blobs_dir(), Ids::after(session.entries()))
         };
         let outputs = real(&blobs, "stored outputs directory")?;
         let tools = planned(&config.sandbox.tools_dir);
@@ -235,7 +237,6 @@ impl ToolRunner {
         };
         let runtime_dir = runtime_dir(&view);
         let guarded = guarded(&view, &allow_file);
-        let ids = Ids { session: session.clone(), issued: Arc::new(Mutex::new(Issued::default())) };
         Ok(ToolRunner {
             config,
             view,
@@ -245,6 +246,7 @@ impl ToolRunner {
             available,
             expected,
             delegation,
+            blobs,
             guarded,
             ids,
             runtime_dir,
@@ -317,7 +319,7 @@ impl ToolRunner {
         cancel: &CancellationToken,
         on_output: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<ToolOutcome> {
-        let id = self.ids.next(EntryType::ToolCall, "t");
+        let id = self.ids.call();
         let mut entry = ToolCallEntry {
             call: id.clone(),
             tool: call.name().into(),
@@ -363,7 +365,7 @@ impl ToolRunner {
         entry.policy = PolicyEntry { outcome: "allow", by, reason: None };
         entry.sandbox = Some(expected.clone());
         self.log_call(&entry, true).await?;
-        let group = self.call_group(&id, &entry.limits);
+        let group = self.call_group(&id, &entry.limits).await;
         let limits = Limits {
             memory_mb: entry.limits.memory_mb,
             pids: entry.limits.pids,
@@ -389,7 +391,7 @@ impl ToolRunner {
         }
         let settings = &self.config.sandbox;
         let limits = self.default_limits(settings.max_timeout_s.max(1));
-        let group = self.call_group("inputs", &limits);
+        let group = self.call_group("inputs", &limits).await;
         let grouped = group.is_some();
         let mut expected = self.expected.clone();
         expected.cgroup = self.delegation.is_some();
@@ -453,7 +455,7 @@ impl ToolRunner {
         message: String,
     ) -> Result<ToolOutcome> {
         let entry = ToolCallEntry {
-            call: self.ids.next(EntryType::ToolCall, "t"),
+            call: self.ids.call(),
             tool: tool.into(),
             arguments,
             provider_id,
@@ -487,7 +489,7 @@ impl ToolRunner {
         entry: &mut ToolCallEntry,
         cancel: &CancellationToken,
     ) -> std::result::Result<Prepared, NotRun> {
-        let rules = self.rules();
+        let rules = self.rules().await;
         let decide_for = |request: &PolicyRequest| {
             Some(Decided::from(decide(self.config.profile, self.config.network, &rules, request)))
         };
@@ -582,11 +584,19 @@ impl ToolRunner {
     }
 
     /// A broken allow file costs questions, not safety: without its rules everything that is not built in asks.
-    fn rules(&self) -> Rules {
-        self.allow.load().unwrap_or_else(|error| {
-            tracing::warn!(%error, "the allow file could not be loaded; deciding without its rules");
-            Rules::default()
-        })
+    async fn rules(&self) -> Rules {
+        let allow = self.allow.clone();
+        match tokio::task::spawn_blocking(move || allow.load()).await {
+            Ok(Ok(rules)) => rules,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the allow file could not be loaded; deciding without its rules");
+                Rules::default()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "reading the allow file failed; deciding without its rules");
+                Rules::default()
+            }
+        }
     }
 
     /// A relative path is taken in the working directory; `.` and `..` are resolved by their names, so that the
@@ -616,7 +626,7 @@ impl ToolRunner {
             return Ok(Err(("invalid", "Only a program can be asked about.".into())));
         };
         let question = Question {
-            id: self.ids.next(EntryType::Approval, "a"),
+            id: self.ids.approval(),
             kind: QuestionKind::Exec,
             call: id.to_string(),
             subject: asked.subject.clone(),
@@ -665,14 +675,19 @@ impl ToolRunner {
 
     /// Without a group (none delegated, or the kernel refuses one) the call runs under rlimits (R4); the worker's
     /// report then says `cgroup: false`.
-    fn call_group(&self, id: &str, limits: &LimitsEntry) -> Option<CallGroup> {
-        let delegation = self.delegation.as_ref()?;
+    async fn call_group(&self, id: &str, limits: &LimitsEntry) -> Option<CallGroup> {
+        let delegation = self.delegation.clone()?;
         let limits =
             Limits { memory_mb: limits.memory_mb, pids: limits.pids, timeout_s: limits.timeout_s, cgroup: None };
-        match delegation.call_group(&format!("{}-{id}", std::process::id()), &limits) {
-            Ok(group) => Some(group),
-            Err(error) => {
+        let name = format!("{}-{id}", std::process::id());
+        match tokio::task::spawn_blocking(move || delegation.call_group(&name, &limits)).await {
+            Ok(Ok(group)) => Some(group),
+            Ok(Err(error)) => {
                 tracing::warn!(%error, "the call runs without a call group");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "making the call group failed; the call runs without one");
                 None
             }
         }
@@ -708,12 +723,18 @@ impl ToolRunner {
             let text = format!("[{} error]\n{message}", run.id);
             return self.finish(run.id, Finished { text, is_error: true, ..Finished::default() }).await;
         }
-        let writer = lock(&self.session).blob_writer();
+        // On a blocking thread: an append may hold the session lock while it syncs, and the writer creates a file.
+        let session = self.session.clone();
+        let writer = tokio::task::spawn_blocking(move || lock(&session).blob_writer()).await;
         let writer = match writer {
-            Ok(writer) => writer,
-            Err(error) => {
+            Ok(Ok(writer)) => writer,
+            Ok(Err(error)) => {
                 release(run.group).await;
                 return Err(error.into());
+            }
+            Err(error) => {
+                release(run.group).await;
+                return Err(AgentError::Output(io::Error::other(error)));
             }
         };
         let call_cancel = cancel.child_token();
@@ -771,7 +792,7 @@ impl ToolRunner {
             .await
             .map_err(|error| AgentError::Output(io::Error::other(error)))??;
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let blob_path = lock(&self.session).blob_path(&output.blob);
+        let blob_path = self.blobs.join(&output.blob);
         let capped = tail.total_bytes() > stored;
         let mut finished = Finished { output: Some(output), capped, duration_ms: elapsed, ..Finished::default() };
         let id = &run.id;
@@ -862,7 +883,7 @@ impl ToolRunner {
             resolver: system_resolver(),
             classify: is_private,
             question_timeout: QUESTION_TIMEOUT,
-            question_id: Arc::new(move || ids.next(EntryType::Approval, "a")),
+            question_id: Arc::new(move || ids.approval()),
         };
         let proxy = Proxy::start(config).map_err(|error| error.to_string())?;
         Ok((NetworkRoute { proxy_socket: socket, port }, proxy, dir))
@@ -1474,13 +1495,11 @@ fn planned(path: &Path) -> PathBuf {
     }
 }
 
-/// The `t<N>` and `a<N>` counters (D10): the next number after both the session's entries of that type and the
-/// ids already handed out, so that ids continue across resumes and a pending question keeps its own.
+/// The `t<N>` and `a<N>` counters (D10), read from the session once: the runner is the only writer of the entries
+/// that name them, so ids continue across resumes without the session lock. A call id that only an `approval`
+/// names counts as used: a harness killed between an answer and its `tool_call` entry had handed it out.
 #[derive(Clone)]
-struct Ids {
-    session: SharedSession,
-    issued: Arc<Mutex<Issued>>,
-}
+struct Ids(Arc<Mutex<Issued>>);
 
 #[derive(Default)]
 struct Issued {
@@ -1489,12 +1508,42 @@ struct Issued {
 }
 
 impl Ids {
-    fn next(&self, ty: EntryType, prefix: &str) -> String {
-        let logged = lock(&self.session).entries().iter().filter(|entry| entry.ty == ty).count() as u64;
-        let mut issued = lock(&self.issued);
-        let counter = if ty == EntryType::ToolCall { &mut issued.calls } else { &mut issued.approvals };
-        *counter = (*counter).max(logged) + 1;
-        format!("{prefix}{counter}")
+    fn after(entries: &[Entry]) -> Ids {
+        let number = |id: &Value, prefix: char| {
+            id.as_str().and_then(|id| id.strip_prefix(prefix)).and_then(|number| number.parse::<u64>().ok())
+        };
+        let mut issued = Issued::default();
+        let (mut calls, mut approvals) = (0, 0);
+        for entry in entries {
+            match entry.ty {
+                EntryType::ToolCall => {
+                    calls += 1;
+                    issued.calls = issued.calls.max(number(&entry.data["call"], 't').unwrap_or(0));
+                }
+                EntryType::Approval => {
+                    approvals += 1;
+                    issued.calls = issued.calls.max(number(&entry.data["call"], 't').unwrap_or(0));
+                    issued.approvals = issued.approvals.max(number(&entry.data["id"], 'a').unwrap_or(0));
+                }
+                _ => {}
+            }
+        }
+        // An entry whose id does not read as a number still counts as one.
+        issued.calls = issued.calls.max(calls);
+        issued.approvals = issued.approvals.max(approvals);
+        Ids(Arc::new(Mutex::new(issued)))
+    }
+
+    fn call(&self) -> String {
+        let mut issued = lock(&self.0);
+        issued.calls += 1;
+        format!("t{}", issued.calls)
+    }
+
+    fn approval(&self) -> String {
+        let mut issued = lock(&self.0);
+        issued.approvals += 1;
+        format!("a{}", issued.approvals)
     }
 }
 

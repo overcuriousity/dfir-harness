@@ -406,6 +406,26 @@ fn sessions_are_listed_newest_first_with_their_first_prompt() {
 }
 
 #[test]
+fn a_session_whose_log_cannot_be_read_is_left_out_of_the_list_and_the_others_stay() {
+    let (root, work) = dirs();
+    let first = Session::create(root.path(), work.path(), json!({})).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let broken = Session::create(root.path(), work.path(), json!({})).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let third = Session::create(root.path(), work.path(), json!({})).unwrap();
+    let log = broken.dir().join("log.jsonl");
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes.extend_from_slice(b"{\"not\": \"an entry\"}\n");
+    std::fs::write(&log, bytes).unwrap();
+    assert!(read_entries(broken.dir()).is_err());
+
+    let listed = list_sessions(root.path(), Some(work.path())).unwrap();
+    assert_eq!(listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [third.id(), first.id()]);
+    // By its id the session is still found, for `verify` to say what is wrong with it.
+    assert_eq!(dfh_session::resolve_session(root.path(), broken.id()).unwrap(), broken.dir());
+}
+
+#[test]
 fn the_session_and_resume_entries_name_the_session() {
     let root = tempfile::TempDir::new().unwrap();
     let workdir = tempfile::TempDir::new().unwrap();

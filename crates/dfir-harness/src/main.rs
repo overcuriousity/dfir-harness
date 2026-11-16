@@ -6,6 +6,7 @@ mod modes;
 mod paths;
 mod setup;
 mod term;
+mod tui;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -22,7 +23,9 @@ fn main() -> ExitCode {
     }
     let cli = cli::Cli::parse_settled();
     let env: BTreeMap<String, String> = std::env::vars().collect();
-    init_tracing(&env);
+    // The interface owns the terminal: diagnostics go to the log file or nowhere.
+    let interface = cli.command.is_none() && !cli.agent.print && cli.agent.mode.is_none();
+    init_tracing(&env, interface);
     match run(cli, env) {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(error) => {
@@ -49,7 +52,7 @@ fn run(cli: cli::Cli, env: BTreeMap<String, String>) -> error::Result<i32> {
 }
 
 /// `DFIR_HARNESS_LOG` is the level (default `warn`); `DFIR_HARNESS_LOG_FILE` redirects diagnostics from stderr.
-fn init_tracing(env: &BTreeMap<String, String>) {
+fn init_tracing(env: &BTreeMap<String, String>, interface: bool) {
     let level = env.get("DFIR_HARNESS_LOG").and_then(|v| LevelFilter::from_str(v).ok()).unwrap_or(LevelFilter::WARN);
     let builder = tracing_subscriber::fmt().with_max_level(level).with_ansi(false);
     let file = env
@@ -57,6 +60,7 @@ fn init_tracing(env: &BTreeMap<String, String>) {
         .and_then(|path| std::fs::OpenOptions::new().create(true).append(true).open(path).ok());
     match file {
         Some(file) => builder.with_writer(std::sync::Mutex::new(file)).init(),
+        None if interface => {}
         None => builder.with_writer(std::io::stderr).init(),
     }
 }

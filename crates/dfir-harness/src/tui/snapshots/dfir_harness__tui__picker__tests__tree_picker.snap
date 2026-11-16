@@ -1,0 +1,18 @@
+---
+source: crates/dfir-harness/src/tui/picker.rs
+expression: "screen(&app, 60, 14)"
+---
+
+
+
+
+────────────────────────────────────────────────────────────
+Continue from  filter:
+  ● session
+  ● What is in a.bin?  [start]
+      A PE file.
+      Which packer?
+    ● → exec strings a.bin
+›   ● An installer␛[2J.
+›
+○ ready · local · 31% of 65k · ● sandbox full · net public

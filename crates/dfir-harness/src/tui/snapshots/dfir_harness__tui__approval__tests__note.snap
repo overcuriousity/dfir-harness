@@ -1,0 +1,18 @@
+---
+source: crates/dfir-harness/src/tui/approval.rs
+expression: "screen(&app, 90, 14)"
+---
+
+
+
+
+
+──────────────────────────────────────────────────────────────────────────────────────────
+▲ Run a program?                                                                  a1 · t12
+  dotnet  /usr/bin/dotnet
+  dotnet ./tools/ilspycmd.dll -o 'out dir' sample.dll ''
+  in /home/alice/inv-42 · no network
+  note:  use ilspy
+  Enter sends the denial · Esc goes back
+›
+○ ready · local · 31% of 65k · ● sandbox full · net public · ○ 12 unsealed

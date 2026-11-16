@@ -4,12 +4,13 @@
 //! rebuild every logged request body from the log (D17). The texts it adds are part of builder version
 //! [`CONTEXT_BUILDER_VERSION`]; changing any of them, or what is kept and dropped, means raising it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dfh_provider::{Api, Block, Message, ModelConfig, Request, StopReason, estimate_tokens};
 use dfh_session::{Entry, EntryType};
 use serde::Deserialize;
 
+use crate::compaction::newest_compaction;
 use crate::entries::ImageEntry;
 use crate::policy::Profile;
 use crate::tools::tool_defs;
@@ -29,65 +30,92 @@ pub struct BuildOptions<'a> {
 
 /// The request for the model after `branch` (root first).
 pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> Request {
-    // D24: thinking goes back only to an Anthropic endpoint, to the model that wrote it, and only from replies
-    // after the newest entry that changed what came before them.
-    let fence = branch
-        .iter()
-        .rposition(|entry| matches!(entry.ty, EntryType::Compaction | EntryType::Resume | EntryType::ModelChange));
-    let replay = options.replay_thinking && options.model.api == Api::Anthropic;
-    let messages = context(branch)
-        .into_iter()
-        .map(|(index, message)| match message {
-            Message::Assistant { content, model, served, usage, stop, error } => {
-                let keep = replay && model == options.model.model && fence.is_none_or(|fence| index > fence);
-                let content = if keep {
-                    content
-                } else {
-                    content.into_iter().filter(|block| !matches!(block, Block::Thinking { .. })).collect()
-                };
-                Message::Assistant { content, model, served, usage, stop, error }
-            }
-            Message::ToolResult { call_id, tool, content, is_error } if !options.model.images => {
-                Message::ToolResult { call_id, tool, content: image_placeholders(content), is_error }
-            }
-            Message::User { content } if !options.model.images => {
-                let content = content
-                    .into_iter()
-                    .map(|block| match block {
-                        Block::Image { mime, data } => Block::Text { text: placeholder(&mime, &data) },
-                        other => other,
-                    })
-                    .collect();
-                Message::User { content }
-            }
-            other => other,
-        })
-        .collect();
-    Request { system: options.system_prompt.to_owned(), messages, tools: tool_defs(options.profile) }
+    Context::read(branch).into_request(options)
 }
 
 /// The tokens the context after `branch` takes: the last reported usage, plus an estimate of what follows it.
 pub fn context_tokens(branch: &[&Entry]) -> u64 {
-    let compaction = branch.iter().rposition(|entry| entry.ty == EntryType::Compaction);
-    let messages = context(branch);
-    // A reply's usage counts only when the server reported it and it describes this context: not from before
-    // the newest compaction, and not from a reply that failed or was aborted.
-    let last = messages.iter().enumerate().rev().find_map(|(position, (index, message))| match message {
-        Message::Assistant { usage, stop, .. }
-            if usage.reported
-                && total(usage) > 0
-                && !matches!(stop, StopReason::Error | StopReason::Aborted)
-                && compaction.is_none_or(|compaction| *index > compaction) =>
-        {
-            Some((position, total(usage)))
+    Context::read(branch).tokens()
+}
+
+/// The context of a branch, parsed once for whoever needs both its size and its request.
+pub(crate) struct Context {
+    messages: Vec<(usize, Message)>,
+    /// The index of the newest `compaction` entry.
+    compaction: Option<usize>,
+    /// The index of the newest `compaction`, `resume` or `model_change` entry.
+    fence: Option<usize>,
+}
+
+impl Context {
+    pub(crate) fn read(branch: &[&Entry]) -> Context {
+        Context {
+            messages: context(branch),
+            compaction: branch.iter().rposition(|entry| entry.ty == EntryType::Compaction),
+            fence: branch.iter().rposition(|entry| {
+                matches!(entry.ty, EntryType::Compaction | EntryType::Resume | EntryType::ModelChange)
+            }),
         }
-        _ => None,
-    });
-    let (used, rest) = match last {
-        Some((position, used)) => (used, &messages[position + 1..]),
-        None => (0, &messages[..]),
-    };
-    used + rest.iter().map(|(_, message)| estimate(message)).sum::<u64>()
+    }
+
+    pub(crate) fn into_request(self, options: &BuildOptions) -> Request {
+        // D24: thinking goes back only to an Anthropic endpoint, to the model that wrote it, and only from replies
+        // after the newest entry that changed what came before them.
+        let fence = self.fence;
+        let replay = options.replay_thinking && options.model.api == Api::Anthropic;
+        let messages = self
+            .messages
+            .into_iter()
+            .map(|(index, message)| match message {
+                Message::Assistant { content, model, served, usage, stop, error } => {
+                    let keep = replay && model == options.model.model && fence.is_none_or(|fence| index > fence);
+                    let content = if keep {
+                        content
+                    } else {
+                        content.into_iter().filter(|block| !matches!(block, Block::Thinking { .. })).collect()
+                    };
+                    Message::Assistant { content, model, served, usage, stop, error }
+                }
+                Message::ToolResult { call_id, tool, content, is_error } if !options.model.images => {
+                    Message::ToolResult { call_id, tool, content: image_placeholders(content), is_error }
+                }
+                Message::User { content } if !options.model.images => {
+                    let content = content
+                        .into_iter()
+                        .map(|block| match block {
+                            Block::Image { mime, data } => Block::Text { text: placeholder(&mime, &data) },
+                            other => other,
+                        })
+                        .collect();
+                    Message::User { content }
+                }
+                other => other,
+            })
+            .collect();
+        Request { system: options.system_prompt.to_owned(), messages, tools: tool_defs(options.profile) }
+    }
+
+    pub(crate) fn tokens(&self) -> u64 {
+        let compaction = self.compaction;
+        // A reply's usage counts only when the server reported it and it describes this context: not from before
+        // the newest compaction, and not from a reply that failed or was aborted.
+        let last = self.messages.iter().enumerate().rev().find_map(|(position, (index, message))| match message {
+            Message::Assistant { usage, stop, .. }
+                if usage.reported
+                    && total(usage) > 0
+                    && !matches!(stop, StopReason::Error | StopReason::Aborted)
+                    && compaction.is_none_or(|compaction| *index > compaction) =>
+            {
+                Some((position, total(usage)))
+            }
+            _ => None,
+        });
+        let (used, rest) = match last {
+            Some((position, used)) => (used, &self.messages[position + 1..]),
+            None => (0, &self.messages[..]),
+        };
+        used + rest.iter().map(|(_, message)| estimate(message)).sum::<u64>()
+    }
 }
 
 fn total(usage: &dfh_provider::Usage) -> u64 {
@@ -126,12 +154,6 @@ struct ResultData {
     image: Option<ImageEntry>,
 }
 
-#[derive(Deserialize)]
-struct CompactionData {
-    summary: String,
-    first_kept: String,
-}
-
 /// A tool call of the newest assistant message that has no result yet.
 struct Open {
     /// The id the model gave it, which its `tool_call` entry records as `provider_id`.
@@ -146,21 +168,14 @@ struct Open {
 fn context(branch: &[&Entry]) -> Vec<(usize, Message)> {
     let mut out = Vec::new();
     let mut start = 0;
-    if let Some(index) = branch.iter().rposition(|entry| entry.ty == EntryType::Compaction)
-        && let Ok(compaction) = CompactionData::deserialize(&branch[index].data)
-    {
-        let summary = format!("{SUMMARY_HEADING}{}", compaction.summary);
-        out.push((index, Message::User { content: vec![Block::Text { text: summary }] }));
-        start = branch[..index].iter().position(|entry| entry.id == compaction.first_kept).unwrap_or(index + 1);
+    if let Some(compacted) = newest_compaction(branch) {
+        let summary = format!("{SUMMARY_HEADING}{}", compacted.summary);
+        out.push((compacted.entry, Message::User { content: vec![Block::Text { text: summary }] }));
+        start = compacted.start;
     }
     // An entry that does not parse is left out here and below. That is safe: `verify` compares the hash of the
     // body rebuilt from the log with the logged one, so any difference from what was sent shows there.
-    let calls: BTreeMap<String, CallData> = branch
-        .iter()
-        .filter(|entry| entry.ty == EntryType::ToolCall)
-        .filter_map(|entry| CallData::deserialize(&entry.data).ok())
-        .map(|call| (call.call.clone(), call))
-        .collect();
+    let calls = recorded_calls(branch, start);
     // The index of the newest assistant message, and its calls without a result.
     let mut open: (usize, Vec<Open>) = (0, Vec::new());
     for (index, entry) in branch.iter().enumerate().skip(start) {
@@ -200,9 +215,43 @@ fn context(branch: &[&Entry]) -> Vec<(usize, Message)> {
     out
 }
 
+/// The `tool_call` entry of each call that a result from `start` on names: the newest on the branch that parses.
+/// Read from the leaf, and only as far as those results need, so that a context does not cost the reading of
+/// every call that was compacted away before it.
+fn recorded_calls(branch: &[&Entry], start: usize) -> BTreeMap<String, CallData> {
+    let mut wanted: BTreeSet<&str> = branch
+        .iter()
+        .skip(start)
+        .filter(|entry| entry.ty == EntryType::ToolResult)
+        .filter_map(|entry| entry.data["call"].as_str())
+        .collect();
+    let mut calls = BTreeMap::new();
+    for entry in branch.iter().rev().filter(|entry| entry.ty == EntryType::ToolCall) {
+        if wanted.is_empty() {
+            break;
+        }
+        let named = entry.data["call"].as_str().filter(|call| wanted.contains(call));
+        if let Some(call) = named
+            && let Ok(recorded) = CallData::deserialize(&entry.data)
+        {
+            wanted.remove(call);
+            calls.insert(recorded.call.clone(), recorded);
+        }
+    }
+    calls
+}
+
 /// The calls of an assistant message. A repeated id is renamed in the request (the log keeps it), so that no
-/// endpoint sees two calls with one id.
+/// endpoint sees two calls with one id: the `n`th use of `id` becomes `id~n`, or the next number whose name no
+/// call of the message has, since a model may itself have named a call `id~n`.
 fn open_calls(content: &mut [Block]) -> Vec<Open> {
+    let mut taken: BTreeSet<String> = content
+        .iter()
+        .filter_map(|block| match block {
+            Block::ToolCall { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut calls = Vec::new();
     for block in content {
@@ -211,7 +260,11 @@ fn open_calls(content: &mut [Block]) -> Vec<Open> {
             let count = seen.entry(original.clone()).or_insert(0);
             *count += 1;
             if *count > 1 {
-                *id = format!("{original}~{count}");
+                let free = (*count..).map(|number| format!("{original}~{number}")).find(|name| !taken.contains(name));
+                if let Some(free) = free {
+                    taken.insert(free.clone());
+                    *id = free;
+                }
             }
             calls.push(Open { id: original, sent: id.clone(), name: name.clone() });
         }
@@ -562,6 +615,38 @@ pub(crate) mod tests {
         assert!(matches!(&request.messages[1], Message::Assistant { content, .. } if content == &[text_block("O")]));
     }
 
+    #[test]
+    fn redacted_thinking_of_another_model_is_not_in_the_request_or_its_body() {
+        let redacted =
+            |data: &str| Block::Thinking { text: String::new(), signature: None, redacted: Some(data.into()) };
+        let by = |model: &str, content: Vec<Block>| Message::Assistant {
+            content,
+            model: model.into(),
+            served: None,
+            usage: Usage::default(),
+            stop: StopReason::Stop,
+            error: None,
+        };
+        let mut log = Log::new();
+        log.message(user("q1"));
+        log.message(by("other", vec![redacted("opaque-foreign"), text_block("O")]));
+        log.message(user("q2"));
+        log.message(by(MODEL, vec![redacted("opaque-own"), text_block("A")]));
+        let model = model(Api::Anthropic, true);
+        let request = build(&log, &model, true);
+        assert_eq!(
+            request.messages,
+            [
+                user("q1"),
+                by("other", vec![text_block("O")]),
+                user("q2"),
+                by(MODEL, vec![redacted("opaque-own"), text_block("A")])
+            ]
+        );
+        let body = dfh_provider::request_body(&model, &request).to_string();
+        assert!(body.contains("opaque-own") && !body.contains("opaque-foreign"), "{body}");
+    }
+
     fn thinking_log() -> Log {
         let mut log = Log::new();
         log.message(user("q"));
@@ -660,6 +745,76 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(Message::deserialize(&log.0[2].data).unwrap(), logged);
+    }
+
+    /// The ids of the calls and of the results in the request for one assistant message with the call `ids`.
+    fn sent_ids(ids: &[&str]) -> (Vec<String>, Vec<String>) {
+        let mut log = Log::new();
+        log.message(user("q"));
+        log.message(assistant_with(
+            ids.iter().map(|id| tool_call(id)).collect(),
+            StopReason::ToolUse,
+            Usage::default(),
+        ));
+        for (number, id) in ids.iter().enumerate() {
+            log.call(&format!("t{number}"), id, "read");
+            log.result(&format!("t{number}"), "[ok]", None);
+        }
+        let request = build(&log, &model(Api::Openai, true), true);
+        let Message::Assistant { content, .. } = &request.messages[1] else { panic!() };
+        let calls = content
+            .iter()
+            .filter_map(|block| match block {
+                Block::ToolCall { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let results = request.messages[2..]
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        (calls, results)
+    }
+
+    #[test]
+    fn a_renamed_call_id_never_equals_another_id_of_the_message() {
+        for (ids, sent) in [
+            (vec!["c1", "c1", "c1~2"], vec!["c1", "c1~3", "c1~2"]),
+            (vec!["c1~2", "c1", "c1"], vec!["c1~2", "c1", "c1~3"]),
+            (vec!["c1", "c1", "c1", "c1~2"], vec!["c1", "c1~3", "c1~4", "c1~2"]),
+            (vec!["c1", "c1", "c1~2", "c1~2"], vec!["c1", "c1~3", "c1~2", "c1~2~2"]),
+            // Without a collision the names are what they always were.
+            (vec!["c1", "c1", "c1", "c2", "c2"], vec!["c1", "c1~2", "c1~3", "c2", "c2~2"]),
+        ] {
+            let (calls, results) = sent_ids(&ids);
+            assert_eq!(calls, sent, "{ids:?}");
+            assert_eq!(results, sent, "the results of {ids:?}");
+        }
+    }
+
+    #[test]
+    fn a_result_is_answered_through_the_newest_entry_that_records_its_call() {
+        let mut log = Log::new();
+        log.message(user("old"));
+        let kept = log.message(user("q"));
+        log.push(EntryType::Compaction, json!({"summary": "S", "first_kept": kept, "tokens_before": 1}));
+        log.message(assistant_with(vec![tool_call("c1"), tool_call("c2")], StopReason::ToolUse, Usage::default()));
+        log.call("t1", "c9", "write");
+        log.call("t1", "c1", "read");
+        // An entry that names the call and does not parse is passed over.
+        log.push(EntryType::ToolCall, json!({"call": "t1", "provider_id": "c2"}));
+        log.result("t1", "[t1 ok]", None);
+        let request = build(&log, &model(Api::Openai, true), true);
+        assert_eq!(
+            request.messages[3..],
+            [
+                result_message("c1", vec![text_block("[t1 ok]")], false),
+                result_message("c2", vec![text_block("Aborted before this call ran.")], true)
+            ]
+        );
     }
 
     #[test]

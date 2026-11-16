@@ -7,11 +7,11 @@ mod common;
 use std::time::Duration;
 
 use common::{Rig, kinds, model};
-use dfh_agent::{AgentConfig, Event, Rebuilder, RunOutcome, SUMMARY_SYSTEM};
+use dfh_agent::{AgentConfig, Event, RunOutcome, SUMMARY_SYSTEM};
 use dfh_provider::Api;
 use dfh_provider::testkit::Reply;
+use dfh_session::EntryType;
 use dfh_session::merkle::parse_hex;
-use dfh_session::{EntryType, RequestRebuilder};
 use serde_json::{Value, json};
 
 fn text(t: &str) -> Reply {
@@ -86,14 +86,18 @@ async fn compaction_runs_before_a_request_that_would_exceed_the_budget() {
     let events = rig.run(&prompt).await;
     assert_eq!(outcome(&events), RunOutcome::Done);
     let shown = kinds(&events);
-    assert_eq!(shown[..4], ["run_start", "turn_start", "compaction_start", "compaction_end"], "{shown:?}");
+    assert_eq!(
+        shown[..5],
+        ["run_start", "message_end", "turn_start", "compaction_start", "compaction_end"],
+        "{shown:?}"
+    );
     let compaction = rig.entries().into_iter().find(|entry| entry.ty == EntryType::Compaction).unwrap();
-    let Some(Event::CompactionEnd { entry, tokens_before, tokens_after }) =
+    let Some(Event::CompactionEnd { entry, tokens_before, tokens_after, error }) =
         events.iter().find(|event| matches!(event, Event::CompactionEnd { .. }))
     else {
         panic!()
     };
-    assert_eq!(entry, &compaction.id);
+    assert_eq!((entry.as_ref(), error), (Some(&compaction.id), &None));
     assert!(tokens_before > tokens_after && *tokens_before > 3072, "{tokens_before} {tokens_after}");
     let kept = rig.entries().into_iter().find(|entry| entry.data.to_string().contains("second question")).unwrap();
     assert_eq!(compaction.data, json!({"summary": "SUMMARY", "first_kept": kept.id, "tokens_before": tokens_before}));
@@ -169,7 +173,7 @@ async fn compact_on_request_works_when_idle_and_is_refused_while_running() {
     let shown = kinds(&seen);
     assert!(shown.contains(&"compaction_start".to_string()) && shown.contains(&"compaction_end".to_string()));
     assert!(!shown.contains(&"run_start".to_string()), "{shown:?}");
-    rig.handle().prompt("third question".into(), vec![]);
+    rig.handle().prompt("third question".into(), vec![]).unwrap();
     let error = rig.handle().compact().await.unwrap_err();
     assert_eq!(error.to_string(), "Wait for the run to finish or abort it first.");
     rig.until_run_end().await;
@@ -258,7 +262,7 @@ async fn compaction_request_hashes_rebuild_in_verify() {
     assert_eq!(purposes, ["turn", "turn", "turn", "compaction", "turn", "turn", "compaction"]);
     for index in requests {
         let logged = parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
-        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
     }
 }
 
@@ -289,4 +293,75 @@ async fn an_overflow_with_nothing_to_summarise_does_not_claim_a_compaction() {
     let error = last["error"].as_str().unwrap();
     assert!(error.contains("there is nothing older to summarise") && !error.contains("even after"), "{error}");
     assert_eq!(rig.server.requests().len(), 1);
+}
+
+fn drain(rig: &mut Rig) -> Vec<Event> {
+    let mut seen = Vec::new();
+    while let Ok(event) = rig.events.try_recv() {
+        seen.push(event);
+    }
+    seen
+}
+
+async fn until(rig: &mut Rig, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut events = Vec::new();
+    loop {
+        let event = rig.next().await;
+        let done = stop(&event);
+        events.push(event);
+        if done {
+            return events;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_compaction_ends_with_an_event_that_carries_the_error() {
+    let mut rig = two_runs(vec![text("  ")], |_| {}).await;
+    drain(&mut rig);
+    rig.handle().compact().await.unwrap_err();
+    let seen = drain(&mut rig);
+    let Some(Event::CompactionEnd { entry, tokens_before, tokens_after, error }) =
+        seen.iter().find(|event| matches!(event, Event::CompactionEnd { .. }))
+    else {
+        panic!("{seen:?}")
+    };
+    assert_eq!((entry, error.as_deref()), (&None, Some("the model returned no summary")));
+    assert_eq!(tokens_before, tokens_after);
+    let line = serde_json::to_value(seen.iter().find(|event| matches!(event, Event::CompactionEnd { .. })).unwrap());
+    assert_eq!(line.unwrap()["entry"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abort_during_a_compaction_before_a_request_ends_the_run_as_aborted() {
+    let mut rig = Rig::with(vec![text("first answer"), Reply::Stall], |config, _| small_window(config)).await;
+    rig.run("first question").await;
+    rig.handle().prompt(long("second question", 3100), vec![]).unwrap();
+    until(&mut rig, |event| matches!(event, Event::CompactionStart)).await;
+    rig.handle().abort().unwrap();
+    let events = rig.until_run_end().await;
+    assert_eq!(outcome(&events), RunOutcome::Aborted);
+    let shown = kinds(&events);
+    assert!(shown.contains(&"compaction_end".to_string()), "{shown:?}");
+    assert!(!shown.contains(&"warning".to_string()) && !shown.contains(&"message_start".to_string()), "{shown:?}");
+    // No turn request is logged for a request that was never sent.
+    let purposes: Vec<Value> = of_type(&rig, EntryType::ModelRequest).iter().map(|r| r["purpose"].clone()).collect();
+    assert_eq!(purposes, ["turn", "compaction"]);
+    assert_eq!(rig.handle().messages().await.unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abort_during_a_compaction_after_an_overflow_ends_the_run_as_aborted() {
+    let mut rig = two_runs(vec![overflow(), Reply::Stall], |_| {}).await;
+    rig.handle().prompt("third question".into(), vec![]).unwrap();
+    until(&mut rig, |event| matches!(event, Event::CompactionStart)).await;
+    rig.handle().abort().unwrap();
+    let events = rig.until_run_end().await;
+    assert_eq!(outcome(&events), RunOutcome::Aborted);
+    let Some(Event::MessageEnd { message: dfh_provider::Message::Assistant { stop, error, .. }, .. }) =
+        events.iter().find(|event| matches!(event, Event::MessageEnd { .. }))
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!((*stop, error), (dfh_provider::StopReason::Aborted, &None));
 }

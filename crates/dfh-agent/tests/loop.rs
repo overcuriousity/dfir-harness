@@ -61,6 +61,7 @@ async fn a_prompt_with_a_text_answer_is_one_turn() {
         kinds(&events),
         [
             "run_start",
+            "message_end",
             "turn_start",
             "message_start",
             "message_delta",
@@ -326,7 +327,7 @@ async fn an_event_is_emitted_only_after_its_entry_is_on_disk() {
     let script =
         vec![calls(&[("exec", r#"{"argv":["cat","note.txt"]}"#), ("nope", "{}"), ("read", "{}")]), text("done")];
     let mut rig = Rig::new(script).await;
-    rig.handle().prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
     let (mut messages, mut starts, mut results) = (0, 0, 0);
     loop {
         let event = rig.next().await;
@@ -352,7 +353,8 @@ async fn an_event_is_emitted_only_after_its_entry_is_on_disk() {
             _ => {}
         }
     }
-    assert_eq!((messages, starts, results), (2, 3, 3));
+    // The prompt and the two replies.
+    assert_eq!((messages, starts, results), (3, 3, 3));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -477,7 +479,7 @@ async fn approvals_are_denied_without_events_when_not_interactive() {
 async fn an_interactive_approval_is_requested_and_answered() {
     let script = vec![calls(&[("exec", r#"{"argv":["python3","-c","print(6 * 7)"]}"#)]), text("42")];
     let mut rig = Rig::with(script, |config, _| config.interactive_approvals = true).await;
-    rig.handle().prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
     let mut seen = Vec::new();
     let question = loop {
         let event = rig.next().await;
@@ -662,7 +664,7 @@ async fn at_the_level_off_the_prompt_and_the_state_say_off() {
 async fn shutdown_during_an_open_question_withdraws_it_aborts_the_run_and_closes() {
     let script = vec![calls(&[("exec", r#"{"argv":["python3","-c","print(1)"]}"#)]), text("never")];
     let mut rig = Rig::with(script, |config, _| config.interactive_approvals = true).await;
-    rig.handle().prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
     while !matches!(rig.next().await, Event::ApprovalRequest { .. }) {}
     let shutdown = tokio::spawn(rig.handle().clone().shutdown());
     let rest = rig.until_run_end().await;
@@ -717,4 +719,57 @@ async fn a_start_that_fails_after_the_session_exists_closes_and_seals_it() {
     let names = common::seals(&sessions[0]);
     assert_eq!(names.len(), 1, "{names:?}");
     assert_eq!(common::seal_reason(&sessions[0], &names[0]), "close");
+}
+
+fn tool_output(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolOutput { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_prints_many_small_pieces_gives_few_output_events() {
+    let program = "import sys, time\nfor i in range(400):\n    sys.stdout.write('é%d\\n' % i)\n    \
+                   sys.stdout.flush()\n    time.sleep(0.001)\n";
+    let arguments = json!({"argv": ["python3", "-c", program]}).to_string();
+    let mut rig = Rig::with(vec![calls(&[("exec", &arguments)]), text("ok")], |config, _| {
+        fs::create_dir_all(config.runner.allow_file.parent().unwrap()).unwrap();
+        fs::write(&config.runner.allow_file, "[always]\nprograms = [\"python3\"]\n").unwrap();
+    })
+    .await;
+    let started = std::time::Instant::now();
+    let events = rig.run("go").await;
+    let periods = usize::try_from(started.elapsed().as_millis() / 50).unwrap();
+    let output = tool_output(&events);
+    let expected: String = (0..400).map(|i| format!("é{i}\n")).collect();
+    assert_eq!(output.concat(), expected);
+    assert!(output.len() <= periods + 2, "{} events in {periods} periods of 50 ms", output.len());
+    let last_output = events.iter().rposition(|event| matches!(event, Event::ToolOutput { .. })).unwrap();
+    let end = events.iter().position(|event| matches!(event, Event::ToolEnd { .. })).unwrap();
+    assert!(last_output < end);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_output_arrives_whole_in_events_of_bounded_size() {
+    let mut rig = Rig::new(vec![calls(&[("exec", r#"{"argv":["cat","big.txt"]}"#)]), text("ok")]).await;
+    let content: String = (0..150_000).map(|i| format!("€{i} ")).collect();
+    fs::write(rig.work.join("big.txt"), &content).unwrap();
+    let events = rig.run("go").await;
+    let output = tool_output(&events);
+    assert_eq!(output.concat(), content);
+    let largest = output.iter().map(String::len).max().unwrap();
+    assert!(largest <= 8 * 1024 + 3, "an event of {largest} bytes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_for_an_agent_that_has_stopped_is_refused() {
+    let rig = Rig::new(vec![]).await;
+    let later = rig.handle().clone();
+    rig.handle().clone().shutdown().await.unwrap();
+    let error = later.prompt("hi".into(), vec![]).unwrap_err();
+    assert_eq!(error.to_string(), "The agent has stopped, so it takes no more commands.");
 }

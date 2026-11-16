@@ -210,7 +210,8 @@ fn changed_paths(start: &[u8], close: &[u8]) -> Vec<String> {
     changed
 }
 
-/// The lines of a listing as (path, whole line), in order. A path of a link line ends before ` -> `.
+/// The lines of a listing as (path, whole line), in order. A path of a link line ends before the first ` -> `:
+/// the worker writes no path that holds one (I4).
 fn entries(listing: &[u8]) -> Vec<(String, String)> {
     let text = String::from_utf8_lossy(listing);
     text.lines()
@@ -290,6 +291,12 @@ mod tests {
     #[test]
     fn a_link_is_named_by_its_path_without_its_target() {
         assert_eq!(changed("link  0  /l -> /x\n", "link  0  /l -> /y\n"), ["/l"]);
+    }
+
+    #[test]
+    fn a_link_whose_name_holds_an_arrow_is_named_by_its_whole_path() {
+        let (start, close) = ("link  0  /a -\\x3e b -> c\n", "link  0  /a -\\x3e b -> d -\\x3e e\n");
+        assert_eq!(changed(start, close), ["/a -\\x3e b"]);
     }
 
     #[test]

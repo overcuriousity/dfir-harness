@@ -8,7 +8,7 @@ use common::Rig;
 use dfh_agent::{Rebuilder, TreeNode};
 use dfh_provider::testkit::Reply;
 use dfh_session::merkle::parse_hex;
-use dfh_session::{EntryType, RequestRebuilder, VerifyOptions, verify};
+use dfh_session::{EntryType, VerifyOptions, verify};
 
 fn text(t: &str) -> Reply {
     Reply::Text(t.into())
@@ -103,7 +103,7 @@ async fn branching_is_refused_while_a_run_is_in_progress() {
     let mut rig =
         Rig::new(vec![Reply::Slow(vec!["a".into(), "b".into()], std::time::Duration::from_millis(300))]).await;
     let session = nth(&rig, EntryType::Session, 0);
-    rig.handle().prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
     let error = rig.handle().branch(session.clone()).await.unwrap_err();
     assert_eq!(error.to_string(), "Wait for the run to finish or abort it first.");
     rig.until_run_end().await;
@@ -171,10 +171,76 @@ async fn a_branched_session_verifies_and_its_request_hashes_rebuild() {
     assert_eq!(requests.len(), 5);
     for index in requests {
         let logged = parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
-        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
     }
     let report =
         verify(&session_dir, &VerifyOptions { gpg: None, seal_dir: None, rebuilder: Some(&Rebuilder) }).unwrap();
     assert_eq!(report.exit_code(), 0, "{}", report.render(true));
     assert!(!report.render(true).contains("request_"), "{}", report.render(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_state_counts_the_context_of_the_branch_the_leaf_is_on() {
+    let mut rig = Rig::new(vec![text("answer A")]).await;
+    rig.run("question A").await;
+    let context_tokens = |rig: &Rig| {
+        let handle = rig.handle().clone();
+        async move { handle.state().await.unwrap().context_tokens }
+    };
+    // The fake server reports 100 tokens in and 20 out.
+    assert_eq!((context_tokens(&rig).await, context_tokens(&rig).await), (120, 120));
+    rig.handle().branch(nth(&rig, EntryType::Message, 0)).await.unwrap();
+    assert_eq!(context_tokens(&rig).await, 3, "the question alone, estimated");
+    rig.handle().label(nth(&rig, EntryType::Session, 0), Some("start".into())).await.unwrap();
+    assert_eq!(context_tokens(&rig).await, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_label_written_during_a_run_is_kept_and_the_run_goes_on() {
+    let slow = Reply::Slow(vec!["a".into(), "b".into()], std::time::Duration::from_millis(300));
+    let mut rig = Rig::new(vec![slow, text("again")]).await;
+    let session = nth(&rig, EntryType::Session, 0);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
+    while !matches!(rig.next().await, dfh_agent::Event::MessageStart { .. }) {}
+    rig.handle().label(session.clone(), Some("start".into())).await.unwrap();
+    let events = rig.until_run_end().await;
+    assert!(matches!(events.last(), Some(dfh_agent::Event::RunEnd { outcome: dfh_agent::RunOutcome::Done })));
+    assert_eq!(tree(&rig).await.iter().find(|node| node.id == session).unwrap().label.as_deref(), Some("start"));
+    assert_eq!(rig.handle().messages().await.unwrap().len(), 2);
+    rig.run("more").await;
+    let body = rig.server.requests()[1].to_string();
+    assert!(body.contains("ab") && !body.contains("start"), "{body}");
+    let (_dirs, session_dir) = rig.into_dirs().await;
+    let entries = dfh_session::read_entries(&session_dir).unwrap();
+    for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.ty == EntryType::ModelRequest) {
+        let logged = parse_hex(entry.data["body_sha256"].as_str().unwrap()).unwrap();
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_message_is_reported_once_its_entry_is_written() {
+    let mut rig = Rig::new(vec![text("hello")]).await;
+    let events = rig.run("hi").await;
+    let user = dfh_provider::Message::User { content: vec![dfh_provider::Block::Text { text: "hi".into() }] };
+    assert_eq!(events[0], dfh_agent::Event::RunStart);
+    assert_eq!(events[1], dfh_agent::Event::MessageEnd { entry: nth(&rig, EntryType::Message, 0), message: user });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_replay_of_a_branch_is_what_a_live_session_reported_of_it() {
+    use dfh_agent::Event;
+    let mut rig = Rig::new(vec![exec_cat(), text("answer A"), text("answer B"), text("answer C")]).await;
+    let mut live = rig.run("question A").await;
+    let kept = live.len();
+    live.extend(rig.run("question B").await);
+    let lasting =
+        |event: &Event| matches!(event, Event::MessageEnd { .. } | Event::ToolStart { .. } | Event::ToolEnd { .. });
+    let all: Vec<Event> = live.iter().filter(|event| lasting(event)).cloned().collect();
+    assert_eq!(rig.handle().replay().await.unwrap(), all);
+    assert!(all.iter().any(|event| matches!(event, Event::ToolEnd { .. })), "{all:?}");
+    // After a branch the replay is the new branch's.
+    rig.handle().branch(nth(&rig, EntryType::Message, 2)).await.unwrap();
+    let first: Vec<Event> = live[..kept].iter().filter(|event| lasting(event)).cloned().collect();
+    assert_eq!(rig.handle().replay().await.unwrap(), first);
 }

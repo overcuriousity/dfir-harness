@@ -70,7 +70,7 @@ async fn sleeping_call(script: Vec<Reply>) -> (Rig, String) {
     let mut replies = vec![calls(&[&call, r#"{"argv":["cat","note.txt"]}"#])];
     replies.extend(script);
     let mut rig = Rig::with(replies, |config, _| config.interactive_approvals = true).await;
-    rig.handle().prompt("go".into(), vec![]);
+    rig.handle().prompt("go".into(), vec![]).unwrap();
     let asked = until(&mut rig, |event| matches!(event, Event::ApprovalRequest { .. })).await;
     let Some(Event::ApprovalRequest { question }) = asked.last() else { panic!() };
     rig.handle().answer(question.id.clone(), Answer::Once);
@@ -86,7 +86,7 @@ async fn sleeping_call(script: Vec<Reply>) -> (Rig, String) {
 #[tokio::test(flavor = "multi_thread")]
 async fn aborting_a_streaming_reply_logs_the_partial_message_as_aborted() {
     let mut rig = Rig::new(vec![stalling("Hel")]).await;
-    rig.handle().prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::MessageDelta { .. })).await;
     let started = Instant::now();
     rig.handle().abort().unwrap();
@@ -141,7 +141,7 @@ async fn the_next_request_answers_the_unrun_calls_as_aborted() {
 async fn aborting_during_a_retry_wait_ends_the_run_at_once() {
     let busy = Reply::Raw { status: 503, headers: vec![("retry-after".into(), "30".into())], body: "busy".into() };
     let mut rig = Rig::new(vec![busy]).await;
-    rig.handle().prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::Retry { .. })).await;
     let started = Instant::now();
     rig.handle().abort().unwrap();
@@ -156,7 +156,7 @@ async fn aborting_during_a_retry_wait_ends_the_run_at_once() {
 async fn aborting_a_pending_approval_withdraws_the_question() {
     let script = vec![calls(&[r#"{"argv":["sh","-c","true"]}"#])];
     let mut rig = Rig::with(script, |config, _| config.interactive_approvals = true).await;
-    rig.handle().prompt("go".into(), vec![]);
+    rig.handle().prompt("go".into(), vec![]).unwrap();
     let asked = until(&mut rig, |event| matches!(event, Event::ApprovalRequest { .. })).await;
     let Some(Event::ApprovalRequest { question }) = asked.last() else { panic!() };
     rig.handle().abort().unwrap();
@@ -176,7 +176,7 @@ async fn aborting_a_pending_approval_withdraws_the_question() {
 #[tokio::test(flavor = "multi_thread")]
 async fn abort_clears_both_queues() {
     let mut rig = Rig::new(vec![stalling("Hel"), text("never")]).await;
-    rig.handle().prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::MessageDelta { .. })).await;
     rig.handle().steer("s".into()).unwrap();
     rig.handle().follow_up("f".into()).unwrap();
@@ -203,10 +203,10 @@ async fn abort_while_idle_does_nothing_and_succeeds() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_prompt_after_an_abort_starts_a_normal_run() {
     let mut rig = Rig::new(vec![stalling("Hel"), text("hello again")]).await;
-    rig.handle().prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::MessageDelta { .. })).await;
     rig.handle().abort().unwrap();
-    rig.handle().prompt("again".into(), vec![]);
+    rig.handle().prompt("again".into(), vec![]).unwrap();
     assert_eq!(outcome(&rig.until_run_end().await), RunOutcome::Aborted);
     let events = rig.until_run_end().await;
     assert_eq!(outcome(&events), RunOutcome::Done);
@@ -218,7 +218,7 @@ async fn a_new_prompt_after_an_abort_starts_a_normal_run() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_aborted_run_is_still_sealed_when_idle() {
     let mut rig = Rig::new(vec![stalling("Hel")]).await;
-    rig.handle().prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::MessageDelta { .. })).await;
     rig.handle().abort().unwrap();
     let events = rig.until_run_end().await;

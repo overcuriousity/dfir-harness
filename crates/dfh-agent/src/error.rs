@@ -51,6 +51,8 @@ pub enum AgentError {
     NothingToCompact,
     #[error("The conversation could not be compacted: {}.", sentence_tail(.0.clone()))]
     Compaction(String),
+    #[error("The model change was aborted.")]
+    ModelChangeAborted,
     #[error("No model named `{name}`. The models are: {known}.")]
     NoSuchModel { name: String, known: String },
 }

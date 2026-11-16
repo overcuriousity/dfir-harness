@@ -1,0 +1,176 @@
+//! The terminal interface, the mode without `-p` or `--mode`.
+
+use std::io::{self, IsTerminal};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use dfh_agent::{Agent, SessionSource, State};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc::unbounded_channel;
+
+use super::{SIGNALLED, Signals, source, start_error};
+use crate::cli::AgentArgs;
+use crate::commands::{Context, exposure_warning};
+use crate::error::{CliError, Result};
+use crate::setup;
+use crate::tui::{
+    App, Item, PickerKind, Places, Started, Status, Theme, Tty, inputs, run as run_loop, sanitise, startup_items,
+};
+
+pub fn run(context: &Context, args: &AgentArgs) -> Result<i32> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(CliError::Message("No terminal: use -p or --mode json|rpc.".into()));
+    }
+    let exe = std::env::current_exe().map_err(|source| CliError::Io { path: "/proc/self/exe".into(), source })?;
+    let workdir = std::env::current_dir().map_err(|source| CliError::Io { path: ".".into(), source })?;
+    // `-r` alone: a new session, and the picker to leave it for another.
+    let pick = matches!(args.resume, Some(None));
+    let first = if pick {
+        SessionSource::New { sessions_root: context.config.sessions_root.clone() }
+    } else {
+        source(context, args, &workdir)?
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::Message(format!("The async runtime could not start: {error}.")))?;
+    let code = runtime.block_on(drive(context, args, exe, workdir, first, pick));
+    runtime.shutdown_background();
+    code
+}
+
+async fn drive(
+    context: &Context,
+    args: &AgentArgs,
+    exe: PathBuf,
+    workdir: PathBuf,
+    first: SessionSource,
+    pick: bool,
+) -> Result<i32> {
+    let mut signals = Signals::install()?;
+    let mut hangup = signal(SignalKind::hangup())
+        .map_err(|error| CliError::Message(format!("The signal handlers could not be set: {error}.")))?;
+    let config = |cancel: Option<&tokio_util::sync::CancellationToken>| {
+        let mut config = setup::agent_config(&context.config, args, exe.clone(), workdir.clone())?;
+        config.interactive_approvals = true;
+        if let Some(cancel) = cancel {
+            config.cancel_start = cancel.clone();
+        }
+        Ok::<_, CliError>(config)
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // Every refusal of the configuration comes here, while the terminal is still the shell's.
+    let initial = config(Some(&cancel))?;
+    let (workdir, ro_paths) = (initial.runner.workdir.clone(), initial.runner.ro_paths.clone());
+    let models: Vec<String> = initial.models.keys().cloned().collect();
+    let hash_inputs = initial.hash_inputs;
+    if hash_inputs && !ro_paths.is_empty() {
+        eprintln!("inputs: hashing the read-only inputs");
+    }
+    let start = Agent::start(initial, first);
+    tokio::pin!(start);
+    let (started, signalled) = tokio::select! {
+        biased;
+        started = &mut start => (started, false),
+        () = signals.any() => {
+            cancel.cancel();
+            (start.await, true)
+        }
+    };
+    let (handle, events) = started.map_err(start_error)?;
+    if signalled {
+        handle.shutdown().await?;
+        return Ok(SIGNALLED);
+    }
+    let state = match handle.state().await {
+        Ok(state) => state,
+        Err(error) => {
+            // The session exists: it is closed before the error is reported.
+            let _ = handle.shutdown().await;
+            return Err(error.into());
+        }
+    };
+    let config_dir = context.config.config_dir.clone();
+    let startup = {
+        let workdir = workdir.clone();
+        move |state: &State| {
+            let mut items = startup_items(state, hash_inputs);
+            let dirs = [Some(state.session_dir.clone()), Some(config_dir.clone())];
+            if let Some(warning) = exposure_warning(&state.layers, &dirs, &workdir, &ro_paths) {
+                items.push(Item::Notice { status: Status::Attention, text: sanitise(&warning) });
+            }
+            items
+        }
+    };
+    let no_color = context.env.get("NO_COLOR").is_some_and(|value| !value.is_empty());
+    let mut app = App::new(state.clone(), Theme::from_env(no_color), startup(&state))
+        .with_workdir(&workdir.to_string_lossy())
+        .with_models(models);
+    let sessions_root = context.config.sessions_root.clone();
+    if pick {
+        match dfh_session::list_sessions(&sessions_root, Some(&workdir)) {
+            Ok(mut sessions) => {
+                sessions.retain(|session| session.dir != state.session_dir);
+                if sessions.is_empty() {
+                    app.notice(Status::Neutral, "No earlier session for this directory.");
+                } else {
+                    app.open_picker(PickerKind::Resume(sessions));
+                }
+            }
+            Err(error) => app.notice(Status::Attention, &error.to_string()),
+        }
+    }
+    if let Some(prompt) = &args.prompt {
+        app.show_sent(prompt, None);
+        if let Err(error) = handle.prompt(prompt.clone(), Vec::new()) {
+            app.notice(Status::Failure, &error.to_string());
+        }
+    }
+    let places = Places { sessions_root, workdir, startup: Box::new(startup) };
+    let restart = |source: SessionSource| {
+        let config = config(None);
+        async move {
+            let (handle, events) = Agent::start(config?, source).await.map_err(start_error)?;
+            Ok(Started { handle, events })
+        }
+    };
+    // Every signal goes to the loop: the first closes the session, one more gives the closing up.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let (signal_sender, mut stops) = unbounded_channel();
+    let seen = stopped.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = signals.any() => {}
+                _ = hangup.recv() => {}
+            }
+            seen.store(true, Ordering::Relaxed);
+            if signal_sender.send(()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut tty = match Tty::enter() {
+        Ok(tty) => tty,
+        Err(error) => {
+            handle.shutdown().await?;
+            return Err(CliError::Message(format!("The terminal could not be set up: {error}.")));
+        }
+    };
+    let mut keys = inputs();
+    let ended = run_loop(app, &mut tty, &mut keys, Started { handle, events }, restart, &places, &mut stops).await;
+    drop(tty);
+    let signalled = stopped.load(Ordering::Relaxed);
+    match ended {
+        Ok(dir) => {
+            eprintln!("session: {}", dir.display());
+            Ok(if signalled { SIGNALLED } else { 0 })
+        }
+        Err(error) if signalled => {
+            eprintln!("{error}");
+            Ok(SIGNALLED)
+        }
+        Err(error) => Err(error),
+    }
+}
