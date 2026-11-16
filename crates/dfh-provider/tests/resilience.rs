@@ -722,3 +722,29 @@ async fn an_empty_or_absent_api_key_replaces_nothing() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_ends_before_any_event_is_retried_as_a_connection_failure() {
+    for api in APIS {
+        let script = vec![Reply::Sse(vec![]), Reply::Text("Hello".into())];
+        let (server, outcome, events) = run(api, 0, script).await;
+        assert_eq!(assistant(&outcome.unwrap()), ([text("Hello")].as_slice(), StopReason::Stop), "{api:?}");
+        assert_eq!(retries(&events), [retry(1, 2000, "connection failed")], "{api:?}");
+        assert_eq!(server.requests().len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_never_sends_an_event_ends_as_a_connect_error_naming_the_url() {
+    for api in APIS {
+        let (server, outcome, events) = run(api, 0, vec![Reply::Sse(vec![]); 3]).await;
+        match outcome {
+            Err(ProviderError::Connect(text)) => {
+                let expected = format!("{}/{}: the server closed the stream before any event", server.url(), path(api));
+                assert_eq!(text, expected, "{api:?}");
+            }
+            other => panic!("{api:?}: {other:?}"),
+        }
+        assert_eq!(retries(&events).len(), 2, "{api:?}");
+    }
+}
