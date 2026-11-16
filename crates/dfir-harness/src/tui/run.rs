@@ -563,7 +563,8 @@ mod tests {
         let call = Reply::ToolCalls(vec![("exec".into(), r#"{"argv":["sh","-c","echo approved"]}"#.into())]);
         let mut ui = Ui::start(vec![call, text("it ran")]).await;
         ui.line("run it");
-        let asked = ui.shows("Run a program?").await;
+        // The working directory can be long enough to wrap the row that ends in "no network".
+        let asked = ui.shows("Run a program?").await.replace("\n  ", " ");
         assert!(asked.contains("sh -c 'echo approved'") && asked.contains("no network"), "{asked}");
         // Keys are taken once the dialog has been up for a moment.
         tokio::time::sleep(Duration::from_millis(600)).await;
