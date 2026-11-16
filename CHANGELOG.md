@@ -15,5 +15,5 @@ First release.
 - Policy and network: approvals with `allow.toml`, the `analysis` and `triage` profiles, and an HTTP proxy that asks before private addresses and logs every connection.
 - Agent: Chat Completions and Anthropic Messages clients with tool-call repair and retries, the four tools, print and JSON modes, input hashing, and `verify` rebuilding every model request from the log.
 - Sessions: resume, branches and labels, compaction, steering and follow-ups, abort, model changes, and RPC mode.
-- Terminal interface: a streaming transcript, multi-line input, approval dialog, status line and slash commands; without a graphical display its seals use only a cached gpg passphrase or PIN, since a terminal pinentry would draw over it.
+- Terminal interface: a streaming transcript, multi-line input, approval dialog, status line and slash commands; `/new` and `/resume` open the other session while the screen goes on, and Esc gives that up or aborts a waiting model change; without a graphical display its seals use only a cached gpg passphrase or PIN, since a terminal pinentry would draw over it.
 - Release: static musl binaries for x86_64 and aarch64 with a smoke test, offline bundles, a vendored source archive, an offline installer, and `--version` naming the target and commit.

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use dfh_agent::Answer;
 
+use super::commands::{Command, parse_command};
 #[cfg(test)]
 use super::input::Input;
 use super::state::{App, Queued};
@@ -14,6 +15,8 @@ use super::theme::Status;
 
 /// How long a first Ctrl+C waits for the second.
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
+/// What is said to input that waits while another session starts.
+pub(super) const OPENING: &str = "Another session is being opened; wait for it, or press Esc to give it up.";
 
 /// What a key asks of the agent or of the run loop.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,7 +64,7 @@ impl App {
             KeyCode::Char('j') if ctrl => self.input.newline(),
             KeyCode::Enter if alt => return self.submit(true),
             KeyCode::Enter => return self.submit(false),
-            KeyCode::Esc if self.is_busy() => return vec![Action::Abort],
+            KeyCode::Esc if self.can_abort() => return vec![Action::Abort],
             KeyCode::Esc => {}
             KeyCode::Char('c') if ctrl => return self.interrupt(now),
             KeyCode::Char('d') if ctrl && self.input.is_empty() => {
@@ -118,6 +121,11 @@ impl App {
         if text.trim().is_empty() {
             return Vec::new();
         }
+        if self.opening && parse_command(&text) != Ok(Command::Quit) {
+            // kept in the input, to be sent once the other session is open
+            self.notice(Status::Attention, OPENING);
+            return Vec::new();
+        }
         self.input.clear();
         self.history.push(text.clone());
         self.history_at = None;
@@ -147,7 +155,7 @@ impl App {
             self.input.clear();
             return Vec::new();
         }
-        if self.is_busy() {
+        if self.can_abort() {
             return vec![Action::Abort];
         }
         if self.quit_armed.is_some_and(|armed| now.duration_since(armed) <= QUIT_WINDOW) {
@@ -248,6 +256,29 @@ mod tests {
     fn esc_aborts_only_while_busy() {
         assert!(press(&mut app(), [key(KeyCode::Esc)]).is_empty());
         assert_eq!(press(&mut busy(), [key(KeyCode::Esc)]), [Action::Abort]);
+    }
+
+    #[test]
+    fn esc_and_ctrl_c_abort_a_model_change_that_waits() {
+        let mut app = app();
+        app.set_changing_model(true);
+        assert_eq!(press(&mut app, [key(KeyCode::Esc)]), [Action::Abort]);
+        assert_eq!(press(&mut app, [ctrl('c')]), [Action::Abort]);
+        app.set_changing_model(false);
+        assert!(press(&mut app, [key(KeyCode::Esc)]).is_empty());
+    }
+
+    #[test]
+    fn while_another_session_opens_esc_gives_it_up_and_input_waits() {
+        let mut app = app();
+        app.set_opening(true);
+        assert_eq!(press(&mut app, [key(KeyCode::Esc)]), [Action::Abort]);
+        typed(&mut app, "later");
+        assert!(press(&mut app, [key(KeyCode::Enter)]).is_empty());
+        assert_eq!(app.input.text(), "later");
+        app.input.clear();
+        typed(&mut app, "/quit");
+        assert_eq!(press(&mut app, [key(KeyCode::Enter)]), [Action::Quit]);
     }
 
     #[test]

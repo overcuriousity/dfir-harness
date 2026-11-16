@@ -135,8 +135,8 @@ async fn drive(
         }
     }
     let places = Places { sessions_root, workdir, startup: Box::new(startup) };
-    let restart = |source: SessionSource| {
-        let config = config(None);
+    let restart = |source: SessionSource, cancel: tokio_util::sync::CancellationToken| {
+        let config = config(Some(&cancel));
         async move {
             let (handle, events) = Agent::start(config?, source).await.map_err(start_error)?;
             Ok(Started { handle, events })
