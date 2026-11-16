@@ -115,6 +115,48 @@ fn resuming_a_session_that_is_open_elsewhere_is_refused() {
     assert!(env.server.requests().len() == 1);
 }
 
+/// The tools directory, which the sandbox probe creates.
+fn tools_dir(env: &Env) -> std::path::PathBuf {
+    env.root.join("data").join("dfir-harness").join("tools")
+}
+
+#[test]
+fn a_refused_resume_neither_probes_the_sandbox_nor_asks_the_model_server() {
+    let env = Env::new(vec![text("ok")]);
+    let dir = first_session(&env, "hi");
+    std::fs::remove_dir_all(tools_dir(&env)).unwrap();
+    let asked = env.server.raw_requests().len();
+
+    let log = std::fs::File::open(dir.join("log.jsonl")).unwrap();
+    log.try_lock().unwrap();
+    let held = env.run(&["-r", &id_of(&dir), "-p", "go on"], None);
+    assert_eq!((held.code, held.stderr.as_str()), (1, "The session is open in another process.\n"));
+    log.unlock().unwrap();
+
+    let other = env.root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let mut command = env.command(&["-r", &id_of(&dir), "-p", "go on"]);
+    command.current_dir(&other);
+    let foreign = env.output(command, None);
+    assert_eq!(foreign.code, 1, "{}", foreign.stderr);
+
+    assert!(!tools_dir(&env).exists(), "the sandbox was probed");
+    assert_eq!(env.server.raw_requests().len(), asked, "the model server was asked");
+    assert_eq!(entries(&dir).len(), 5, "nothing was appended");
+}
+
+#[test]
+fn c_on_a_session_that_is_open_elsewhere_is_refused_before_the_model_server_is_asked() {
+    let env = Env::new(vec![text("ok")]);
+    let dir = first_session(&env, "hi");
+    let asked = env.server.raw_requests().len();
+    let log = std::fs::File::open(dir.join("log.jsonl")).unwrap();
+    log.try_lock().unwrap();
+    let ran = env.run(&["-c", "-p", "go on"], None);
+    assert_eq!((ran.code, ran.stderr.as_str()), (1, "The session is open in another process.\n"));
+    assert_eq!(env.server.raw_requests().len(), asked, "the model server was asked");
+}
+
 #[test]
 fn sessions_lists_this_directory_newest_first() {
     let env = Env::new(vec![text("ok"), text("fine")]);
