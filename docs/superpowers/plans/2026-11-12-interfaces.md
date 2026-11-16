@@ -273,7 +273,7 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 | `net` | agent, 2 | `{"call","host","port","address","decision":"allow"\|"deny","by","bytes_up","bytes_down","duration_ms"}` |
 | `inputs` | agent, 3 | `{"phase":"start"\|"close","listing":BlobRef\|null,"files"\|null,"bytes"\|null,"matches":bool\|null,"changed":[…],"error":string\|null}`; `start`: matches null, changed []; `close`: null too when the start hash failed; changed: at most 20 escaped paths; a hash that did not complete (worker error, timeout, refusal, view changed, cancelled) still writes its entry: listing, files, bytes and matches null, changed [], `error` one sentence (null on success) |
 | `compaction` | agent, 4 | `{"summary","first_kept":"<entry id>","tokens_before"}` |
-| `model_change` | agent, 4 | `{"model":ModelIdentity}` |
+| `model_change` | agent, 4 | `{"model":ModelIdentity,"system_prompt","profile"}`: what the requests after it are built with. Written by `set_model`, and by `branch` when the newest `session`, `resume` or `model_change` entries of the new branch record another model, prompt or profile than the process uses (a branch to before a model change or a resume) |
 | `label` | agent, 4 | `{"target":"<entry id>","label":string\|null}` |
 | `recovered` | session, 1 | `{"size","sha256"}`; written by `attach` right after its `resume`, whose clock it uses |
 | `close` | session, 1 | `{}` |
@@ -716,7 +716,16 @@ pub struct BuildOptions<'a> { pub system_prompt: &'a str, pub profile: Profile, 
                               pub replay_thinking: bool }
 pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> dfh_provider::Request;   // branch: root first
 pub fn context_tokens(branch: &[&Entry]) -> u64;                     // last reported usage + estimate of the rest
-pub struct Rebuilder;                                                // impl dfh_session::RequestRebuilder
+pub struct Rebuilder;                                                // impl dfh_session::RequestRebuilder; turn and
+                                                                     // compaction requests
+
+// compaction.rs (stage 4)
+pub struct Budget { pub window: u64, pub reserve: u64, pub keep_recent: u64 }
+pub fn budget(context_window: u64) -> Budget;                        // reserve min(16384, window/4); keep min(20000, 30 %)
+pub fn needs_compaction(tokens: u64, budget: &Budget) -> bool;       // tokens > window - reserve
+pub fn cut_point(branch: &[&Entry], budget: &Budget) -> Option<usize>;   // index of the first entry kept: a `message`
+pub fn summary_request(to_summarise: &[&Entry], previous_summary: Option<&str>) -> dfh_provider::Request;
+pub const SUMMARY_SYSTEM: &str; pub const SUMMARY_INSTRUCTION: &str; // part of builder version 1
 
 pub struct AgentConfig { pub runner: RunnerConfig, pub models: BTreeMap<String, ModelConfig>, pub model: String,
     pub model_files: BTreeMap<String, PathBuf>, pub context_file: Option<String>, pub seal_on_idle: bool,
@@ -737,17 +746,17 @@ pub enum SessionSource { New { sessions_root: PathBuf }, Attach { dir: PathBuf }
 #[derive(Clone)] pub struct AgentHandle { /* command sender */ }
 impl AgentHandle {
     pub fn prompt(&self, text: String, images: Vec<(String, String)>);      // starts a run; queued as follow-up if busy
-    pub fn steer(&self, text: String) -> Result<()>;                         // stage 4
-    pub fn follow_up(&self, text: String) -> Result<()>;                     // stage 4
-    pub fn abort(&self) -> Result<()>;                                       // stage 4
+    pub fn steer(&self, text: String) -> Result<()>;                         // Err only once the agent has stopped
+    pub fn follow_up(&self, text: String) -> Result<()>;
+    pub fn abort(&self) -> Result<()>;
     pub fn answer(&self, approval_id: String, answer: Answer);
     pub async fn state(&self) -> Result<State>;                              // Err(Stopped) once the agent stopped
     pub async fn messages(&self) -> Result<Vec<(String, dfh_provider::Message)>>;   // `message` entries on the branch
-    pub async fn compact(&self) -> Result<()>;                               // stage 4
-    pub async fn set_model(&self, name: String) -> Result<()>;               // stage 4
-    pub async fn tree(&self) -> Result<Vec<TreeNode>>;                       // stage 4
-    pub async fn branch(&self, entry_id: String) -> Result<()>;              // stage 4
-    pub async fn label(&self, entry_id: String, label: Option<String>) -> Result<()>;   // stage 4
+    pub async fn compact(&self) -> Result<()>;                               // Busy | NothingToCompact | Compaction(why)
+    pub async fn set_model(&self, name: String) -> Result<()>;               // Busy | NoSuchModel
+    pub async fn tree(&self) -> Result<Vec<TreeNode>>;
+    pub async fn branch(&self, entry_id: String) -> Result<()>;              // Busy | UnknownEntry
+    pub async fn label(&self, entry_id: String, label: Option<String>) -> Result<()>;   // UnknownEntry
     pub async fn seal(&self) -> Result<Option<dfh_session::SealOutcome>>;
     pub async fn shutdown(self) -> Result<()>;                               // close entry, close seal
 }
@@ -787,14 +796,35 @@ pub enum Event {
   block of a user message; after a compaction the context starts with "Summary of the earlier conversation:\n" and
   the summary.
 - Every event is emitted after the log entry it reports is durable.
-- Stage 3: the stage-4 commands return `AgentError::NotYet("stage 4")`. `MessageStart` comes once per turn, after
+- `MessageStart` comes once per turn, after
   its first `model_request`. `ToolStart` comes from the runner's call hook (I6) once the `tool_call` entry is
   synced, so after any `ApprovalRequest`/`ApprovalResolved` of the call; a rejected call gets `ToolStart` and
   `ToolEnd` after `reject` returns. `ApprovalResolved` comes from `Approver::resolved`, after the `approval` entry.
-  An overflow ends the run as `Error` with a `Warning` and no assistant message (stage 4 compacts there). The
-  prompt's and `State`'s `sandbox` is the summary of what calls run under (`ToolRunner::expected_for`/`expected`:
+  The prompt's and `State`'s `sandbox` is the summary of what calls run under (`ToolRunner::expected_for`/`expected`:
   `off` at the level `off`). Shutdown, or the last handle dropped, ends a running run (cancelled), then appends
   `close` and seals.
+- Stage 4. `State` and `TreeNode` are `Serialize` (`TreeNode.ty` as `"type"`). One thing runs at a time: a run, or a
+  `compact` or `set_model` asked for outside one (`State.busy`); `branch`, `compact` and `set_model` are refused
+  meanwhile with `AgentError::Busy` ("Wait for the run to finish or abort it first."). Errors: `UnknownEntry` ("No
+  entry of this session has the id `x`."), `NoSuchModel` ("No model named `x`. The models are: a, b."),
+  `NothingToCompact` ("Nothing to compact yet."), `Compaction` ("The conversation could not be compacted: why.").
+- Queues: a message that arrives while nothing runs starts a run at once and emits no `Queue` event; otherwise it
+  is queued (`Queue` after every change, emitted in the order of the changes). After the tool calls of a message
+  every queued steering message is appended as a user `message`; when the run would end `Done`, one follow-up is.
+  A run that ends otherwise leaves the queues, and what is queued starts the next run. `abort` cancels the run's
+  token and empties both queues; while idle it does nothing. A question open at an abort ends as `[t1 denied]` with
+  `policy.by` `withdrawn` (I6), a running call as `[t1 aborted]`.
+- Compaction: before each request of a turn, when `context_tokens` exceeds the budget, and once after an
+  `Overflow` answer. `CompactionStart`, then `CompactionEnd` on success; a compaction that fails gives a `Warning`
+  (inside a run) or the error of `compact`. The log gets `model_request{purpose "compaction"}` before the summary
+  is asked for and `compaction` only when one came back. An overflow that stays is logged as an assistant
+  `message` with `stop: error`: "The conversation does not fit the context window even after compaction.", or
+  "… of model `x`, and there is nothing older to summarise: <server text>", or "…, and it could not be compacted:
+  <why>". `compact` outside a run seals afterwards when the session seals on idle.
+- `tree`: one node per entry in log order; `summary` is at most 80 characters on one line: a message's first text
+  block, else `→ <tool> <argv joined or path>`; a `tool_result`'s header line; `compaction: <summary>`; else the
+  type's name. The newest `label` entry of a target wins; `label: null` removes it.
+- D24 addition: after one thinking-binding 400 the rest of the run replays no thinking.
 - A run ends with exactly one `RunEnd`. `RunOutcome` maps to print mode's exit code: `Done` 0, the others 1.
 - With `interactive_approvals: false` the agent uses `DenyAll` and emits no `ApprovalRequest`.
 - With `hash_inputs` the start (after `session`, before any prompt) and the close each write an `inputs` entry
@@ -868,7 +898,22 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
   start. Any signal while `shutdown` is closing exits 130 at once with "A signal arrived while the
   session <dir> was closing, so it is not closed; the next attach recovers it." A closed stdout in JSON mode shuts the
   agent down quietly, exit 1. Without `-p` or `--mode`: "The terminal interface arrives in stage 5; use -p or --mode
-  json until then." (exit 2); `--mode rpc` and `-c`/`-r` likewise name stage 4.
+  json or --mode rpc until then." (exit 2).
+- Stage 4. `-c` continues the newest session of the working directory (none: "No earlier session here; starting a
+  new one." on stderr and a new session); `-r ID` resumes the session `resolve_session` finds; `-r` alone prints the
+  `sessions` listing and exits 1 with "Pass a session id to -r.". A session whose first entry records another
+  `workdir` is refused ("The session belongs to <dir>; start dfir-harness there."), one held by another process
+  with "The session is open in another process."; both before anything is appended. `--ro`, `--profile`,
+  `--network`, `--sandbox` and `--model` on a resume are the new process's and go into the `resume` entry.
+- `sessions`: a header row, then per session of this directory, newest first: the first 8 characters of the id,
+  created (local time, `YYYY-MM-DD HH:MM`), entries, the first prompt (one line, at most 60 characters); "No
+  sessions for this directory." when there is none.
+- `term::line` / `term::block`: text from a log, a model or a server is written to the terminal with every control
+  character (C0, DEL, C1) as `\xHH` (`line` also `\n`, `\t`, `\r`): the `sessions` listing, `warning:` lines and
+  print mode's sentence on stderr. Stage 5 uses `block` for model text.
+- `--mode rpc` (I9): `interactive_approvals` on; no prompt argument ("RPC mode takes its prompts as commands on
+  stdin, not as an argument.", exit 2); stderr as in the other modes except that `Warning` events are not repeated
+  there. End of stdin: `abort`, then close and seal, exit 0. A signal: 130. A closed stdout: 1.
 
 ## I9. RPC (stage 4)
 
@@ -887,7 +932,18 @@ Events as in I7, on the same stream, in the order they occur.
 | `compact` | | `null` |
 | `get_tree` | | `[TreeNode]` |
 | `branch` | `entry` | `null` |
+| `label` | `entry`, `label`: text or `null` | `null` |
 | `seal` | | `SealOutcome` or `null` |
 | `approval_response` | `approval`, `answer`: `once`\|`directory`\|`always`\|`deny`, `note?` | `null` |
 
 In RPC mode approvals are interactive: `approval_request` events are answered with `approval_response`.
+
+- `id` is echoed as given (`null` when absent). A line that is not a JSON object, or has no `type`, gets a response
+  with `command: null` ("The line is not a JSON object: …." / "A command needs `type`."); an empty line is skipped.
+  Other errors: "Unknown command `x`.", "`<command>` needs `<field>`.", "`answer` must be one of: once, directory,
+  always, deny.", "`note` goes with the answer `deny` only.", "No question with the id `a9` is open." (only ids
+  shown in an `approval_request` and not yet resolved are accepted), and the agent's own sentences.
+- `prompt`, `steer`, `follow_up`, `abort` and `approval_response` are answered at once, before any event they
+  cause. The others are answered when the agent has answered, possibly after later commands' responses; match by
+  `id`. Every line on stdout is one JSON object, written whole.
+- `seal` data: `{"file","tree_size","root_hash","signed","copy","warning"}`.

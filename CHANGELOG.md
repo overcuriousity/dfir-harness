@@ -28,6 +28,13 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `--hash-inputs` / `log.hash_inputs`: an `inputs` entry at start and close, written with an `error` when the hash did not complete, and warnings for changed and unreadable entries and for mount points below an input that are not hashed.
 - Print mode (`-p`, prompt from the argument or stdin) and JSON mode (`--mode json`), with the flags `--ro`, `--profile`, `--model`, `--network`, `--sandbox`, `--context` and `--hash-inputs`; exit codes 0, 1, 2 and 130; SIGINT and SIGTERM close and seal the session, and during the start also cancel the input hash, which is announced on stderr; instructions load only from `<config dir>/AGENTS.md` or `--context`.
 - `verify` rebuilds every model request from the log: `request_mismatch` fails, `request_unchecked` is a note.
+- Resuming: `-c` continues the newest session of the working directory, `-r ID` resumes one, `-r` alone lists them; `sessions` lists the sessions of the directory. A session of another directory, or one open in another process, is refused before anything is appended.
+- Branching, a session tree and labels: the leaf can be moved to any entry and the conversation continued from there; nothing is rewritten.
+- Compaction: the older part of the context is summarised by the model when the estimate exceeds the window minus the reserve, once after a context-overflow answer, and on request. `verify` rebuilds compaction requests too.
+- Steering and follow-up messages for a running agent, abort (model stream dropped, the worker's process tree killed, open questions withdrawn, queues emptied), and changing the model inside a session (`model_change` entry).
+- RPC mode (`--mode rpc`): JSON commands on stdin, responses and events as JSON lines on stdout, approvals answered by the client.
+- `session` and `resume` entries record the session id; both verifiers fail `entry_session` when it is another session's.
+- Assistant messages record the model name the server reports (`served`) beside the configured one.
 
 ### Changed
 
@@ -35,8 +42,15 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Run flags before `run-tool` apply to it; other agent arguments before a subcommand are a usage error.
 - `run-tool` prints its result before reporting a failed close; commands end quietly on a closed pipe, and `verify` still exits with its verdict there.
 - A missing `log.seal_dir` is no longer created; creating or attaching a session waits up to a second for a lock; one startup probe per start; the `api_key_file` error names its key.
+- `verify` reports a request of its own context builder version that cannot be rebuilt as the warning `request_unrebuilt`, no longer as a hidden note.
+- A context overflow that cannot be resolved is logged as the assistant's error message; before, the run ended with a warning only.
+- The identity of a model in `session`, `resume` and `model_change` keeps only that model's own element of the server's model list.
+- A reply stream that ends before any event is retried like a failed connection; after a refused thinking block the rest of the run replays none.
 
 ### Fixed
 
+- An API key repeated in a server's error text is replaced before the text is kept, logged or shown.
+- Text from a log or a server is written to the terminal with control characters escaped (`sessions`, warnings, print mode's error sentence).
+- The raw argument text repeated in a tool-call validation error is clipped to 200 characters.
 - A cancel while a program is hashed always ends as an aborted call.
 - An input equal to a bound path is named as reachable in a network call.
