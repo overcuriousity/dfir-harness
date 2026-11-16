@@ -27,7 +27,8 @@ case "$prefix" in /*) ;; *) prefix="$PWD/$prefix" ;; esac
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-tar -C "$work" -xzf "$archive"
+# The files become the installing user's, whoever made the archive.
+tar --no-same-owner -C "$work" -xzf "$archive"
 set -- "$work"/*/
 if [ $# -ne 1 ] || [ ! -d "$1" ]; then
   echo "The archive should contain exactly one directory." >&2

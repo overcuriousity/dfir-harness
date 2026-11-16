@@ -671,6 +671,18 @@ mod tests {
             .collect()
     }
 
+    /// Whether `dir` is closed and sealed within a few seconds: a session left by `/new` or `/resume` is closed
+    /// beside the loop.
+    async fn closes(dir: &Path) -> bool {
+        for _ in 0..500 {
+            if closed_and_sealed(dir) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
     fn closed_and_sealed(dir: &Path) -> bool {
         let seals = std::fs::read_dir(dir.join("seals")).map_or(0, Iterator::count);
         types(dir).last().is_some_and(|last| last == "close") && seals > 0
@@ -716,7 +728,7 @@ mod tests {
         ui.until(|frame| !frame.contains("first question") && !frame.contains("/new")).await;
         let dirs = ui.session_dirs();
         assert_eq!(dirs.len(), 2);
-        assert!(closed_and_sealed(&dirs[0]), "{:?}", types(&dirs[0]));
+        assert!(closes(&dirs[0]).await, "{:?}", types(&dirs[0]));
         assert_eq!(types(&dirs[1]), ["session"]);
         assert_eq!(ui.quit().await, dirs[1]);
     }
@@ -740,12 +752,7 @@ mod tests {
         let dirs = ui.session_dirs();
         assert_eq!(dirs.len(), 2);
         // The session given up was started, so it is closed; the first goes on and takes the prompt.
-        let mut waited = 0;
-        while !closed_and_sealed(&dirs[1]) && waited < 500 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            waited += 1;
-        }
-        assert!(closed_and_sealed(&dirs[1]), "{:?}", types(&dirs[1]));
+        assert!(closes(&dirs[1]).await, "{:?}", types(&dirs[1]));
         // The prompt kept in the input goes to the first session now.
         ui.key(KeyCode::Enter);
         let frame = ui.until(|frame| frame.contains("sent after all") && frame.contains("○ ready")).await;
@@ -784,7 +791,7 @@ mod tests {
         let frame = ui.until(|frame| frame.contains("first answer [t1]") && !frame.contains("Resume a")).await;
         assert!(frame.contains("› first question") && frame.contains("● t1 read note.txt"), "{frame}");
         let dirs = ui.session_dirs();
-        assert!(closed_and_sealed(&dirs[1]), "the session left behind: {:?}", types(&dirs[1]));
+        assert!(closes(&dirs[1]).await, "the session left behind: {:?}", types(&dirs[1]));
         // The resumed session goes on.
         ui.line("second question");
         ui.until(|frame| frame.contains("second answer") && frame.contains("○ ready")).await;
