@@ -456,7 +456,9 @@ pub enum Block {
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Message {
     User { content: Vec<Block> },
-    Assistant { content: Vec<Block>, model: String, usage: Usage, stop: StopReason, error: Option<String> },
+    Assistant { content: Vec<Block>, model: String,               // model: the configured id (`ModelConfig.model`)
+                #[serde(default)] served: Option<String>,         // the name the server reported in its reply
+                usage: Usage, stop: StopReason, error: Option<String> },
     ToolResult { call_id: String, tool: String, content: Vec<Block>, is_error: bool },
 }
 pub struct Usage { pub input: u64, pub output: u64, pub cache_read: u64, pub cache_write: u64, pub reported: bool }
@@ -478,7 +480,7 @@ impl Client {
     pub fn body(&self, request: &Request) -> serde_json::Value;      // = request_body(model, request)
     pub async fn send(&self, body: &serde_json::Value, cancel: &CancellationToken,
                       on_event: &mut (dyn FnMut(StreamEvent) + Send)) -> Result<Message>;   // Message::Assistant
-    pub async fn server_info(&self) -> Option<serde_json::Value>;
+    pub async fn server_info(&self) -> Option<serde_json::Value>;   // the model's own element of `GET /models`
 }
 pub enum ProviderError { Overflow(String), Status { code: u16, body: String }, Connect(String),
                          Protocol(String), Config(String) }
@@ -507,15 +509,32 @@ pub mod testkit { pub struct FakeServer; /* I5 testkit below */ }
 - Retry: three attempts; connection errors, the idle timeout, 408, 429 and 5xx (also as an in-stream error) are
   retried after 2 s, then 4 s, or after `Retry-After` whole seconds (at most 60 s; an HTTP date is ignored). Each
   retry first emits `Retry { attempt, delay_ms, reason }`, `reason` one phrase: "HTTP 503", "connection failed",
-  "no data for 30 s", "no answer within 37 s". Nothing is retried once a content event was emitted. An overflow
-  answer (`is_overflow`) is `Overflow`, not retried; a Chat Completions in-stream error without a numeric code counts
-  as 400 when its text is an overflow, 429 for a rate limit, else 500. The response headers may take
+  "no data for 30 s", "no answer within 37 s". A stream that ends cleanly (HTTP 200, end of file) before any event
+  arrived is a connection failure too: `Connect`, retried, reason "connection failed". Nothing is retried once a
+  content event was emitted. An overflow answer (`is_overflow`) is `Overflow`, not retried; a Chat Completions
+  in-stream error without a numeric code counts as 400 when its text is an overflow, 429 for a rate limit, else 500.
+  The response headers may take
   `idle_timeout_s + ceil(body_len / 32 KiB)` seconds (the body upload happens inside that wait); body reads get
   `idle_timeout_s`. Once the stop reason has arrived, a stream that goes quiet or breaks is complete. A `Connect`
   message names the endpoint URL (no user name or password) and the error's source chain.
 - The client follows no redirect, in `send` and in `server_info` (`reqwest::redirect::Policy::none()`): a hop would
   carry the key and the conversation to a host that was not configured. A 3xx answer is `Status`, not retried.
-- A tool call whose arguments cannot be repaired carries `arguments: Value::String(<raw text>)`.
+- `Assistant.model` is the configured id, never what the server says: thinking replay (D24) compares it with
+  `ModelConfig.model`. `served` is the name the server reports in the reply (the first non-empty `model` of
+  a Chat Completions chunk; `message_start.message.model` for Anthropic), `None` when it reports none. It is written
+  in the message's canonical JSON (`"served": null` when absent) and read with a default of `None`, since logs
+  written before it existed lack the key. No request carries it: `request_body` ignores it.
+- Server text kept in an error has every occurrence of the configured API key replaced by `[api key]`, before it is
+  cut to its longest length (2000 characters; 200 for a stream event that is not JSON): the body of a non-2xx answer
+  (`Status.body`, and `Overflow` made from it), an in-stream error and an event that is not JSON (`Protocol`). So the
+  key reaches neither the log nor stderr nor the session through them. An empty or absent key replaces nothing.
+- `server_info` returns, of a `GET /models` answer with a `data` array, only the element whose `id` equals
+  `ModelConfig.model`, and `None` when the array has none; an answer without a `data` array is returned as it is.
+  A failure or a non-2xx answer is `None`.
+- A tool call whose arguments cannot be repaired carries `arguments: Value::String(<raw text>)`. `validate` repeats
+  at most 200 characters of that text in its error, followed by ` […]` when it cut.
+- The `<tool_call>` text-tag fallback (calls recovered from the text of a reply without a structured call,
+  `recovered: true`, ids `recovered_1`, …) is Chat Completions only; an Anthropic reply is never searched for tags.
 - `testkit::FakeServer::start(script: Vec<Reply>) -> FakeServer` (async); `url() -> String` (base URL);
   `requests() -> Vec<serde_json::Value>` (bodies received, in order, `GET /models` excluded);
   `raw_requests() -> Vec<RecordedRequest { method, path, headers: Vec<(String, String)>, body: Vec<u8> }>` (all requests,
@@ -524,7 +543,8 @@ pub mod testkit { pub struct FakeServer; /* I5 testkit below */ }
   `Sse(Vec<String>)` (data payloads verbatim), `Stall` (accept and send nothing), `Slow(Vec<String>, Duration)`. It
   routes strictly: a POST to a path ending `/chat/completions` or `/messages` is served from the script, in the wire
   format the path implies (the first Chat Completions chunk carries `"role":"assistant"`); a GET to a path ending
-  `/models` gets `{"data":[{"id":"fake"}]}`; anything else is a 404 that consumes nothing from the script.
+  `/models` gets `{"data":[{"id":"fake"},{"id":"fake-model"}]}` ("fake" is the model its replies report, "fake-model"
+  the one the tests of the crates above configure); anything else is a 404 that consumes nothing from the script.
 
 ## I6. `dfh-agent`: policy, permissions, proxy, tool runner (stage 2)
 
