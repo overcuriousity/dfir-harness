@@ -337,7 +337,7 @@ async fn converse(
     if output.shown == Shown::Json && !json::header(&state)? {
         return Ok(Ending::Closed);
     }
-    handle.prompt(prompt, Vec::new());
+    handle.prompt(prompt, Vec::new())?;
     loop {
         tokio::select! {
             biased;

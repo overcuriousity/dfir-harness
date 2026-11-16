@@ -103,7 +103,7 @@ async fn branching_is_refused_while_a_run_is_in_progress() {
     let mut rig =
         Rig::new(vec![Reply::Slow(vec!["a".into(), "b".into()], std::time::Duration::from_millis(300))]).await;
     let session = nth(&rig, EntryType::Session, 0);
-    rig.handle().prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
     let error = rig.handle().branch(session.clone()).await.unwrap_err();
     assert_eq!(error.to_string(), "Wait for the run to finish or abort it first.");
     rig.until_run_end().await;
@@ -200,7 +200,7 @@ async fn a_label_written_during_a_run_is_kept_and_the_run_goes_on() {
     let slow = Reply::Slow(vec!["a".into(), "b".into()], std::time::Duration::from_millis(300));
     let mut rig = Rig::new(vec![slow, text("again")]).await;
     let session = nth(&rig, EntryType::Session, 0);
-    rig.handle().prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
     while !matches!(rig.next().await, dfh_agent::Event::MessageStart { .. }) {}
     rig.handle().label(session.clone(), Some("start".into())).await.unwrap();
     let events = rig.until_run_end().await;

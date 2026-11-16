@@ -82,7 +82,7 @@ async fn an_unknown_model_name_is_refused_with_the_known_names() {
 async fn the_model_cannot_change_during_a_run() {
     let slow = Reply::Slow(vec!["a".into(), "b".into()], Duration::from_millis(300));
     let (mut rig, _other) = two_models(vec![slow], vec![], Api::Openai, |_, _| {}).await;
-    rig.handle().prompt("hi".into(), vec![]);
+    rig.handle().prompt("hi".into(), vec![]).unwrap();
     let error = rig.handle().set_model("second".into()).await.unwrap_err();
     assert_eq!(error.to_string(), "Wait for the run to finish or abort it first.");
     rig.until_run_end().await;
@@ -183,7 +183,7 @@ async fn a_model_without_image_input_gets_placeholders_for_earlier_images() {
         second.images = false;
     })
     .await;
-    rig.handle().prompt("what is this?".into(), vec![("image/png".into(), "aGVsbG8=".into())]);
+    rig.handle().prompt("what is this?".into(), vec![("image/png".into(), "aGVsbG8=".into())]).unwrap();
     rig.until_run_end().await;
     assert!(rig.server.requests()[0].to_string().contains("aGVsbG8="));
     rig.handle().set_model("second".into()).await.unwrap();

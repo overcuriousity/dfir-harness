@@ -43,8 +43,8 @@ impl AgentHandle {
     }
 
     /// Starts a run; while one is running, the prompt is a follow-up.
-    pub fn prompt(&self, text: String, images: Vec<(String, String)>) {
-        self.send(Command::Message { lane: Lane::FollowUp, prompt: Prompt { text, images } });
+    pub fn prompt(&self, text: String, images: Vec<(String, String)>) -> Result<()> {
+        self.tell(Command::Message { lane: Lane::FollowUp, prompt: Prompt { text, images } })
     }
 
     /// A message for the running agent: it goes in after the tool calls of the current message, none of which is

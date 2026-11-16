@@ -138,8 +138,7 @@ fn command(handle: &AgentHandle, line: &str, open: &HashSet<String>, pending: &m
     let result = match name {
         "prompt" => message().and_then(|message| {
             let images = images(fields.get("images"))?;
-            handle.prompt(message, images);
-            Ok(Value::Null)
+            told(handle.prompt(message, images))
         }),
         "steer" => message().and_then(|message| told(handle.steer(message))),
         "follow_up" => message().and_then(|message| told(handle.follow_up(message))),

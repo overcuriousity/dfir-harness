@@ -173,7 +173,7 @@ async fn compact_on_request_works_when_idle_and_is_refused_while_running() {
     let shown = kinds(&seen);
     assert!(shown.contains(&"compaction_start".to_string()) && shown.contains(&"compaction_end".to_string()));
     assert!(!shown.contains(&"run_start".to_string()), "{shown:?}");
-    rig.handle().prompt("third question".into(), vec![]);
+    rig.handle().prompt("third question".into(), vec![]).unwrap();
     let error = rig.handle().compact().await.unwrap_err();
     assert_eq!(error.to_string(), "Wait for the run to finish or abort it first.");
     rig.until_run_end().await;
@@ -336,7 +336,7 @@ async fn a_failed_compaction_ends_with_an_event_that_carries_the_error() {
 async fn an_abort_during_a_compaction_before_a_request_ends_the_run_as_aborted() {
     let mut rig = Rig::with(vec![text("first answer"), Reply::Stall], |config, _| small_window(config)).await;
     rig.run("first question").await;
-    rig.handle().prompt(long("second question", 3100), vec![]);
+    rig.handle().prompt(long("second question", 3100), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::CompactionStart)).await;
     rig.handle().abort().unwrap();
     let events = rig.until_run_end().await;
@@ -353,7 +353,7 @@ async fn an_abort_during_a_compaction_before_a_request_ends_the_run_as_aborted()
 #[tokio::test(flavor = "multi_thread")]
 async fn an_abort_during_a_compaction_after_an_overflow_ends_the_run_as_aborted() {
     let mut rig = two_runs(vec![overflow(), Reply::Stall], |_| {}).await;
-    rig.handle().prompt("third question".into(), vec![]);
+    rig.handle().prompt("third question".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::CompactionStart)).await;
     rig.handle().abort().unwrap();
     let events = rig.until_run_end().await;

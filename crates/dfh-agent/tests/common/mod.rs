@@ -182,7 +182,7 @@ impl Rig {
 
     /// Sends `prompt` and collects the events up to and including `RunEnd`.
     pub async fn run(&mut self, prompt: &str) -> Vec<Event> {
-        self.handle().prompt(prompt.into(), vec![]);
+        self.handle().prompt(prompt.into(), vec![]).unwrap();
         self.until_run_end().await
     }
 

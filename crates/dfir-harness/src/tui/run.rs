@@ -203,7 +203,10 @@ where
         let failed = |error: dfh_agent::AgentError| Some(Back::Notice(Status::Attention, error.to_string()));
         match action {
             Action::Quit => return ControlFlow::Break(()),
-            Action::Prompt(text) => self.session.handle.prompt(text, Vec::new()),
+            Action::Prompt(text) => {
+                let sent = self.session.handle.prompt(text, Vec::new());
+                self.refused(sent);
+            }
             Action::Steer(text) => {
                 let sent = self.session.handle.steer(text);
                 self.refused(sent);

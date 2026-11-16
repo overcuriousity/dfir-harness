@@ -75,7 +75,7 @@ fn count(events: &[Event], kind: &str) -> usize {
 async fn a_steering_message_is_injected_after_the_current_tool_calls() {
     let script = vec![calls(&[r#"{"argv":["sh","-c","true"]}"#, r#"{"argv":["cat","note.txt"]}"#]), text("ok")];
     let mut rig = Rig::with(script, |config, _| config.interactive_approvals = true).await;
-    rig.handle().prompt("go".into(), vec![]);
+    rig.handle().prompt("go".into(), vec![]).unwrap();
     // The first call waits for its approval: the run is in the middle of the message's calls.
     let asked = until(&mut rig, |event| matches!(event, Event::ApprovalRequest { .. })).await;
     let Some(Event::ApprovalRequest { question }) = asked.last() else { panic!() };
@@ -108,7 +108,7 @@ async fn a_steering_message_is_injected_after_the_current_tool_calls() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_steering_message_during_a_final_answer_starts_another_turn() {
     let mut rig = Rig::new(vec![slow("first"), text("second")]).await;
-    rig.handle().prompt("go".into(), vec![]);
+    rig.handle().prompt("go".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::MessageDelta { .. })).await;
     rig.handle().steer("and then?".into()).unwrap();
     let events = rig.until_run_end().await;
@@ -124,7 +124,7 @@ async fn a_steering_message_during_a_final_answer_starts_another_turn() {
 #[tokio::test(flavor = "multi_thread")]
 async fn several_steering_messages_are_injected_together_in_order() {
     let mut rig = Rig::new(vec![slow("first"), text("second")]).await;
-    rig.handle().prompt("go".into(), vec![]);
+    rig.handle().prompt("go".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::MessageDelta { .. })).await;
     for message in ["one", "two", "three"] {
         rig.handle().steer(message.into()).unwrap();
@@ -147,7 +147,7 @@ async fn steering_while_idle_starts_a_run() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_follow_up_runs_after_the_current_run_would_have_ended() {
     let mut rig = Rig::new(vec![slow("first"), text("second")]).await;
-    rig.handle().prompt("go".into(), vec![]);
+    rig.handle().prompt("go".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::MessageDelta { .. })).await;
     rig.handle().follow_up("next".into()).unwrap();
     let events = rig.until_run_end().await;
@@ -160,7 +160,7 @@ async fn a_follow_up_runs_after_the_current_run_would_have_ended() {
 #[tokio::test(flavor = "multi_thread")]
 async fn follow_ups_are_taken_one_at_a_time_in_order() {
     let mut rig = Rig::new(vec![slow("first"), text("second"), text("third")]).await;
-    rig.handle().prompt("go".into(), vec![]);
+    rig.handle().prompt("go".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::MessageDelta { .. })).await;
     rig.handle().follow_up("a".into()).unwrap();
     rig.handle().follow_up("b".into()).unwrap();
@@ -175,9 +175,9 @@ async fn follow_ups_are_taken_one_at_a_time_in_order() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_while_busy_is_queued_as_a_follow_up() {
     let mut rig = Rig::new(vec![slow("first"), text("second")]).await;
-    rig.handle().prompt("go".into(), vec![]);
+    rig.handle().prompt("go".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::MessageDelta { .. })).await;
-    rig.handle().prompt("later".into(), vec![]);
+    rig.handle().prompt("later".into(), vec![]).unwrap();
     let state = rig.handle().state().await.unwrap();
     assert_eq!((state.busy, state.steering, state.follow_ups), (true, 0, 1));
     let events = rig.until_run_end().await;
@@ -189,7 +189,7 @@ async fn a_prompt_while_busy_is_queued_as_a_follow_up() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_queue_event_reports_both_counts_on_every_change() {
     let mut rig = Rig::new(vec![slow("first"), text("second"), text("third")]).await;
-    rig.handle().prompt("go".into(), vec![]);
+    rig.handle().prompt("go".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::MessageDelta { .. })).await;
     rig.handle().steer("s".into()).unwrap();
     rig.handle().follow_up("f".into()).unwrap();
@@ -206,7 +206,7 @@ async fn a_steering_message_sent_as_the_run_ends_is_not_lost() {
         config.seal_on_idle = false;
     })
     .await;
-    rig.handle().prompt("m0".into(), vec![]);
+    rig.handle().prompt("m0".into(), vec![]).unwrap();
     for round in 1..=ROUNDS {
         // The final answer of a turn: the run is about to end, or has just ended.
         until(&mut rig, |event| {
@@ -228,7 +228,7 @@ async fn a_steering_message_sent_as_the_run_ends_is_not_lost() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_idle_seal_is_made_once_after_the_queues_are_empty() {
     let mut rig = Rig::new(vec![slow("first"), text("second"), text("third")]).await;
-    rig.handle().prompt("go".into(), vec![]);
+    rig.handle().prompt("go".into(), vec![]).unwrap();
     until(&mut rig, |event| matches!(event, Event::MessageDelta { .. })).await;
     rig.handle().steer("s".into()).unwrap();
     rig.handle().follow_up("f".into()).unwrap();

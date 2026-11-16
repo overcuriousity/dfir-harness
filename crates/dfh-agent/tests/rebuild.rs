@@ -112,13 +112,13 @@ async fn every_request_of_a_real_session_rebuilds_to_its_logged_hash() {
     let (handle, mut events) =
         Agent::start(config, SessionSource::New { sessions_root: dirs.sessions.clone() }).await.unwrap();
     let dir = handle.state().await.unwrap().session_dir;
-    handle.prompt("first".into(), vec![]);
+    handle.prompt("first".into(), vec![]).unwrap();
     until_run_end(&mut events).await;
     handle.shutdown().await.unwrap();
     let mut config = agent_config(&dirs, &server.url());
     config.context_file = Some("Notes of the case.".into());
     let (handle, mut events) = Agent::start(config, SessionSource::Attach { dir: dir.clone() }).await.unwrap();
-    handle.prompt("second".into(), vec![]);
+    handle.prompt("second".into(), vec![]).unwrap();
     until_run_end(&mut events).await;
     handle.shutdown().await.unwrap();
     let systems: Vec<String> =

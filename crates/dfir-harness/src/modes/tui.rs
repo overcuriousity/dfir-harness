@@ -108,7 +108,7 @@ async fn drive(
     }
     if let Some(prompt) = &args.prompt {
         app.show_sent(prompt, None);
-        handle.prompt(prompt.clone(), Vec::new());
+        handle.prompt(prompt.clone(), Vec::new())?;
     }
     let places = Places { sessions_root, workdir, startup: Box::new(startup) };
     let restart = |source: SessionSource| {

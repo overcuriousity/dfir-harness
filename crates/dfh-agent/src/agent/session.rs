@@ -164,7 +164,7 @@ impl Core {
                     EntryType::Compaction => Some(Event::CompactionEnd {
                         entry: Some(entry.id.clone()),
                         tokens_before: data["tokens_before"].as_u64()?,
-                        tokens_after: context_tokens(&branch[..=at]),
+                        tokens_after: crate::context::context_tokens(&branch[..=at]),
                         error: None,
                     }),
                     _ => None,
