@@ -243,6 +243,8 @@ pub(super) async fn actor(core: Arc<Core>, mut inbox: UnboundedReceiver<Command>
             },
         }
     };
+    // From here on a command is refused, not accepted and then lost.
+    inbox.close();
     cancel.cancel();
     if let Some(run) = running.take() {
         run.await;
