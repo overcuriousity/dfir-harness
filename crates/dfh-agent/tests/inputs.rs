@@ -97,6 +97,33 @@ async fn unchanged_inputs_match_at_close() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_link_swapped_for_one_with_the_arrow_elsewhere_is_a_change_at_close() {
+    use std::os::unix::fs::symlink;
+    let ro = std::cell::RefCell::new(PathBuf::new());
+    // Both links would read `x -> y -> z` if their names were written as they are.
+    let mut rig = Rig::with(vec![], |config, base| {
+        let dir = base.join("evidence");
+        fs::create_dir_all(&dir).unwrap();
+        symlink("z", dir.join("x -> y")).unwrap();
+        config.runner.ro_paths = vec![dir.clone()];
+        config.hash_inputs = true;
+        *ro.borrow_mut() = dir;
+    })
+    .await;
+    let ro = ro.into_inner();
+    fs::remove_file(ro.join("x -> y")).unwrap();
+    symlink("y -> z", ro.join("x")).unwrap();
+    let events = shut_down(&mut rig).await;
+    let (rig, entries) = (&rig, inputs(&rig));
+    let ro = ro.display();
+    assert_eq!(listing(rig, &entries[0]), format!("link  0  {ro}/x -\\x3e y -> z\n"));
+    assert_eq!(listing(rig, &entries[1]), format!("link  0  {ro}/x -> y -\\x3e z\n"));
+    assert_eq!(entries[1]["matches"], false);
+    assert_eq!(entries[1]["changed"], json!([format!("{ro}/x"), format!("{ro}/x -\\x3e y")]));
+    assert_eq!(warnings(&events), ["2 paths under the read-only inputs changed since the session began."]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_changed_input_is_named_at_close() {
     let (mut rig, ro) = rig(true, LevelRequest::Auto).await;
     fs::write(ro.join("a"), "HELLO!").unwrap();
