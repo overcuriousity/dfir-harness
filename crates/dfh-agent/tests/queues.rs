@@ -151,7 +151,7 @@ async fn a_follow_up_runs_after_the_current_run_would_have_ended() {
     until(&mut rig, |event| matches!(event, Event::MessageDelta { .. })).await;
     rig.handle().follow_up("next".into()).unwrap();
     let events = rig.until_run_end().await;
-    assert_eq!((count(&events, "run_end"), count(&events, "message_end")), (1, 2));
+    assert_eq!((count(&events, "run_end"), count(&events, "message_end")), (1, 3));
     assert_eq!(user_messages(&rig), ["go", "next"]);
     assert_eq!(said(&rig.server.requests()[1]), ["go", "first!", "next"]);
     assert_eq!(rig.handle().state().await.unwrap().follow_ups, 0);
@@ -209,10 +209,16 @@ async fn a_steering_message_sent_as_the_run_ends_is_not_lost() {
     rig.handle().prompt("m0".into(), vec![]);
     for round in 1..=ROUNDS {
         // The final answer of a turn: the run is about to end, or has just ended.
-        until(&mut rig, |event| matches!(event, Event::MessageEnd { .. })).await;
+        until(&mut rig, |event| {
+            matches!(event, Event::MessageEnd { message: dfh_provider::Message::Assistant { .. }, .. })
+        })
+        .await;
         rig.handle().steer(format!("m{round}")).unwrap();
     }
-    until(&mut rig, |event| matches!(event, Event::MessageEnd { .. })).await;
+    until(&mut rig, |event| {
+        matches!(event, Event::MessageEnd { message: dfh_provider::Message::Assistant { .. }, .. })
+    })
+    .await;
     until(&mut rig, |event| matches!(event, Event::RunEnd { .. })).await;
     let expected: Vec<String> = (0..=ROUNDS).map(|n| format!("m{n}")).collect();
     assert_eq!(user_messages(&rig), expected);

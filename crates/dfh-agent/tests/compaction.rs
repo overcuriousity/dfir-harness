@@ -86,7 +86,11 @@ async fn compaction_runs_before_a_request_that_would_exceed_the_budget() {
     let events = rig.run(&prompt).await;
     assert_eq!(outcome(&events), RunOutcome::Done);
     let shown = kinds(&events);
-    assert_eq!(shown[..4], ["run_start", "turn_start", "compaction_start", "compaction_end"], "{shown:?}");
+    assert_eq!(
+        shown[..5],
+        ["run_start", "message_end", "turn_start", "compaction_start", "compaction_end"],
+        "{shown:?}"
+    );
     let compaction = rig.entries().into_iter().find(|entry| entry.ty == EntryType::Compaction).unwrap();
     let Some(Event::CompactionEnd { entry, tokens_before, tokens_after, error }) =
         events.iter().find(|event| matches!(event, Event::CompactionEnd { .. }))

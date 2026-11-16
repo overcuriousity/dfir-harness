@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Asking, Core, Lane, Prompt, State};
 use crate::approval::Answer;
 use crate::error::{AgentError, Result};
+use crate::events::Event;
 use crate::proxy::BoxFuture;
 use crate::tree::TreeNode;
 
@@ -22,6 +23,7 @@ pub(super) enum Command {
     Answer { id: String, answer: Answer },
     State(oneshot::Sender<State>),
     Messages(oneshot::Sender<Vec<(String, Message)>>),
+    Replay(oneshot::Sender<Vec<Event>>),
     Seal(oneshot::Sender<Result<Option<SealOutcome>>>),
     Tree(oneshot::Sender<Vec<TreeNode>>),
     Compact(oneshot::Sender<Result<()>>),
@@ -74,6 +76,12 @@ impl AgentHandle {
     /// The `message` entries on the branch, root first: (entry id, message).
     pub async fn messages(&self) -> Result<Vec<(String, Message)>> {
         self.request(Command::Messages).await
+    }
+
+    /// The branch as the events a session that produced it reported: `MessageEnd`, `ToolStart`, `ToolEnd` and
+    /// the `CompactionEnd` of each summary, root first. What an interface shows after a resume or a branch.
+    pub async fn replay(&self) -> Result<Vec<Event>> {
+        self.request(Command::Replay).await
     }
 
     /// Summarises the older part of the conversation now. Refused while a run is in progress, and when there is
@@ -190,6 +198,10 @@ pub(super) async fn actor(core: Arc<Core>, mut inbox: UnboundedReceiver<Command>
                 Some(Command::Messages(reply)) => {
                     let core = core.clone();
                     beside.spawn(read(reply, "messages", move || core.messages()));
+                }
+                Some(Command::Replay(reply)) => {
+                    let core = core.clone();
+                    beside.spawn(read(reply, "branch", move || core.replay()));
                 }
                 Some(Command::Tree(reply)) => {
                     let core = core.clone();

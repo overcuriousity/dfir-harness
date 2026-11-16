@@ -35,8 +35,9 @@ impl Core {
     pub(super) async fn run(self: Arc<Core>, first: Vec<Prompt>, cancel: CancellationToken) {
         // `RunStart` reports the prompt's entry: a prompt that could not be logged has no run to start.
         let outcome = match self.say(first).await {
-            Ok(_) => {
+            Ok(prompts) => {
                 self.emit(Event::RunStart);
+                prompts.into_iter().for_each(|logged| self.emit(logged));
                 self.turns(&cancel).await
             }
             Err(error) => Err(error),
@@ -94,13 +95,13 @@ impl Core {
                     self.run_calls(&calls, cancel).await?;
                     if cancel.is_cancelled() {
                         Some(RunOutcome::Aborted)
-                    } else if self.say(self.take_steering()).await? || !calls.is_empty() {
+                    } else if self.told(self.take_steering()).await? || !calls.is_empty() {
                         None
                     } else {
                         // The run would end here: a follow-up continues it.
                         match self.take_follow_up() {
                             Some(next) => {
-                                self.say(vec![next]).await?;
+                                self.told(vec![next]).await?;
                                 None
                             }
                             None => Some(RunOutcome::Done),
@@ -113,6 +114,14 @@ impl Core {
                 return Ok(outcome);
             }
         }
+    }
+
+    /// Appends `prompts` and reports each; whether there was any.
+    async fn told(&self, prompts: Vec<Prompt>) -> Result<bool> {
+        let logged = self.say(prompts).await?;
+        let any = !logged.is_empty();
+        logged.into_iter().for_each(|logged| self.emit(logged));
+        Ok(any)
     }
 
     /// Builds the request from the branch, logs its hash, sends it and returns the reply: the assistant message,

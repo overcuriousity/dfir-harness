@@ -353,15 +353,18 @@ impl Core {
         }
     }
 
-    /// Appends each of `prompts` as a user message; whether there was any.
-    async fn say(&self, prompts: Vec<Prompt>) -> Result<bool> {
-        let any = !prompts.is_empty();
+    /// Appends each of `prompts` as a user message and returns the `MessageEnd` of each, for the caller to emit
+    /// where it belongs in the order of events.
+    async fn say(&self, prompts: Vec<Prompt>) -> Result<Vec<Event>> {
+        let mut logged = Vec::new();
         for prompt in prompts {
             let mut content = vec![Block::Text { text: prompt.text }];
             content.extend(prompt.images.into_iter().map(|(mime, data)| Block::Image { mime, data }));
-            append(&self.session, EntryType::Message, &Message::User { content }).await?;
+            let message = Message::User { content };
+            let entry = append(&self.session, EntryType::Message, &message).await?;
+            logged.push(Event::MessageEnd { entry: entry.id, message });
         }
-        Ok(any)
+        Ok(logged)
     }
 }
 

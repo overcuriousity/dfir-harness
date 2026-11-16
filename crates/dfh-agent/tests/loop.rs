@@ -61,6 +61,7 @@ async fn a_prompt_with_a_text_answer_is_one_turn() {
         kinds(&events),
         [
             "run_start",
+            "message_end",
             "turn_start",
             "message_start",
             "message_delta",
@@ -352,7 +353,8 @@ async fn an_event_is_emitted_only_after_its_entry_is_on_disk() {
             _ => {}
         }
     }
-    assert_eq!((messages, starts, results), (2, 3, 3));
+    // The prompt and the two replies.
+    assert_eq!((messages, starts, results), (3, 3, 3));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -134,4 +134,43 @@ impl Core {
             })
             .collect()
     }
+
+    pub(super) fn replay(&self) -> Vec<Event> {
+        let session = lock(&self.session);
+        let branch = session.branch();
+        let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+        branch
+            .iter()
+            .enumerate()
+            .filter_map(|(at, entry)| {
+                let data = &entry.data;
+                match entry.ty {
+                    EntryType::Message => serde_json::from_value(data.clone())
+                        .ok()
+                        .map(|message| Event::MessageEnd { entry: entry.id.clone(), message }),
+                    EntryType::ToolCall => Some(Event::ToolStart {
+                        call: text(&data["call"])?,
+                        tool: text(&data["tool"])?,
+                        arguments: data["arguments"].clone(),
+                        network: data["network"].as_bool()?,
+                    }),
+                    EntryType::ToolResult => Some(Event::ToolEnd {
+                        call: text(&data["call"])?,
+                        is_error: data["is_error"].as_bool()?,
+                        exit: data["exit"].as_i64().and_then(|exit| i32::try_from(exit).ok()),
+                        duration_ms: data["duration_ms"].as_u64()?,
+                        truncated: data["truncated"].as_bool()?,
+                        text: text(&data["text"])?,
+                    }),
+                    EntryType::Compaction => Some(Event::CompactionEnd {
+                        entry: Some(entry.id.clone()),
+                        tokens_before: data["tokens_before"].as_u64()?,
+                        tokens_after: context_tokens(&branch[..=at]),
+                        error: None,
+                    }),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
 }

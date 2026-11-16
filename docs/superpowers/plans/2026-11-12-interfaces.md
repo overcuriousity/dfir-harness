@@ -752,6 +752,7 @@ impl AgentHandle {
     pub fn answer(&self, approval_id: String, answer: Answer);
     pub async fn state(&self) -> Result<State>;                              // Err(Stopped) once the agent stopped
     pub async fn messages(&self) -> Result<Vec<(String, dfh_provider::Message)>>;   // `message` entries on the branch
+    pub async fn replay(&self) -> Result<Vec<Event>>;                        // the branch as events, see below
     pub async fn compact(&self) -> Result<()>;                               // Busy | NothingToCompact | Compaction(why)
     pub async fn set_model(&self, name: String) -> Result<()>;               // Busy | NoSuchModel | ModelChangeAborted
     pub async fn tree(&self) -> Result<Vec<TreeNode>>;
@@ -815,6 +816,13 @@ pub enum Event {
   answered beside whatever runs (also during a run; seals one at a time), and `branch` is, like `compact` and
   `set_model`, the one thing that runs (`State.busy` meanwhile). Answers can therefore arrive in another order
   than the commands were sent. `shutdown` waits for all of them before `close`.
+- A user message is reported too: `MessageEnd` with the `message` entry's id once it is written (no
+  `MessageStart`). The prompt that starts a run follows that run's `RunStart`; a steering message or follow-up
+  comes where it enters the conversation.
+- `replay`: the current branch, root first, as the events that reported it: `MessageEnd` per `message`,
+  `ToolStart` per `tool_call`, `ToolEnd` per `tool_result`, and a successful `CompactionEnd` per `compaction`
+  (`tokens_after` is the context right after it). An interface rebuilds its transcript from it after a resume or
+  a branch.
 - `branch` writes no entry of its own (only the `model_change` of stage 4 where the basis differs): the new leaf
   is durable with the next append. After a kill before that, a resume continues on the old leaf; nothing but the
   position is lost.

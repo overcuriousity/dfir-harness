@@ -201,3 +201,30 @@ async fn a_label_written_during_a_run_is_kept_and_the_run_goes_on() {
         assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_message_is_reported_once_its_entry_is_written() {
+    let mut rig = Rig::new(vec![text("hello")]).await;
+    let events = rig.run("hi").await;
+    let user = dfh_provider::Message::User { content: vec![dfh_provider::Block::Text { text: "hi".into() }] };
+    assert_eq!(events[0], dfh_agent::Event::RunStart);
+    assert_eq!(events[1], dfh_agent::Event::MessageEnd { entry: nth(&rig, EntryType::Message, 0), message: user });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_replay_of_a_branch_is_what_a_live_session_reported_of_it() {
+    use dfh_agent::Event;
+    let mut rig = Rig::new(vec![exec_cat(), text("answer A"), text("answer B"), text("answer C")]).await;
+    let mut live = rig.run("question A").await;
+    let kept = live.len();
+    live.extend(rig.run("question B").await);
+    let lasting =
+        |event: &Event| matches!(event, Event::MessageEnd { .. } | Event::ToolStart { .. } | Event::ToolEnd { .. });
+    let all: Vec<Event> = live.iter().filter(|event| lasting(event)).cloned().collect();
+    assert_eq!(rig.handle().replay().await.unwrap(), all);
+    assert!(all.iter().any(|event| matches!(event, Event::ToolEnd { .. })), "{all:?}");
+    // After a branch the replay is the new branch's.
+    rig.handle().branch(nth(&rig, EntryType::Message, 2)).await.unwrap();
+    let first: Vec<Event> = live[..kept].iter().filter(|event| lasting(event)).cloned().collect();
+    assert_eq!(rig.handle().replay().await.unwrap(), first);
+}

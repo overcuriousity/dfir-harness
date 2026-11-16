@@ -155,6 +155,8 @@ fn prompt_answers_at_once_and_the_events_of_the_run_follow() {
     assert_eq!(client.ok("1", json!({"type": "prompt", "message": "hi"})), Value::Null);
     assert!(client.events.is_empty(), "the response comes before the run's events: {:?}", client.events);
     assert_eq!(client.event("run_start"), json!({"type": "run_start"}));
+    let said = client.event("message_end");
+    assert_eq!((&said["message"]["role"], &said["message"]["content"][0]["text"]), (&json!("user"), &json!("hi")));
     let end = client.event("message_end");
     assert_eq!(end["message"]["content"], json!([{"type": "text", "text": "hello"}]));
     assert_eq!(client.event("run_end")["outcome"], "done");
