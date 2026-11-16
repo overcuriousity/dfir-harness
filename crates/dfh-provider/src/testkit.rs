@@ -379,6 +379,10 @@ async fn write_plain(
     stream.flush().await
 }
 
+/// The answer to `GET /models`: the id the fake reports in its replies and the one the tests above this crate
+/// configure, so a client finds its own model in the list whichever of the two it asks for.
+const MODELS: &str = r#"{"data":[{"id":"fake"},{"id":"fake-model"}]}"#;
+
 async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
     let request = read_request(&mut stream).await?;
@@ -392,7 +396,7 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Resu
     };
     let json = [("content-type".to_string(), "application/json".to_string())];
     let reply = match reply {
-        None if models => return write_plain(&mut stream, 200, &json, r#"{"data":[{"id":"fake"}]}"#).await,
+        None if models => return write_plain(&mut stream, 200, &json, MODELS).await,
         None => {
             let plain = [("content-type".to_string(), "text/plain".to_string())];
             return write_plain(&mut stream, 404, &plain, "fake server: no such route").await;
@@ -617,12 +621,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn models_lists_the_fake_model() {
+    async fn models_lists_the_fake_models() {
         let server = FakeServer::start(vec![Reply::Text("kept".into())]).await;
         for path in ["/models", "/v1/models"] {
             let (status, _, body) = http(&server, "GET", path, "").await;
             assert_eq!(status, 200);
-            assert_eq!(body, r#"{"data":[{"id":"fake"}]}"#);
+            assert_eq!(body, r#"{"data":[{"id":"fake"},{"id":"fake-model"}]}"#);
         }
         assert!(server.requests().is_empty());
         assert_eq!(server.raw_requests().len(), 2);

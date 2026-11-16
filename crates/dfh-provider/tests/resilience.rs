@@ -644,3 +644,163 @@ async fn send_big(model: ModelConfig) -> (Result<Message, ProviderError>, Vec<St
     let outcome = client.send(&body, &CancellationToken::new(), &mut |e| events.push(e)).await;
     (outcome, events)
 }
+
+/// The configured and the served model of an assistant message.
+fn models(message: &Message) -> (&str, Option<&str>) {
+    match message {
+        Message::Assistant { model, served, .. } => (model, served.as_deref()),
+        other => panic!("not an assistant message: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_reply_names_the_model_the_server_reports_beside_the_configured_one() {
+    for api in APIS {
+        let (_, outcome, _) = run(api, 0, vec![Reply::Text("Hello".into())]).await;
+        assert_eq!(models(&outcome.unwrap()), ("m", Some("fake")), "{api:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_reply_of_a_server_that_reports_no_model_has_no_served_model() {
+    for api in APIS {
+        let (_, outcome, _) = run(api, 0, vec![Reply::Sse(complete_frames(api, "Hello"))]).await;
+        assert_eq!(models(&outcome.unwrap()), ("m", None), "{api:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_served_model_is_the_first_one_the_stream_reports() {
+    let mut frames = complete_frames(Api::Openai, "Hello");
+    frames.insert(0, r#"{"model":"","choices":[]}"#.into());
+    frames.insert(1, r#"{"model":"first","choices":[]}"#.into());
+    frames.insert(2, r#"{"model":"second","choices":[]}"#.into());
+    let (_, outcome, _) = run(Api::Openai, 0, vec![Reply::Sse(frames)]).await;
+    assert_eq!(models(&outcome.unwrap()), ("m", Some("first")));
+}
+
+#[test]
+fn the_served_model_of_an_earlier_reply_is_not_part_of_a_request() {
+    let reply = |served: Option<&str>| Message::Assistant {
+        content: vec![text("Hello")],
+        model: "m".into(),
+        served: served.map(Into::into),
+        usage: Default::default(),
+        stop: StopReason::Stop,
+        error: None,
+    };
+    for api in APIS {
+        let model = config(api, "http://127.0.0.1:1");
+        let body = |served| {
+            let mut request = request();
+            request.messages.push(reply(served));
+            dfh_provider::request_body(&model, &request)
+        };
+        assert_eq!(body(Some("served-name")), body(None), "{api:?}");
+        assert!(!body(Some("served-name")).to_string().contains("served"), "{api:?}");
+    }
+}
+
+const KEY: &str = "sk-very-secret-0123456789";
+
+/// Runs `script` against `api` with `key` as the API key and no idle timeout.
+async fn run_with_key(api: Api, key: &str, script: Vec<Reply>) -> Result<Message, ProviderError> {
+    let server = FakeServer::start(script).await;
+    let mut model = config(api, &server.url());
+    model.idle_timeout_s = 0;
+    model.api_key = Some(key.into());
+    send_with(model, &CancellationToken::new()).await.0
+}
+
+#[tokio::test]
+async fn the_api_key_in_an_error_body_is_replaced_before_it_reaches_the_error() {
+    for api in APIS {
+        let outcome = run_with_key(api, KEY, vec![raw(401, &[], &format!("bad key {KEY}, not {KEY}"))]).await;
+        match outcome {
+            Err(ProviderError::Status { code: 401, body }) => assert_eq!(body, "bad key [api key], not [api key]"),
+            other => panic!("{api:?}: {other:?}"),
+        }
+        let overflow = format!("prompt is too long for key {KEY}");
+        match run_with_key(api, KEY, vec![raw(400, &[], &overflow)]).await {
+            Err(ProviderError::Overflow(body)) => assert_eq!(body, "prompt is too long for key [api key]"),
+            other => panic!("{api:?}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_api_key_is_replaced_before_the_body_is_cut_to_its_longest_length() {
+    // The key starts inside the kept part and ends beyond it: cutting first would leave its start.
+    let body = format!("{}{KEY}", "x".repeat(1990));
+    for api in APIS {
+        match run_with_key(api, KEY, vec![raw(401, &[], &body)]).await {
+            Err(ProviderError::Status { body, .. }) => {
+                assert!(body.ends_with("xxx[api key]") && !body.contains("sk-"), "{api:?}: {body}")
+            }
+            other => panic!("{api:?}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_api_key_in_an_error_event_of_the_stream_is_replaced() {
+    let openai = format!(r#"{{"error":{{"message":"key {KEY} is unknown","code":401}}}}"#);
+    let anthropic =
+        format!(r#"{{"type":"error","error":{{"type":"authentication_error","message":"key {KEY} is unknown"}}}}"#);
+    for (api, frame) in [(Api::Openai, openai), (Api::Anthropic, anthropic)] {
+        match run_with_key(api, KEY, vec![Reply::Sse(vec![frame])]).await {
+            Err(ProviderError::Status { code: 401, body }) => {
+                assert!(body.contains("key [api key] is unknown") && !body.contains(KEY), "{api:?}: {body}")
+            }
+            other => panic!("{api:?}: {other:?}"),
+        }
+        let broken = format!("not json {KEY}");
+        match run_with_key(api, KEY, vec![Reply::Sse(vec![broken])]).await {
+            Err(ProviderError::Protocol(text)) => {
+                assert!(text.contains("not json [api key]") && !text.contains(KEY), "{api:?}: {text}")
+            }
+            other => panic!("{api:?}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_empty_or_absent_api_key_replaces_nothing() {
+    for api in APIS {
+        match run_with_key(api, "", vec![raw(401, &[], "no key given")]).await {
+            Err(ProviderError::Status { body, .. }) => assert_eq!(body, "no key given", "{api:?}"),
+            other => panic!("{api:?}: {other:?}"),
+        }
+        let (_, outcome, _) = run(api, 0, vec![raw(401, &[], "no key given")]).await;
+        match outcome {
+            Err(ProviderError::Status { body, .. }) => assert_eq!(body, "no key given", "{api:?}"),
+            other => panic!("{api:?}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_ends_before_any_event_is_retried_as_a_connection_failure() {
+    for api in APIS {
+        let script = vec![Reply::Sse(vec![]), Reply::Text("Hello".into())];
+        let (server, outcome, events) = run(api, 0, script).await;
+        assert_eq!(assistant(&outcome.unwrap()), ([text("Hello")].as_slice(), StopReason::Stop), "{api:?}");
+        assert_eq!(retries(&events), [retry(1, 2000, "connection failed")], "{api:?}");
+        assert_eq!(server.requests().len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_never_sends_an_event_ends_as_a_connect_error_naming_the_url() {
+    for api in APIS {
+        let (server, outcome, events) = run(api, 0, vec![Reply::Sse(vec![]); 3]).await;
+        match outcome {
+            Err(ProviderError::Connect(text)) => {
+                let expected = format!("{}/{}: the server closed the stream before any event", server.url(), path(api));
+                assert_eq!(text, expected, "{api:?}");
+            }
+            other => panic!("{api:?}: {other:?}"),
+        }
+        assert_eq!(retries(&events).len(), 2, "{api:?}");
+    }
+}

@@ -808,6 +808,7 @@ impl Received {
         Message::Assistant {
             content,
             model: model.to_owned(),
+            served: None,
             usage: Usage::default(),
             stop: StopReason::Error,
             error: Some(error),

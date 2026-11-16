@@ -5,10 +5,20 @@ use serde_json::Value;
 pub fn validate(schema: &Value, arguments: Value) -> Result<Value, String> {
     let arguments = match arguments {
         Value::Object(_) => arguments,
-        Value::String(raw) => return Err(format!("The arguments were not valid JSON: {raw}")),
+        Value::String(raw) => return Err(format!("The arguments were not valid JSON: {}", clipped(&raw))),
         _ => return Err("The arguments must be a JSON object.".to_string()),
     };
     check(schema, arguments, "")
+}
+
+/// The raw argument text an error repeats: the model reads the error, and its own text can be megabytes.
+const RAW_SHOWN_MAX: usize = 200;
+
+fn clipped(raw: &str) -> String {
+    match raw.char_indices().nth(RAW_SHOWN_MAX) {
+        Some((end, _)) => format!("{} […]", &raw[..end]),
+        None => raw.to_string(),
+    }
 }
 
 fn check(schema: &Value, value: Value, loc: &str) -> Result<Value, String> {
@@ -254,6 +264,14 @@ mod tests {
     fn arguments_that_are_not_an_object_are_refused() {
         assert_eq!(err(Value::String("garbage".into())), "The arguments were not valid JSON: garbage");
         assert_eq!(err(json!([1])), "The arguments must be a JSON object.");
+    }
+
+    #[test]
+    fn raw_argument_text_repeated_in_an_error_is_clipped_to_200_characters() {
+        let exact = "ä".repeat(200);
+        assert_eq!(err(Value::String(exact.clone())), format!("The arguments were not valid JSON: {exact}"));
+        let long = format!("{exact}tail");
+        assert_eq!(err(Value::String(long)), format!("The arguments were not valid JSON: {exact} […]"));
     }
 
     #[test]

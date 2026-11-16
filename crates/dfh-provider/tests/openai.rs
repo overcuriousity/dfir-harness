@@ -42,7 +42,14 @@ fn request(messages: Vec<Message>, tools: Vec<ToolDef>) -> Request {
 }
 
 fn assistant(content: Vec<Block>) -> Message {
-    Message::Assistant { content, model: "m".into(), usage: Usage::default(), stop: StopReason::ToolUse, error: None }
+    Message::Assistant {
+        content,
+        model: "m".into(),
+        served: None,
+        usage: Usage::default(),
+        stop: StopReason::ToolUse,
+        error: None,
+    }
 }
 
 fn call(id: &str, arguments: Value) -> Block {
@@ -441,10 +448,15 @@ async fn without_a_key_no_authorization_header_is_sent() {
 }
 
 #[tokio::test]
-async fn server_info_is_the_models_answer_or_none() {
+async fn server_info_is_the_models_own_element_of_the_models_answer_or_none() {
     let server = FakeServer::start(vec![]).await;
-    let client = Client::new(&config(&server.url())).unwrap();
-    assert_eq!(client.server_info().await, Some(json!({"data":[{"id":"fake"}]})));
+    for id in ["fake", "fake-model"] {
+        let model = ModelConfig { model: id.into(), ..config(&server.url()) };
+        assert_eq!(Client::new(&model).unwrap().server_info().await, Some(json!({"id": id})));
+    }
+    // A list without the configured model says nothing about it.
+    let unlisted = ModelConfig { model: "unlisted".into(), ..config(&server.url()) };
+    assert_eq!(Client::new(&unlisted).unwrap().server_info().await, None);
     let dead = Client::new(&config("http://127.0.0.1:1")).unwrap();
     assert_eq!(dead.server_info().await, None);
     // An answer that is not 2xx is no answer.
@@ -458,6 +470,38 @@ async fn server_info_is_the_models_answer_or_none() {
         stream.write_all(b"HTTP/1.1 500 Oops\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await.unwrap();
     });
     assert_eq!(Client::new(&config(&url)).unwrap().server_info().await, None);
+}
+
+/// A server that answers its first request with `body` as JSON; its base URL.
+async fn answering(body: &'static str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf).await;
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+        stream.write_all(format!("{head}{body}").as_bytes()).await.unwrap();
+    });
+    url
+}
+
+#[tokio::test]
+async fn server_info_keeps_a_models_answer_without_a_data_array_as_it_is() {
+    for body in [r#"{"object":"list","models":[{"name":"m"}]}"#, r#"{"data":{"id":"m"}}"#, r#"[{"id":"m"}]"#] {
+        let url = answering(body).await;
+        let expected: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(Client::new(&config(&url)).unwrap().server_info().await, Some(expected), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn server_info_keeps_the_whole_element_of_the_configured_model_and_no_other() {
+    let body = r#"{"object":"list","data":[{"id":"other","owned_by":"x"},{"id":"m","meta":{"n_ctx":4096}},{"id":7}]}"#;
+    let url = answering(body).await;
+    let info = Client::new(&config(&url)).unwrap().server_info().await;
+    assert_eq!(info, Some(json!({"id": "m", "meta": {"n_ctx": 4096}})));
 }
 
 #[tokio::test(start_paused = true)]
@@ -518,7 +562,8 @@ async fn the_api_key_is_sent_as_a_bearer_token() {
     let client = Client::new(&model).unwrap();
     let body = client.body(&request(vec![user("hi")], vec![]));
     client.send(&body, &CancellationToken::new(), &mut |_| {}).await.unwrap();
-    assert!(client.server_info().await.is_some());
+    client.server_info().await;
+    assert_eq!(server.raw_requests().len(), 2);
     for request in server.raw_requests() {
         assert_eq!(request.header("authorization"), Some(format!("Bearer {KEY}").as_str()), "{}", request.path);
     }

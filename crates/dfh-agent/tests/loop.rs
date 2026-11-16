@@ -78,6 +78,7 @@ async fn a_prompt_with_a_text_answer_is_one_turn() {
     assert_eq!(messages[0], json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}));
     assert_eq!(messages[1]["content"], json!([{"type": "text", "text": "hello"}]));
     assert_eq!(messages[1]["model"], "fake-model");
+    assert_eq!(messages[1]["served"], "fake");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -379,7 +380,7 @@ async fn the_session_entry_records_the_facts_of_the_spec() {
         json!({
             "name": "local", "api": "openai", "base_url": rig.server.url(), "model": "fake-model",
             "max_tokens": 1024, "sampling": {}, "images": false, "context_window": 65536,
-            "file_sha256": null, "verified": false, "server": {"data": [{"id": "fake"}]},
+            "file_sha256": null, "verified": false, "server": {"id": "fake-model"},
         })
     );
     let prompt = data["system_prompt"].as_str().unwrap();

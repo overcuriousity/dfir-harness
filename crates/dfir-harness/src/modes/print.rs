@@ -87,6 +87,7 @@ mod tests {
         let message = Message::Assistant {
             content,
             model: "m".into(),
+            served: None,
             usage: Usage::default(),
             stop,
             error: error.map(Into::into),
