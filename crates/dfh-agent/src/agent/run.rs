@@ -1,7 +1,8 @@
 //! The run loop: turns, the reply of each, and the tool calls of a reply.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dfh_provider::{
     Block, Message, ProviderError, StopReason, StreamEvent, Usage, body_bytes, is_thinking_binding_error, request_body,
@@ -21,6 +22,9 @@ use crate::error::{AgentError, Result};
 use crate::events::{DeltaKind, Event, RunOutcome};
 use crate::runner::{ToolCall, ToolOutcome};
 use crate::tools::{parse_tool_call, tool_list};
+
+const OUTPUT_EVENT_BYTES: usize = 8 * 1024;
+const OUTPUT_EVENT_EVERY: Duration = Duration::from_millis(50);
 
 const CUT_OFF: &str = "The reply was cut off at the output limit before this call was complete. Issue it again.";
 
@@ -253,19 +257,28 @@ impl Core {
     }
 
     /// Runs a call; its `ToolStart` comes from the runner's call hook once the `tool_call` entry is written, which
-    /// is also when the call has its id (output only flows after that).
+    /// is also when the call has its id (output only flows after that). Output is shown in events of at most
+    /// `OUTPUT_EVENT_BYTES`, a smaller rest every `OUTPUT_EVENT_EVERY`: the event channel has no bound of its own.
     async fn execute(&self, call: &Call<'_>, parsed: ToolCall, cancel: &CancellationToken) -> Result<()> {
-        let mut decoder = Utf8Stream::default();
+        let output = Mutex::new(OutputBuffer::default());
+        let show = |text: String| self.emit(Event::ToolOutput { call: lock(&self.current_call).clone(), text });
         let outcome = {
-            let mut on_output = |bytes: &[u8]| {
-                let text = decoder.push(bytes);
-                if !text.is_empty() {
-                    self.emit(Event::ToolOutput { call: lock(&self.current_call).clone(), text });
+            let mut on_output = |bytes: &[u8]| lock(&output).push(bytes).into_iter().for_each(show);
+            let run = self.runner.run(parsed, Some(call.id.to_owned()), cancel, &mut on_output);
+            tokio::pin!(run);
+            let mut tick = tokio::time::interval(OUTPUT_EVENT_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    outcome = &mut run => break outcome?,
+                    _ = tick.tick() => {
+                        let waiting = lock(&output).take();
+                        waiting.into_iter().for_each(show);
+                    }
                 }
-            };
-            self.runner.run(parsed, Some(call.id.to_owned()), cancel, &mut on_output).await?
+            }
         };
-        let rest = decoder.finish();
+        let rest = lock(&output).finish();
         if !rest.is_empty() {
             self.emit(Event::ToolOutput { call: outcome.call.clone(), text: rest });
         }
@@ -334,6 +347,37 @@ impl Received {
     }
 }
 
+/// The output of a call that no event has shown yet.
+#[derive(Default)]
+struct OutputBuffer {
+    decoder: Utf8Stream,
+    text: String,
+}
+
+impl OutputBuffer {
+    /// Adds `bytes` and returns every full piece, each cut between two characters.
+    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.text.push_str(&self.decoder.push(bytes));
+        let mut full = Vec::new();
+        while self.text.len() >= OUTPUT_EVENT_BYTES {
+            let rest = self.text.split_off(self.text.floor_char_boundary(OUTPUT_EVENT_BYTES));
+            full.push(std::mem::replace(&mut self.text, rest));
+        }
+        full
+    }
+
+    fn take(&mut self) -> Option<String> {
+        (!self.text.is_empty()).then(|| std::mem::take(&mut self.text))
+    }
+
+    /// What is left at the end of the output, an incomplete character included.
+    fn finish(&mut self) -> String {
+        let mut text = std::mem::take(&mut self.text);
+        text.push_str(&self.decoder.finish());
+        text
+    }
+}
+
 /// Turns output chunks into text without splitting a character that straddles two chunks.
 #[derive(Default)]
 struct Utf8Stream {
@@ -389,6 +433,22 @@ mod tests {
         shown.push_str(&stream.finish());
         assert_eq!(shown, "aé€😀");
         assert_eq!(stream.push(b"\xff ok"), "\u{fffd} ok");
+    }
+
+    #[test]
+    fn buffered_output_comes_out_in_full_pieces_and_a_rest_with_nothing_lost() {
+        let mut buffer = OutputBuffer::default();
+        let text = "€".repeat(OUTPUT_EVENT_BYTES);
+        let (head, tail) = text.as_bytes().split_at(OUTPUT_EVENT_BYTES + 1);
+        assert_eq!(buffer.push(b"ab"), Vec::<String>::new());
+        let mut pieces = buffer.push(head);
+        pieces.extend(buffer.push(tail));
+        assert!(pieces.iter().all(|piece| piece.len() > OUTPUT_EVENT_BYTES - 4 && piece.len() <= OUTPUT_EVENT_BYTES));
+        pieces.extend(buffer.take());
+        assert_eq!(buffer.take(), None);
+        assert_eq!(buffer.push(b"z\xe2\x82"), Vec::<String>::new());
+        pieces.push(buffer.finish());
+        assert_eq!(pieces.concat(), format!("ab{text}z\u{fffd}"));
     }
 
     #[test]

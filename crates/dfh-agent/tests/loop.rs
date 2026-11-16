@@ -718,3 +718,47 @@ async fn a_start_that_fails_after_the_session_exists_closes_and_seals_it() {
     assert_eq!(names.len(), 1, "{names:?}");
     assert_eq!(common::seal_reason(&sessions[0], &names[0]), "close");
 }
+
+fn tool_output(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolOutput { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_prints_many_small_pieces_gives_few_output_events() {
+    let program = "import sys, time\nfor i in range(400):\n    sys.stdout.write('é%d\\n' % i)\n    \
+                   sys.stdout.flush()\n    time.sleep(0.001)\n";
+    let arguments = json!({"argv": ["python3", "-c", program]}).to_string();
+    let mut rig = Rig::with(vec![calls(&[("exec", &arguments)]), text("ok")], |config, _| {
+        fs::create_dir_all(config.runner.allow_file.parent().unwrap()).unwrap();
+        fs::write(&config.runner.allow_file, "[always]\nprograms = [\"python3\"]\n").unwrap();
+    })
+    .await;
+    let started = std::time::Instant::now();
+    let events = rig.run("go").await;
+    let periods = usize::try_from(started.elapsed().as_millis() / 50).unwrap();
+    let output = tool_output(&events);
+    let expected: String = (0..400).map(|i| format!("é{i}\n")).collect();
+    assert_eq!(output.concat(), expected);
+    assert!(output.len() <= periods + 2, "{} events in {periods} periods of 50 ms", output.len());
+    let last_output = events.iter().rposition(|event| matches!(event, Event::ToolOutput { .. })).unwrap();
+    let end = events.iter().position(|event| matches!(event, Event::ToolEnd { .. })).unwrap();
+    assert!(last_output < end);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_output_arrives_whole_in_events_of_bounded_size() {
+    let mut rig = Rig::new(vec![calls(&[("exec", r#"{"argv":["cat","big.txt"]}"#)]), text("ok")]).await;
+    let content: String = (0..150_000).map(|i| format!("€{i} ")).collect();
+    fs::write(rig.work.join("big.txt"), &content).unwrap();
+    let events = rig.run("go").await;
+    let output = tool_output(&events);
+    assert_eq!(output.concat(), content);
+    let largest = output.iter().map(String::len).max().unwrap();
+    assert!(largest <= 8 * 1024 + 3, "an event of {largest} bytes");
+}
