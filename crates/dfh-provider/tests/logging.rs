@@ -40,6 +40,9 @@ async fn the_api_key_is_never_logged() {
         let server = FakeServer::start(vec![
             Reply::Text("a".into()),
             Reply::Raw { status: 401, headers: vec![], body: "no".into() },
+            // Retried at once, which logs the error with its body.
+            Reply::Raw { status: 503, headers: vec![("retry-after".into(), "0".into())], body: format!("busy {KEY}") },
+            Reply::Text("b".into()),
         ])
         .await;
         let model = ModelConfig {
@@ -64,6 +67,7 @@ async fn the_api_key_is_never_logged() {
         let body = client.body(&request);
         client.send(&body, &CancellationToken::new(), &mut |_| {}).await.unwrap();
         assert!(client.send(&body, &CancellationToken::new(), &mut |_| {}).await.is_err());
+        client.send(&body, &CancellationToken::new(), &mut |_| {}).await.unwrap();
         assert!(client.server_info().await.is_some());
         let sent = server.raw_requests();
         assert!(
@@ -75,8 +79,9 @@ async fn the_api_key_is_never_logged() {
     let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert_eq!(
         logged.matches("model request answered").count(),
-        4,
+        8,
         "something was logged for both formats: {logged:?}"
     );
+    assert_eq!(logged.matches("busy [api key]").count(), 2, "the retried error was logged: {logged:?}");
     assert!(!logged.contains(KEY), "the key is in the log");
 }

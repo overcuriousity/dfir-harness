@@ -644,3 +644,81 @@ async fn send_big(model: ModelConfig) -> (Result<Message, ProviderError>, Vec<St
     let outcome = client.send(&body, &CancellationToken::new(), &mut |e| events.push(e)).await;
     (outcome, events)
 }
+
+const KEY: &str = "sk-very-secret-0123456789";
+
+/// Runs `script` against `api` with `key` as the API key and no idle timeout.
+async fn run_with_key(api: Api, key: &str, script: Vec<Reply>) -> Result<Message, ProviderError> {
+    let server = FakeServer::start(script).await;
+    let mut model = config(api, &server.url());
+    model.idle_timeout_s = 0;
+    model.api_key = Some(key.into());
+    send_with(model, &CancellationToken::new()).await.0
+}
+
+#[tokio::test]
+async fn the_api_key_in_an_error_body_is_replaced_before_it_reaches_the_error() {
+    for api in APIS {
+        let outcome = run_with_key(api, KEY, vec![raw(401, &[], &format!("bad key {KEY}, not {KEY}"))]).await;
+        match outcome {
+            Err(ProviderError::Status { code: 401, body }) => assert_eq!(body, "bad key [api key], not [api key]"),
+            other => panic!("{api:?}: {other:?}"),
+        }
+        let overflow = format!("prompt is too long for key {KEY}");
+        match run_with_key(api, KEY, vec![raw(400, &[], &overflow)]).await {
+            Err(ProviderError::Overflow(body)) => assert_eq!(body, "prompt is too long for key [api key]"),
+            other => panic!("{api:?}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_api_key_is_replaced_before_the_body_is_cut_to_its_longest_length() {
+    // The key starts inside the kept part and ends beyond it: cutting first would leave its start.
+    let body = format!("{}{KEY}", "x".repeat(1990));
+    for api in APIS {
+        match run_with_key(api, KEY, vec![raw(401, &[], &body)]).await {
+            Err(ProviderError::Status { body, .. }) => {
+                assert!(body.ends_with("xxx[api key]") && !body.contains("sk-"), "{api:?}: {body}")
+            }
+            other => panic!("{api:?}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_api_key_in_an_error_event_of_the_stream_is_replaced() {
+    let openai = format!(r#"{{"error":{{"message":"key {KEY} is unknown","code":401}}}}"#);
+    let anthropic =
+        format!(r#"{{"type":"error","error":{{"type":"authentication_error","message":"key {KEY} is unknown"}}}}"#);
+    for (api, frame) in [(Api::Openai, openai), (Api::Anthropic, anthropic)] {
+        match run_with_key(api, KEY, vec![Reply::Sse(vec![frame])]).await {
+            Err(ProviderError::Status { code: 401, body }) => {
+                assert!(body.contains("key [api key] is unknown") && !body.contains(KEY), "{api:?}: {body}")
+            }
+            other => panic!("{api:?}: {other:?}"),
+        }
+        let broken = format!("not json {KEY}");
+        match run_with_key(api, KEY, vec![Reply::Sse(vec![broken])]).await {
+            Err(ProviderError::Protocol(text)) => {
+                assert!(text.contains("not json [api key]") && !text.contains(KEY), "{api:?}: {text}")
+            }
+            other => panic!("{api:?}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_empty_or_absent_api_key_replaces_nothing() {
+    for api in APIS {
+        match run_with_key(api, "", vec![raw(401, &[], "no key given")]).await {
+            Err(ProviderError::Status { body, .. }) => assert_eq!(body, "no key given", "{api:?}"),
+            other => panic!("{api:?}: {other:?}"),
+        }
+        let (_, outcome, _) = run(api, 0, vec![raw(401, &[], "no key given")]).await;
+        match outcome {
+            Err(ProviderError::Status { body, .. }) => assert_eq!(body, "no key given", "{api:?}"),
+            other => panic!("{api:?}: {other:?}"),
+        }
+    }
+}

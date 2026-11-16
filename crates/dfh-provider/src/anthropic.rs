@@ -4,7 +4,8 @@ use serde_json::{Map, Value, json};
 
 use crate::client::Ended;
 use crate::error::{ProviderError, Result};
-use crate::openai::{ERROR_TEXT_MAX, clip};
+use crate::openai::{ERROR_TEXT_MAX, EVENT_TEXT_MAX};
+use crate::redact::server_text;
 use crate::sse::SseEvent;
 use crate::toolcall::repair_json;
 use crate::types::{
@@ -147,6 +148,7 @@ enum Part {
 /// The reply as it builds up from the events.
 pub(crate) struct Stream {
     model: String,
+    key: Option<String>,
     parts: Vec<Part>,
     /// The stream's block index of each entry of `parts`.
     indexes: Vec<u64>,
@@ -160,6 +162,7 @@ impl Stream {
     pub fn new(model: &ModelConfig) -> Stream {
         Stream {
             model: model.model.clone(),
+            key: model.api_key.clone(),
             parts: Vec::new(),
             indexes: Vec::new(),
             stop: None,
@@ -173,7 +176,8 @@ impl Stream {
     pub fn push(&mut self, event: &SseEvent, on_event: &mut (dyn FnMut(StreamEvent) + Send)) -> Result<bool> {
         let data = event.data.trim();
         let Ok(value) = serde_json::from_str::<Value>(data) else {
-            return Err(ProviderError::Protocol(format!("a stream event is not JSON: {}", clip(data, 200))));
+            let shown = server_text(data, self.key.as_deref(), EVENT_TEXT_MAX);
+            return Err(ProviderError::Protocol(format!("a stream event is not JSON: {shown}")));
         };
         match value["type"].as_str().unwrap_or("") {
             "message_start" => {
@@ -215,7 +219,7 @@ impl Stream {
                 let error = &value["error"];
                 return Err(ProviderError::Status {
                     code: error_code(error["type"].as_str().unwrap_or("")),
-                    body: clip(&error.to_string(), ERROR_TEXT_MAX),
+                    body: server_text(&error.to_string(), self.key.as_deref(), ERROR_TEXT_MAX),
                 });
             }
             // `ping` and event types this client does not know are ignored.

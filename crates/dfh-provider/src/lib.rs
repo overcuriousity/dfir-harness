@@ -5,6 +5,7 @@ mod client;
 mod error;
 mod openai;
 mod overflow;
+mod redact;
 mod retry;
 mod sse;
 mod toolcall;

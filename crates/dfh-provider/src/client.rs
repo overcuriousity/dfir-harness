@@ -7,6 +7,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProviderError, Result};
+use crate::redact::server_text;
 use crate::retry::{self, Cause, Failure};
 use crate::sse::{SseEvent, SseParser};
 use crate::types::{Api, Message, ModelConfig, Request, StreamEvent, without_userinfo};
@@ -259,7 +260,8 @@ impl Client {
             Ok(Ok(text)) => text,
             _ => String::new(),
         };
-        let error = ProviderError::Status { code: status.as_u16(), body: openai::clip(&body, openai::ERROR_TEXT_MAX) };
+        let body = server_text(&body, self.model.api_key.as_deref(), openai::ERROR_TEXT_MAX);
+        let error = ProviderError::Status { code: status.as_u16(), body };
         Err(Failure { retry_after, ..Failure::from(error) })
     }
 

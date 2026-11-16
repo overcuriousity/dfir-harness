@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 use crate::client::Ended;
 use crate::error::{ProviderError, Result};
 use crate::overflow::is_overflow;
+use crate::redact::server_text;
 use crate::sse::SseEvent;
 use crate::toolcall::{repair_json, text_tool_calls};
 use crate::types::{
@@ -13,6 +14,8 @@ use crate::types::{
 
 /// The longest stretch of server text kept in an error.
 pub(crate) const ERROR_TEXT_MAX: usize = 2000;
+/// The longest stretch of a stream event that is not JSON kept in an error.
+pub(crate) const EVENT_TEXT_MAX: usize = 200;
 
 /// The request body. `sampling` is merged into the top level after `max_tokens` and `stream_options`
 /// (so it can override them) and before `messages`, `model`, `stream` and `tools` (so it cannot).
@@ -153,6 +156,7 @@ struct CallFragments {
 /// The reply as it builds up from the chunks.
 pub(crate) struct Stream {
     model: String,
+    key: Option<String>,
     parts: Vec<Part>,
     calls: Vec<CallFragments>,
     finish: Option<String>,
@@ -164,6 +168,7 @@ impl Stream {
     pub fn new(model: &ModelConfig) -> Stream {
         Stream {
             model: model.model.clone(),
+            key: model.api_key.clone(),
             parts: Vec::new(),
             calls: Vec::new(),
             finish: None,
@@ -184,14 +189,15 @@ impl Stream {
             return Ok(true);
         }
         let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-            return Err(ProviderError::Protocol(format!("a stream event is not JSON: {}", clip(data, 200))));
+            let shown = server_text(data, self.key.as_deref(), EVENT_TEXT_MAX);
+            return Err(ProviderError::Protocol(format!("a stream event is not JSON: {shown}")));
         };
         if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
             let text = error.to_string();
             let code = error["code"].as_u64().or(error["status"].as_u64()).and_then(|c| u16::try_from(c).ok());
             return Err(ProviderError::Status {
                 code: code.unwrap_or_else(|| stream_error_code(&text)),
-                body: clip(&text, ERROR_TEXT_MAX),
+                body: server_text(&text, self.key.as_deref(), ERROR_TEXT_MAX),
             });
         }
         if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
@@ -379,9 +385,4 @@ fn read_usage(usage: &Value) -> Usage {
         cache_write: 0,
         reported: true,
     }
-}
-
-/// At most `max` characters of `text`.
-pub(crate) fn clip(text: &str, max: usize) -> String {
-    text.chars().take(max).collect()
 }
