@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -152,6 +152,42 @@ fn run_tool_denies_what_would_ask_when_there_is_no_terminal() {
     assert_eq!(ran.code, 1, "{}\n{}", ran.stdout, ran.stderr);
     assert!(ran.stdout.starts_with("[t1 denied]"), "{}", ran.stdout);
     assert_eq!(ran.entry("tool_call")["data"]["policy"]["by"], "no_approver");
+}
+
+#[test]
+fn on_a_terminal_a_line_typed_before_the_question_appeared_does_not_answer_it() {
+    // script(1) gives the harness a real controlling terminal and types what arrives on its own stdin.
+    let Some(script) = ["/usr/bin/script", "/bin/script"].into_iter().find(|path| Path::new(path).exists()) else {
+        eprintln!("SKIPPED: script(1), to run the harness on a terminal");
+        return;
+    };
+    let env = Env::new();
+    let call = env.data.path().join("call.json");
+    std::fs::write(&call, r#"{"tool":"exec","argv":["sh","-c","echo ran"]}"#).unwrap();
+    let mut command = Command::new(script);
+    command
+        .args(["-qec", &format!("'{BIN}' run-tool < '{}'", call.display()), "/dev/null"])
+        .current_dir(env.work.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("XDG_DATA_HOME", env.data.path())
+        .env("XDG_CONFIG_HOME", &env.config);
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut typed = child.stdin.take().unwrap();
+    typed.write_all(b"o\n").unwrap();
+    let mut screen = child.stdout.take().unwrap();
+    let mut shown = Vec::new();
+    let mut byte = [0u8; 1];
+    while !shown.ends_with(b"[n]o: ") {
+        assert_eq!(screen.read(&mut byte).unwrap(), 1, "no question: {}", String::from_utf8_lossy(&shown));
+        shown.push(byte[0]);
+    }
+    typed.write_all(b"n later\n").unwrap();
+    screen.read_to_end(&mut shown).unwrap();
+    let shown = String::from_utf8_lossy(&shown);
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{shown}");
+    assert!(shown.contains("Run sh -c 'echo ran'? ") && shown.contains("[t1 denied]"), "{shown}");
+    assert!(shown.contains("Denied by the user: later") && !shown.contains("exit=0"), "{shown}");
 }
 
 #[test]
