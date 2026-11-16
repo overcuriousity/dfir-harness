@@ -360,9 +360,41 @@ Expected: the five files in `dist/out`, and an install from them that passes `sc
 - [ ] **Step 4: Report.** Results table filled in, committed with `git add -f`; a summary for the user: what is
   proven by tests, what by hand, what is open.
 
+Results of 2026-11-16 (stage-6 session, branch `ccr-edf03a5a-5ec262`). Locally: 1017 tests passed, clippy `-D
+warnings` on x86_64 and aarch64 (`--all-targets`), fmt, `cargo deny check`, shellcheck; the five scripts green.
+
 | Spec section | Shown by | Gap |
 |---|---|---|
-| | | |
+| 1 Purpose, goals | the sections below; `scripts/smoke.sh` on both musl binaries; install from a bundle in `test-install.sh` | none |
+| 2 Threat model | `dfh-sandbox/tests/{view,restrictions,network}.rs`, `dfh-agent/tests/{runner,proxy}.rs`, `dfh-session/tests/verify.rs` | the "operator alters before sealing" row is out of scope by design |
+| 3 Architecture | crate layout; worker per call in `dfh-sandbox/tests/proof.rs` | none |
+| 4 Configuration | `dfir-harness/src/config.rs` unit tests, `tests/cli.rs`; `test-docs.sh` loads every documented TOML block | none |
+| 5 Sandbox | `dfh-sandbox/tests/*` (levels, view, restrictions, network, cgroup); CI `sandbox` job with and without user namespaces and with a delegated cgroup; busybox container by hand (degraded, call result printed) | Landlock TCP port rule (6.7+) and a kernel without Landlock not run here |
+| 6 Policy | `dfh-agent` policy table tests, `allow.toml` round trips, `tests/runner.rs` | open question (e): R28 built-ins with `network=true` run unasked |
+| 7 Tools | `dfh-sandbox/tests/builtin.rs`, `dfh-agent/tests/loop.rs` | none |
+| 8 Session log | `dfh-session/tests/{log,verify,seal,export,gpg}.rs`, `verify.py` against the same tamper cases; `smoke.sh` verifies a fresh session | open questions (o) and `MANIFEST.sha256.asc` removal only WARN |
+| 9 Provider | `dfh-provider/tests/{openai,anthropic,resilience,logging}.rs` against the fake server; TLS with a private CA in the system store checked by hand with the musl binary | **no real model server met** (none reachable here) |
+| 10 Loop and context | `dfh-agent/tests/{loop,queues,abort,compaction,rebuild,golden,tree,resume}.rs` | none |
+| 11 Modes | `dfir-harness/tests/{modes,rpc,resume,tui}.rs`, `tui/run.rs` loop tests (switch beside the loop, give-up, quit while opening), snapshots | **hand checks of stage 5 task 9 in a real terminal not done** |
+| 12 Release | `smoke.sh`, `test-bundle.sh` (with the offline build), `test-install.sh`, `test-docs.sh`, `check-release.sh`; CI `build-musl` and `bundle`; rehearsal below | tag not pushed (needs the user) |
+| 13 Testing | the files above; TUI snapshots with `insta` | none |
+| 14 Stages | stages 1–6 done | none |
+| 15 Open risks | stage-2 proofs; musl aarch64 builds and runs under qemu (`--version`, `verify`) | run-tool under qemu not possible (user-mode emulation has no namespaces) |
+| 16 Deferred | not built | as planned |
+| 17 Differences from pi | `exec` argv only, approvals, context file only from the config dir (`tests/modes.rs`), sequential calls, clean env (`restrictions.rs`), no own network connection (by hand: one TCP connection, to the model endpoint; no listening socket) | none |
+
+Rehearsal (task 6, step 4): `check-release.sh 2026.11.0` green; `bundle.sh dfir-harness 2026.11.0 dist` from the local
+musl builds wrote the five files; `test-install.sh` against them green; `smoke.sh` on the installed binary green.
+
+Manifest checklist (99), the items that apply to a command-line tool: 4 status is symbol + colour (stage 5 tests);
+5 and 6 by reading; 8 no new outbound connection (checked by hand above); 11 green; 12 CHANGELOG has 2026.11.0 and
+the bundle builds. Items 1–3, 7, 9 and 10 are web items. `oc-check`, the nginx template and the systemd unit do not
+apply (spec 12).
+
+Hand checks still open, for a person on their own machine: stage 2's manual list; stage 5 task 9; a real local model
+through a ten-turn session, `/seal`, `export` and `verify.py` on a second machine; a hardware token; the network
+unplugged. The pinentry rule (no terminal pinentry in the interface without a display) is tested with a scripted
+pinentry, not with a real token.
 
 ---
 
