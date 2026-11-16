@@ -15,7 +15,7 @@ use dfh_sandbox::{
     Applied, BuiltinResult, CallKind, FsView, LevelRequest, Limits, NetworkRoute, TextEdit, ToolRequest, WorkerReport,
     WorkerRequest, probe_command, resolve_program, worker_command,
 };
-use dfh_session::{BlobWriter, EntryType, Session};
+use dfh_session::{BlobWriter, Entry, EntryType, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -199,9 +199,9 @@ impl ToolRunner {
         let mut config = config;
         config.workdir = real(&config.workdir, "working directory")?;
         config.ro_paths = config.ro_paths.iter().map(|path| real(path, "read-only path")).collect::<Result<_>>()?;
-        let (session_dir, blobs) = {
+        let (session_dir, blobs, ids) = {
             let session = lock(&session);
-            (session.dir().to_path_buf(), session.blobs_dir())
+            (session.dir().to_path_buf(), session.blobs_dir(), Ids::after(session.entries()))
         };
         let outputs = real(&blobs, "stored outputs directory")?;
         let tools = planned(&config.sandbox.tools_dir);
@@ -235,7 +235,6 @@ impl ToolRunner {
         };
         let runtime_dir = runtime_dir(&view);
         let guarded = guarded(&view, &allow_file);
-        let ids = Ids { session: session.clone(), issued: Arc::new(Mutex::new(Issued::default())) };
         Ok(ToolRunner {
             config,
             view,
@@ -317,7 +316,7 @@ impl ToolRunner {
         cancel: &CancellationToken,
         on_output: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<ToolOutcome> {
-        let id = self.ids.next(EntryType::ToolCall, "t");
+        let id = self.ids.call();
         let mut entry = ToolCallEntry {
             call: id.clone(),
             tool: call.name().into(),
@@ -453,7 +452,7 @@ impl ToolRunner {
         message: String,
     ) -> Result<ToolOutcome> {
         let entry = ToolCallEntry {
-            call: self.ids.next(EntryType::ToolCall, "t"),
+            call: self.ids.call(),
             tool: tool.into(),
             arguments,
             provider_id,
@@ -616,7 +615,7 @@ impl ToolRunner {
             return Ok(Err(("invalid", "Only a program can be asked about.".into())));
         };
         let question = Question {
-            id: self.ids.next(EntryType::Approval, "a"),
+            id: self.ids.approval(),
             kind: QuestionKind::Exec,
             call: id.to_string(),
             subject: asked.subject.clone(),
@@ -862,7 +861,7 @@ impl ToolRunner {
             resolver: system_resolver(),
             classify: is_private,
             question_timeout: QUESTION_TIMEOUT,
-            question_id: Arc::new(move || ids.next(EntryType::Approval, "a")),
+            question_id: Arc::new(move || ids.approval()),
         };
         let proxy = Proxy::start(config).map_err(|error| error.to_string())?;
         Ok((NetworkRoute { proxy_socket: socket, port }, proxy, dir))
@@ -1474,13 +1473,11 @@ fn planned(path: &Path) -> PathBuf {
     }
 }
 
-/// The `t<N>` and `a<N>` counters (D10): the next number after both the session's entries of that type and the
-/// ids already handed out, so that ids continue across resumes and a pending question keeps its own.
+/// The `t<N>` and `a<N>` counters (D10), read from the session once: the runner is the only writer of the entries
+/// that name them, so ids continue across resumes without the session lock. A call id that only an `approval`
+/// names counts as used: a harness killed between an answer and its `tool_call` entry had handed it out.
 #[derive(Clone)]
-struct Ids {
-    session: SharedSession,
-    issued: Arc<Mutex<Issued>>,
-}
+struct Ids(Arc<Mutex<Issued>>);
 
 #[derive(Default)]
 struct Issued {
@@ -1489,12 +1486,42 @@ struct Issued {
 }
 
 impl Ids {
-    fn next(&self, ty: EntryType, prefix: &str) -> String {
-        let logged = lock(&self.session).entries().iter().filter(|entry| entry.ty == ty).count() as u64;
-        let mut issued = lock(&self.issued);
-        let counter = if ty == EntryType::ToolCall { &mut issued.calls } else { &mut issued.approvals };
-        *counter = (*counter).max(logged) + 1;
-        format!("{prefix}{counter}")
+    fn after(entries: &[Entry]) -> Ids {
+        let number = |id: &Value, prefix: char| {
+            id.as_str().and_then(|id| id.strip_prefix(prefix)).and_then(|number| number.parse::<u64>().ok())
+        };
+        let mut issued = Issued::default();
+        let (mut calls, mut approvals) = (0, 0);
+        for entry in entries {
+            match entry.ty {
+                EntryType::ToolCall => {
+                    calls += 1;
+                    issued.calls = issued.calls.max(number(&entry.data["call"], 't').unwrap_or(0));
+                }
+                EntryType::Approval => {
+                    approvals += 1;
+                    issued.calls = issued.calls.max(number(&entry.data["call"], 't').unwrap_or(0));
+                    issued.approvals = issued.approvals.max(number(&entry.data["id"], 'a').unwrap_or(0));
+                }
+                _ => {}
+            }
+        }
+        // An entry whose id does not read as a number still counts as one.
+        issued.calls = issued.calls.max(calls);
+        issued.approvals = issued.approvals.max(approvals);
+        Ids(Arc::new(Mutex::new(issued)))
+    }
+
+    fn call(&self) -> String {
+        let mut issued = lock(&self.0);
+        issued.calls += 1;
+        format!("t{}", issued.calls)
+    }
+
+    fn approval(&self) -> String {
+        let mut issued = lock(&self.0);
+        issued.approvals += 1;
+        format!("a{}", issued.approvals)
     }
 }
 

@@ -234,6 +234,32 @@ async fn call_and_approval_ids_continue_across_a_resume() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_call_id_that_an_approval_already_names_is_not_given_to_another_call() {
+    let layout = layout();
+    let approver = Answering::new(Answer::Once);
+    // A harness that was killed between the answer to a question and the `tool_call` entry of its call.
+    let dir = {
+        let session = session_in(&layout.base.join("sessions"), &layout.work);
+        let mut session = session.lock().unwrap();
+        let approval = json!({"id": "a1", "kind": "exec", "call": "t1", "subject": "python3",
+                              "detail": {"argv": ["python3", "-c", "pass"]}, "answer": "once", "note": null});
+        session.append(EntryType::Approval, approval).unwrap();
+        session.dir().to_path_buf()
+    };
+    for expected in ["t2", "t3"] {
+        let session: SharedSession = Arc::new(Mutex::new(Session::attach(&dir, json!({"resumed": true})).unwrap()));
+        let runner = ToolRunner::new(config(&layout), session.clone(), approver.clone()).await.unwrap();
+        let mut sink = |_: &[u8]| {};
+        let outcome =
+            runner.run(exec(&["python3", "-c", "pass"]), None, &CancellationToken::new(), &mut sink).await.unwrap();
+        assert_eq!(outcome.call, expected);
+    }
+    let asked: Vec<(String, String)> =
+        approver.questions.lock().unwrap().iter().map(|q| (q.id.clone(), q.call.clone())).collect();
+    assert_eq!(asked, [("a2".to_string(), "t2".to_string()), ("a3".to_string(), "t3".to_string())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_unlisted_program_asks_and_allow_once_runs_it() {
     let approver = Answering::new(Answer::Once);
     let case = case(approver.clone()).await;
