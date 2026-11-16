@@ -43,6 +43,10 @@ pub enum AgentError {
     Task(tokio::task::JoinError),
     #[error("The agent has stopped, so it takes no more commands.")]
     Stopped,
+    #[error("Wait for the run to finish or abort it first.")]
+    Busy,
+    #[error("No entry of this session has the id `{0}`.")]
+    UnknownEntry(String),
     #[error("This is not available yet; it comes with {0}.")]
     NotYet(&'static str),
 }

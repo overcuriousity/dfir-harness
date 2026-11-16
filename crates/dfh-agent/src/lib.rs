@@ -16,9 +16,10 @@ mod proxy;
 mod rebuild;
 mod runner;
 mod tools;
+mod tree;
 mod truncate;
 
-pub use agent::{Agent, AgentConfig, AgentHandle, SessionSource, State, TreeNode};
+pub use agent::{Agent, AgentConfig, AgentHandle, SessionSource, State};
 pub use allow::{AllowFile, Rule, Scope};
 pub use approval::{Answer, Approver, DenyAll, Question, QuestionKind};
 pub use context::{BuildOptions, CONTEXT_BUILDER_VERSION, build_request, context_tokens};
@@ -35,6 +36,7 @@ pub use runner::{
     ToolOutcome, ToolRunner,
 };
 pub use tools::{parse_tool_call, tool_defs};
+pub use tree::TreeNode;
 
 /// Crate-private proxy and approval items, for this crate's own integration tests.
 #[cfg(feature = "testkit")]

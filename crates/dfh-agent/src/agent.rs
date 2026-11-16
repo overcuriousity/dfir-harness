@@ -30,6 +30,7 @@ use crate::prompt::{PromptEnv, system_prompt};
 use crate::proxy::BoxFuture;
 use crate::runner::{CallLogged, RunnerConfig, SharedSession, ToolCall, ToolOutcome, ToolRunner};
 use crate::tools::{parse_tool_call, tool_list};
+use crate::tree::{LabelEntry, TreeNode, tree};
 
 const LATER: &str = "stage 4";
 const CUT_OFF: &str = "The reply was cut off at the output limit before this call was complete. Issue it again.";
@@ -81,16 +82,6 @@ pub struct State {
     pub tree_size: u64,
     /// Whether the newest seal is signed; `None` before the first.
     pub seal_signed: Option<bool>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct TreeNode {
-    pub id: String,
-    pub parent: Option<String>,
-    pub ty: EntryType,
-    pub summary: String,
-    pub label: Option<String>,
-    pub on_branch: bool,
 }
 
 pub struct Agent;
@@ -246,6 +237,9 @@ enum Command {
     State(oneshot::Sender<State>),
     Messages(oneshot::Sender<Vec<(String, Message)>>),
     Seal(oneshot::Sender<Result<Option<SealOutcome>>>),
+    Tree(oneshot::Sender<Vec<TreeNode>>),
+    Branch { entry: String, reply: oneshot::Sender<Result<()>> },
+    Label { entry: String, label: Option<String>, reply: oneshot::Sender<Result<()>> },
     Shutdown(oneshot::Sender<Result<()>>),
 }
 
@@ -294,16 +288,20 @@ impl AgentHandle {
         Err(AgentError::NotYet(LATER))
     }
 
+    /// Every entry of the session, in log order.
     pub async fn tree(&self) -> Result<Vec<TreeNode>> {
-        Err(AgentError::NotYet(LATER))
+        self.request(Command::Tree).await
     }
 
-    pub async fn branch(&self, _entry_id: String) -> Result<()> {
-        Err(AgentError::NotYet(LATER))
+    /// Moves the leaf to `entry_id`: the next prompt continues from there. Nothing is written; the entries of the
+    /// branch left behind stay in the log. Refused while a run is in progress.
+    pub async fn branch(&self, entry_id: String) -> Result<()> {
+        self.request(|reply| Command::Branch { entry: entry_id, reply }).await?
     }
 
-    pub async fn label(&self, _entry_id: String, _label: Option<String>) -> Result<()> {
-        Err(AgentError::NotYet(LATER))
+    /// Appends a `label` entry for `entry_id`; `None` removes its label.
+    pub async fn label(&self, entry_id: String, label: Option<String>) -> Result<()> {
+        self.request(|reply| Command::Label { entry: entry_id, label, reply }).await?
     }
 
     /// Seals the session now (reason `manual`); `None` when there was nothing to seal.
@@ -407,6 +405,22 @@ async fn actor(core: Arc<Core>, mut inbox: UnboundedReceiver<Command>, asking: O
                 }
                 Some(Command::Seal(reply)) => {
                     let _ = reply.send(core.seal(SealReason::Manual).await);
+                }
+                Some(Command::Tree(reply)) => {
+                    let core = core.clone();
+                    match tokio::task::spawn_blocking(move || core.tree()).await {
+                        Ok(nodes) => {
+                            let _ = reply.send(nodes);
+                        }
+                        Err(error) => tracing::warn!(%error, "the tree could not be read"),
+                    }
+                }
+                Some(Command::Branch { entry, reply }) => {
+                    let moved = if running.is_some() { Err(AgentError::Busy) } else { core.branch(entry).await };
+                    let _ = reply.send(moved);
+                }
+                Some(Command::Label { entry, label, reply }) => {
+                    let _ = reply.send(core.label(entry, label).await);
                 }
             },
         }
@@ -708,6 +722,37 @@ impl Core {
             tree_size: session.head().size,
             seal_signed,
         }
+    }
+
+    fn tree(&self) -> Vec<TreeNode> {
+        let session = lock(&self.session);
+        tree(session.entries(), &session.branch())
+    }
+
+    async fn branch(&self, entry: String) -> Result<()> {
+        let session = self.session.clone();
+        tokio::task::spawn_blocking(move || match lock(&session).set_leaf(&entry) {
+            Ok(()) => Ok(()),
+            Err(dfh_session::SessionError::NotFound(_)) => Err(AgentError::UnknownEntry(entry)),
+            Err(other) => Err(other.into()),
+        })
+        .await
+        .map_err(AgentError::Task)?
+    }
+
+    async fn label(&self, target: String, label: Option<String>) -> Result<()> {
+        let session = self.session.clone();
+        let data = serde_json::to_value(LabelEntry { target: target.clone(), label })?;
+        tokio::task::spawn_blocking(move || {
+            let mut session = lock(&session);
+            if !session.entries().iter().any(|entry| entry.id == target) {
+                return Err(AgentError::UnknownEntry(target));
+            }
+            session.append(EntryType::Label, data)?;
+            Ok(())
+        })
+        .await
+        .map_err(AgentError::LogTask)?
     }
 
     fn messages(&self) -> Vec<(String, Message)> {

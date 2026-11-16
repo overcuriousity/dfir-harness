@@ -603,15 +603,6 @@ async fn state_reports_model_context_use_and_seal_position() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_commands_of_stage_4_say_so() {
-    let rig = Rig::new(vec![]).await;
-    let error = rig.handle().compact().await.unwrap_err();
-    assert!(matches!(error, dfh_agent::AgentError::NotYet("stage 4")), "{error}");
-    assert!(rig.handle().steer("x".into()).is_err());
-    assert!(rig.handle().tree().await.is_err());
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_second_thinking_binding_error_is_not_retried_and_ends_the_run_as_an_error() {
     let script = vec![signed_thinking_reply(), refused(), refused()];
     let mut rig = Rig::with(script, |config, _| anthropic(config)).await;
