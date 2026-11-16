@@ -9,5 +9,6 @@ mod text;
 mod theme;
 mod transcript;
 
+mod status;
 #[cfg(test)]
 pub(crate) mod testing;

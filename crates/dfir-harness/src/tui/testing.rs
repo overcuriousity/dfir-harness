@@ -18,7 +18,7 @@ pub fn state() -> State {
         session_dir: "/data/sessions/s1".into(),
         model: "local".into(),
         busy: false,
-        context_tokens: 20_316,
+        context_tokens: 20_480,
         context_window: 65_536,
         sandbox: "full".into(),
         layers: Applied { level: "full".into(), ..Applied::default() },
