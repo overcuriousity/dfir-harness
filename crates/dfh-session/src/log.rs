@@ -339,11 +339,14 @@ pub(crate) fn writable_session_id(dir: &Path) -> Result<String> {
     })
 }
 
+/// The sessions of `workdir`, or of every directory, newest first. A session whose log cannot be read or does not
+/// parse is left out, so that one broken session does not hide the others; `resolve_session` still finds it by
+/// its id, and `verify` says what is wrong with it.
 pub fn list_sessions(sessions_root: &Path, workdir: Option<&Path>) -> Result<Vec<SessionInfo>> {
     let mut sessions = Vec::new();
     for dir in session_dirs(sessions_root, workdir) {
         let Some(id) = session_id(&dir) else { continue };
-        let entries = read_entries(&dir)?;
+        let Ok(entries) = read_entries(&dir) else { continue };
         let first_prompt = entries
             .iter()
             .filter(|entry| entry.ty == EntryType::Message && entry.data["role"] == "user")
