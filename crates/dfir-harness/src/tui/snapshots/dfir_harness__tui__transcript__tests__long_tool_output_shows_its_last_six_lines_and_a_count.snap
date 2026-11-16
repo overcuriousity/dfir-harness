@@ -1,0 +1,16 @@
+---
+source: crates/dfir-harness/src/tui/transcript.rs
+expression: "screen(&app, 80, 12)"
+---
+● t1 exec seq 488 · exit=0 · 2.1s
+  … 482 more lines
+  line 483
+  line 484
+  line 485
+  line 486
+  line 487
+  line 488
+
+
+›
+○ ready · local · 31% of 65k · ● sandbox full · net public · ○ 12 unsealed

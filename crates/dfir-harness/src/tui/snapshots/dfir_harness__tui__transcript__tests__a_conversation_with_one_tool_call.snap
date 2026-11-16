@@ -1,0 +1,28 @@
+---
+source: crates/dfir-harness/src/tui/transcript.rs
+expression: "screen(&conversation(), 80, 24)"
+---
+› What is in a.bin?
+
+● t1 exec strings -n 8 a.bin · exit=0 · 2.1s
+  MZ header
+  This program cannot be run in DOS mode.
+
+It is a Windows executable [t1].
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+›
+○ ready · local · 31% of 65k · ● sandbox full · net public · ○ 12 unsealed

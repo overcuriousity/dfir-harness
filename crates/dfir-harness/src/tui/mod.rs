@@ -9,6 +9,7 @@ mod text;
 mod theme;
 mod transcript;
 
+mod input;
 mod status;
 #[cfg(test)]
 pub(crate) mod testing;

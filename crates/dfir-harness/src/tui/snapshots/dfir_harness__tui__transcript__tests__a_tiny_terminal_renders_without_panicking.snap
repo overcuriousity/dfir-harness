@@ -1,0 +1,9 @@
+---
+source: crates/dfir-harness/src/tui/transcript.rs
+expression: small
+---
+
+It is a Windows
+executable [t1].
+›
+○ ready · local

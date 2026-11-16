@@ -1,6 +1,6 @@
 //! The transcript model: what the agent's events have said so far.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -46,7 +46,13 @@ pub struct App {
     /// The last items are messages sent but not logged yet: this many.
     unlogged: usize,
     known: HashSet<String>,
-    compacting: bool,
+    pub(super) compacting: bool,
+    /// The first transcript row shown; `None` follows the end.
+    pub(super) scroll_top: Option<usize>,
+    pub(super) expand_tools: bool,
+    pub(super) expand_thinking: bool,
+    /// Rows of the transcript and of its area at the last draw, which scrolling goes by.
+    pub(super) view: Cell<(usize, usize)>,
 }
 
 impl App {
@@ -59,6 +65,10 @@ impl App {
             unlogged: 0,
             known: HashSet::new(),
             compacting: false,
+            scroll_top: None,
+            expand_tools: false,
+            expand_thinking: false,
+            view: Cell::new((0, 0)),
         };
         startup.into_iter().for_each(|item| app.push(item));
         app
@@ -75,6 +85,10 @@ impl App {
     /// A run, a compaction or a model change is going on.
     pub fn is_busy(&self) -> bool {
         self.state.busy || self.compacting
+    }
+
+    pub(super) fn known(&self) -> &HashSet<String> {
+        &self.known
     }
 
     pub fn knows(&self, call: &str) -> bool {
