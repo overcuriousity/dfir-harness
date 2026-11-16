@@ -10,6 +10,7 @@ use dfh_provider::{Api, Block, Message, ModelConfig, Request, StopReason, estima
 use dfh_session::{Entry, EntryType};
 use serde::Deserialize;
 
+use crate::compaction::newest_compaction;
 use crate::entries::ImageEntry;
 use crate::policy::Profile;
 use crate::tools::tool_defs;
@@ -126,12 +127,6 @@ struct ResultData {
     image: Option<ImageEntry>,
 }
 
-#[derive(Deserialize)]
-struct CompactionData {
-    summary: String,
-    first_kept: String,
-}
-
 /// A tool call of the newest assistant message that has no result yet.
 struct Open {
     /// The id the model gave it, which its `tool_call` entry records as `provider_id`.
@@ -146,12 +141,10 @@ struct Open {
 fn context(branch: &[&Entry]) -> Vec<(usize, Message)> {
     let mut out = Vec::new();
     let mut start = 0;
-    if let Some(index) = branch.iter().rposition(|entry| entry.ty == EntryType::Compaction)
-        && let Ok(compaction) = CompactionData::deserialize(&branch[index].data)
-    {
-        let summary = format!("{SUMMARY_HEADING}{}", compaction.summary);
-        out.push((index, Message::User { content: vec![Block::Text { text: summary }] }));
-        start = branch[..index].iter().position(|entry| entry.id == compaction.first_kept).unwrap_or(index + 1);
+    if let Some(compacted) = newest_compaction(branch) {
+        let summary = format!("{SUMMARY_HEADING}{}", compacted.summary);
+        out.push((compacted.entry, Message::User { content: vec![Block::Text { text: summary }] }));
+        start = compacted.start;
     }
     // An entry that does not parse is left out here and below. That is safe: `verify` compares the hash of the
     // body rebuilt from the log with the logged one, so any difference from what was sent shows there.
