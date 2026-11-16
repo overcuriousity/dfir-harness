@@ -753,7 +753,7 @@ impl AgentHandle {
     pub async fn state(&self) -> Result<State>;                              // Err(Stopped) once the agent stopped
     pub async fn messages(&self) -> Result<Vec<(String, dfh_provider::Message)>>;   // `message` entries on the branch
     pub async fn compact(&self) -> Result<()>;                               // Busy | NothingToCompact | Compaction(why)
-    pub async fn set_model(&self, name: String) -> Result<()>;               // Busy | NoSuchModel
+    pub async fn set_model(&self, name: String) -> Result<()>;               // Busy | NoSuchModel | ModelChangeAborted
     pub async fn tree(&self) -> Result<Vec<TreeNode>>;
     pub async fn branch(&self, entry_id: String) -> Result<()>;              // Busy | UnknownEntry
     pub async fn label(&self, entry_id: String, label: Option<String>) -> Result<()>;   // UnknownEntry
@@ -781,7 +781,8 @@ pub enum Event {
     ToolEnd { call: String, is_error: bool, exit: Option<i32>, duration_ms: u64, truncated: bool, text: String },
     Queue { steering: usize, follow_ups: usize },
     ApprovalRequest { question: Question }, ApprovalResolved { id: String, answer: String },
-    CompactionStart, CompactionEnd { entry: String, tokens_before: u64, tokens_after: u64 },
+    CompactionStart,
+    CompactionEnd { entry: Option<String>, tokens_before: u64, tokens_after: u64, error: Option<String> },
     Retry { attempt: u32, delay_ms: u64, reason: String },
     Sealed { tree_size: u64, signed: bool, file: String },
     ModelChanged { model: String },
@@ -807,7 +808,16 @@ pub enum Event {
   `compact` or `set_model` asked for outside one (`State.busy`); `branch`, `compact` and `set_model` are refused
   meanwhile with `AgentError::Busy` ("Wait for the run to finish or abort it first."). Errors: `UnknownEntry` ("No
   entry of this session has the id `x`."), `NoSuchModel` ("No model named `x`. The models are: a, b."),
-  `NothingToCompact` ("Nothing to compact yet."), `Compaction` ("The conversation could not be compacted: why.").
+  `NothingToCompact` ("Nothing to compact yet."), `Compaction` ("The conversation could not be compacted: why."),
+  `ModelChangeAborted` ("The model change was aborted."): `abort` ends a `set_model` that hashes
+  `models.<name>.file` or waits for `/models`, and no `model_change` entry is written.
+- Stage 5. The actor never waits for the log or for gpg: `state`, `messages`, `tree`, `seal` and `label` are
+  answered beside whatever runs (also during a run; seals one at a time), and `branch` is, like `compact` and
+  `set_model`, the one thing that runs (`State.busy` meanwhile). Answers can therefore arrive in another order
+  than the commands were sent. `shutdown` waits for all of them before `close`.
+- `branch` writes no entry of its own (only the `model_change` of stage 4 where the basis differs): the new leaf
+  is durable with the next append. After a kill before that, a resume continues on the old leaf; nothing but the
+  position is lost.
 - Queues: a message that arrives while nothing runs starts a run at once and emits no `Queue` event; otherwise it
   is queued (`Queue` after every change, emitted in the order of the changes). After the tool calls of a message
   every queued steering message is appended as a user `message`; when the run would end `Done`, one follow-up is.
@@ -815,8 +825,12 @@ pub enum Event {
   token and empties both queues; while idle it does nothing. A question open at an abort ends as `[t1 denied]` with
   `policy.by` `withdrawn` (I6), a running call as `[t1 aborted]`.
 - Compaction: before each request of a turn, when `context_tokens` exceeds the budget, and once after an
-  `Overflow` answer. `CompactionStart`, then `CompactionEnd` on success; a compaction that fails gives a `Warning`
-  (inside a run) or the error of `compact`. The log gets `model_request{purpose "compaction"}` before the summary
+  `Overflow` answer. Every `CompactionStart` is followed by one `CompactionEnd`: on success with the `compaction`
+  entry's id and `error` null; on failure with `entry` null, `tokens_after` equal to `tokens_before` and `error`
+  the reason as the end of a sentence ("the model returned no summary", "it was aborted", the client's error). A
+  compaction that fails also gives a `Warning` (inside a run, unless the run was aborted) or the error of `compact`.
+  An abort during a compaction ends the run `Aborted`: before a request was sent, no assistant message and no turn
+  `model_request` are logged; after an overflow answer, the assistant message has `stop: aborted`. The log gets `model_request{purpose "compaction"}` before the summary
   is asked for and `compaction` only when one came back. An overflow that stays is logged as an assistant
   `message` with `stop: error`: "The conversation does not fit the context window even after compaction.", or
   "… of model `x`, and there is nothing older to summarise; branch to an earlier entry or use a model with a larger window: <server text>", or "…, and it could not be compacted:
