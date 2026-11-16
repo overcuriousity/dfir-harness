@@ -216,6 +216,61 @@ async fn request_hashes_after_a_model_change_rebuild_in_verify() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn verify_rebuilds_every_request_after_two_compactions_across_a_model_change() {
+    let long = |tag: &str| format!("{tag} {}", "abcdef ".repeat(650));
+    let (mut rig, other) = two_models(
+        vec![text("first answer"), text("second answer"), text("SUMMARY ONE"), text("fifth answer")],
+        vec![text("third answer"), text("SUMMARY TWO"), text("fourth answer")],
+        Api::Openai,
+        |local, second| {
+            // The recent part kept is 1228 tokens: each long prompt alone.
+            local.context_window = 4096;
+            second.context_window = 4096;
+            second.sampling.insert("temperature".into(), json!(0.2));
+        },
+    )
+    .await;
+    rig.run("first question").await;
+    rig.run(&long("second question")).await;
+    rig.handle().compact().await.unwrap();
+    rig.handle().set_model("second".into()).await.unwrap();
+    rig.run(&long("third question")).await;
+    rig.handle().compact().await.unwrap();
+    rig.run("fourth question").await;
+    rig.handle().set_model("local".into()).await.unwrap();
+    rig.run("fifth question").await;
+    let asked = other.requests()[1]["messages"][1]["content"].as_str().unwrap().to_string();
+    assert!(asked.starts_with("Earlier summary:\nSUMMARY ONE\n\nUSER: second question"), "{}", &asked[..80]);
+    let last = rig.server.requests()[3].to_string();
+    assert!(last.contains("SUMMARY TWO") && !last.contains("SUMMARY ONE") && !last.contains("second question"));
+    let requests = of_type(&rig, EntryType::ModelRequest);
+    let sent: Vec<(&str, &str)> =
+        requests.iter().map(|r| (r["model"].as_str().unwrap(), r["purpose"].as_str().unwrap())).collect();
+    assert_eq!(
+        sent,
+        [
+            ("local", "turn"),
+            ("local", "turn"),
+            ("local", "compaction"),
+            ("second", "turn"),
+            ("second", "compaction"),
+            ("second", "turn"),
+            ("local", "turn")
+        ]
+    );
+    let (_dirs, session_dir) = rig.into_dirs().await;
+    let entries = dfh_session::read_entries(&session_dir).unwrap();
+    for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.ty == EntryType::ModelRequest) {
+        let logged = parse_hex(entry.data["body_sha256"].as_str().unwrap()).unwrap();
+        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+    }
+    let options = dfh_session::VerifyOptions { gpg: None, seal_dir: None, rebuilder: Some(&Rebuilder) };
+    let report = dfh_session::verify(&session_dir, &options).unwrap();
+    assert_eq!(report.exit_code(), 0, "{}", report.render(true));
+    assert!(!report.render(true).contains("request_"), "{}", report.render(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_context_window_of_the_new_model_decides_about_compaction() {
     let long = |tag: &str, tokens: usize| format!("{tag} {}", "abcdef ".repeat(tokens / 2));
     let (mut rig, other) = two_models(
