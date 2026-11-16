@@ -14,7 +14,7 @@ use crate::types::{
 
 /// The longest stretch of server text kept in an error.
 pub(crate) const ERROR_TEXT_MAX: usize = 2000;
-/// The longest stretch of a stream event that is not JSON kept in an error.
+/// The longest stretch of a stream event that is not JSON, or of a stop reason, kept in an error.
 pub(crate) const EVENT_TEXT_MAX: usize = 200;
 
 /// The request body. `sampling` is merged into the top level after `max_tokens` and `stream_options`
@@ -292,7 +292,8 @@ impl Stream {
             Some("stop" | "end" | "tool_calls" | "function_call") => StopReason::Stop,
             Some("length") => StopReason::Length,
             Some(other) => {
-                return Err(ProviderError::Protocol(format!("the server ended the reply with `{other}`")));
+                let shown = server_text(other, self.key.as_deref(), EVENT_TEXT_MAX);
+                return Err(ProviderError::Protocol(format!("the server ended the reply with `{shown}`")));
             }
         };
         Ok(self.message(stop, true))
