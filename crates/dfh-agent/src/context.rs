@@ -38,14 +38,14 @@ pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> Request {
     let messages = context(branch)
         .into_iter()
         .map(|(index, message)| match message {
-            Message::Assistant { content, model, usage, stop, error } => {
+            Message::Assistant { content, model, served, usage, stop, error } => {
                 let keep = replay && model == options.model.model && fence.is_none_or(|fence| index > fence);
                 let content = if keep {
                     content
                 } else {
                     content.into_iter().filter(|block| !matches!(block, Block::Thinking { .. })).collect()
                 };
-                Message::Assistant { content, model, usage, stop, error }
+                Message::Assistant { content, model, served, usage, stop, error }
             }
             Message::ToolResult { call_id, tool, content, is_error } if !options.model.images => {
                 Message::ToolResult { call_id, tool, content: image_placeholders(content), is_error }
@@ -94,7 +94,7 @@ fn total(usage: &dfh_provider::Usage) -> u64 {
     usage.input + usage.output + usage.cache_read + usage.cache_write
 }
 
-fn estimate(message: &Message) -> u64 {
+pub(crate) fn estimate(message: &Message) -> u64 {
     let content = match message {
         Message::User { content } | Message::Assistant { content, .. } | Message::ToolResult { content, .. } => content,
     };
@@ -268,15 +268,15 @@ fn decoded_len(data: &str) -> usize {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use base64::Engine;
     use dfh_provider::Usage;
     use serde_json::{Value, json};
 
-    const MODEL: &str = "claude-x";
+    pub(crate) const MODEL: &str = "claude-x";
 
-    fn model(api: Api, images: bool) -> ModelConfig {
+    pub(crate) fn model(api: Api, images: bool) -> ModelConfig {
         ModelConfig {
             name: "m".into(),
             api,
@@ -299,16 +299,16 @@ mod tests {
 
     /// Entries in one line, each the child of the one before.
     #[derive(Default)]
-    struct Log(Vec<Entry>);
+    pub(crate) struct Log(pub(crate) Vec<Entry>);
 
     impl Log {
-        fn new() -> Log {
+        pub(crate) fn new() -> Log {
             let mut log = Log::default();
             log.push(EntryType::Session, json!({"system_prompt": "S", "builder": 1}));
             log
         }
 
-        fn push(&mut self, ty: EntryType, data: Value) -> String {
+        pub(crate) fn push(&mut self, ty: EntryType, data: Value) -> String {
             let seq = self.0.len() as u64;
             let id = format!("e{seq}");
             self.0.push(Entry {
@@ -324,11 +324,11 @@ mod tests {
             id
         }
 
-        fn message(&mut self, message: Message) -> String {
+        pub(crate) fn message(&mut self, message: Message) -> String {
             self.push(EntryType::Message, serde_json::to_value(message).unwrap())
         }
 
-        fn call(&mut self, call: &str, provider_id: &str, tool: &str) {
+        pub(crate) fn call(&mut self, call: &str, provider_id: &str, tool: &str) {
             self.push(
                 EntryType::ToolCall,
                 json!({"call": call, "tool": tool, "arguments": {"path": "a"}, "provider_id": provider_id,
@@ -338,7 +338,7 @@ mod tests {
             );
         }
 
-        fn result(&mut self, call: &str, text: &str, image: Option<(&str, &str)>) {
+        pub(crate) fn result(&mut self, call: &str, text: &str, image: Option<(&str, &str)>) {
             self.push(
                 EntryType::ToolResult,
                 json!({"call": call, "exit": null, "signal": null, "timed_out": false, "duration_ms": 3,
@@ -348,33 +348,33 @@ mod tests {
             );
         }
 
-        fn branch(&self) -> Vec<&Entry> {
+        pub(crate) fn branch(&self) -> Vec<&Entry> {
             self.0.iter().collect()
         }
     }
 
-    fn user(text: &str) -> Message {
+    pub(crate) fn user(text: &str) -> Message {
         Message::User { content: vec![text_block(text)] }
     }
 
-    fn text_block(text: &str) -> Block {
+    pub(crate) fn text_block(text: &str) -> Block {
         Block::Text { text: text.into() }
     }
 
-    fn tool_call(id: &str) -> Block {
+    pub(crate) fn tool_call(id: &str) -> Block {
         Block::ToolCall { id: id.into(), name: "read".into(), arguments: json!({"path": "a"}), recovered: false }
     }
 
-    fn thinking(text: &str) -> Block {
+    pub(crate) fn thinking(text: &str) -> Block {
         Block::Thinking { text: text.into(), signature: Some(format!("sig-{text}")), redacted: None }
     }
 
-    fn assistant(content: Vec<Block>) -> Message {
+    pub(crate) fn assistant(content: Vec<Block>) -> Message {
         assistant_with(content, StopReason::Stop, Usage::default())
     }
 
-    fn assistant_with(content: Vec<Block>, stop: StopReason, usage: Usage) -> Message {
-        Message::Assistant { content, model: MODEL.into(), usage, stop, error: None }
+    pub(crate) fn assistant_with(content: Vec<Block>, stop: StopReason, usage: Usage) -> Message {
+        Message::Assistant { content, model: MODEL.into(), served: None, usage, stop, error: None }
     }
 
     fn result_message(call_id: &str, content: Vec<Block>, is_error: bool) -> Message {
@@ -427,7 +427,7 @@ mod tests {
         assert_eq!(request.messages, [user("second question"), assistant(vec![text_block("second answer")])]);
     }
 
-    fn png(bytes: usize) -> String {
+    pub(crate) fn png(bytes: usize) -> String {
         base64::engine::general_purpose::STANDARD.encode(vec![7u8; bytes])
     }
 
@@ -552,6 +552,7 @@ mod tests {
         let other = Message::Assistant {
             content: vec![thinking("o"), text_block("O")],
             model: "other".into(),
+            served: None,
             usage: Usage::default(),
             stop: StopReason::Stop,
             error: None,

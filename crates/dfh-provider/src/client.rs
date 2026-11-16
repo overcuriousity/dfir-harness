@@ -7,6 +7,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ProviderError, Result};
+use crate::redact::server_text;
 use crate::retry::{self, Cause, Failure};
 use crate::sse::{SseEvent, SseParser};
 use crate::types::{Api, Message, ModelConfig, Request, StreamEvent, without_userinfo};
@@ -116,9 +117,10 @@ impl Client {
     }
 
     /// Sends `body` and reads the streamed reply into an assistant message. When `cancel` fires it returns
-    /// what has arrived with `stop: Aborted`. A connection error, an idle timeout, 408, 429 or 5xx is
-    /// retried (three attempts in all, each announced by a `Retry` event), but never once a content event
-    /// was emitted: a second attempt would repeat it. An overflow answer is `Overflow`.
+    /// what has arrived with `stop: Aborted`. A connection error (a stream that ends before any event is
+    /// one), an idle timeout, 408, 429 or 5xx is retried (three attempts in all, each announced by a `Retry`
+    /// event), but never once a content event was emitted: a second attempt would repeat it. An overflow
+    /// answer is `Overflow`.
     pub async fn send(
         &self,
         body: &Value,
@@ -155,14 +157,21 @@ impl Client {
         }
     }
 
-    /// `GET {base_url}/models` with the same authorisation: the parsed answer, or `None` on any failure.
+    /// `GET {base_url}/models` with the same authorisation: what the server says about this model, or `None`
+    /// on any failure. From an answer with a `data` array only the element whose `id` is the configured
+    /// model is kept (`None` without one): the list of a shared server names every model it hosts, and the
+    /// session records this one. An answer of another shape is kept whole.
     pub async fn server_info(&self) -> Option<Value> {
         let request = self.http.get(self.url("models")).timeout(INFO_TIMEOUT);
         let response = self.authorize(request).send().await.ok()?;
         if !response.status().is_success() {
             return None;
         }
-        serde_json::from_slice(&response.bytes().await.ok()?).ok()
+        let mut answer: Value = serde_json::from_slice(&response.bytes().await.ok()?).ok()?;
+        match answer.get_mut("data").and_then(Value::as_array_mut) {
+            Some(listed) => listed.iter_mut().find(|listed| listed["id"] == self.model.model.as_str()).map(Value::take),
+            None => Some(answer),
+        }
     }
 
     /// The key and, for Anthropic, the API version.
@@ -259,7 +268,8 @@ impl Client {
             Ok(Ok(text)) => text,
             _ => String::new(),
         };
-        let error = ProviderError::Status { code: status.as_u16(), body: openai::clip(&body, openai::ERROR_TEXT_MAX) };
+        let body = server_text(&body, self.model.api_key.as_deref(), openai::ERROR_TEXT_MAX);
+        let error = ProviderError::Status { code: status.as_u16(), body };
         Err(Failure { retry_after, ..Failure::from(error) })
     }
 
@@ -274,6 +284,7 @@ impl Client {
     ) -> std::result::Result<Ended, Failure> {
         let idle = self.idle();
         let mut parser = SseParser::new();
+        let mut answered = false;
         loop {
             let next = async {
                 match idle {
@@ -292,10 +303,13 @@ impl Client {
                 Err(_) | Ok(Err(_)) if wire.stopped() => return Ok(Ended::Eof),
                 Err(_) => return Err(self.timeout_failure(Cause::Idle(self.model.idle_timeout_s))),
                 Ok(Err(e)) => return Err(self.connect_error(e)),
+                // A proxy or server that accepts and then closes has not answered: the same as no connection.
+                Ok(Ok(None)) if !answered => return Err(self.empty_stream()),
                 Ok(Ok(None)) => return Ok(Ended::Eof),
                 Ok(Ok(Some(chunk))) => chunk,
             };
             for event in parser.push(&chunk) {
+                answered = true;
                 // A cancel from inside `on_event` takes effect before the next event of the same chunk.
                 if cancel.is_cancelled() {
                     return Ok(Ended::Aborted);
@@ -305,6 +319,12 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// A stream that ended cleanly before any event.
+    fn empty_stream(&self) -> Failure {
+        let text = format!("{}: the server closed the stream before any event", self.shown_url());
+        Failure::from(ProviderError::Connect(text))
     }
 
     /// The URL and the whole source chain: reqwest's own text says only "error sending request".

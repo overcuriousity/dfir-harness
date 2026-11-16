@@ -124,6 +124,15 @@ pub(crate) struct ModelIdentity {
     pub server: Option<Value>,
 }
 
+/// The `model_change` payload (I3): what the requests after it are built with. It is written when the model
+/// changes, and when the leaf moves to a branch whose newest record of these differs from what is in use.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ModelChangeEntry {
+    pub model: ModelIdentity,
+    pub system_prompt: String,
+    pub profile: Profile,
+}
+
 /// The `model_request` payload: the hash of the exact body sent and what is needed to rebuild it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ModelRequestEntry {

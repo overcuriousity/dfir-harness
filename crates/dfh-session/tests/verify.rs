@@ -189,11 +189,7 @@ fn a_request_hash_that_does_not_rebuild_is_a_failure() {
     let report = run(Some(&same));
     assert!(codes(&report, Level::Fail).is_empty() && codes(&report, Level::Note).is_empty());
 
-    for rebuilder in [
-        Some(&Rebuilder { version: 2, hash: Some([8u8; 32]) } as &dyn RequestRebuilder),
-        Some(&Rebuilder { version: 1, hash: None } as &dyn RequestRebuilder),
-        None,
-    ] {
+    for rebuilder in [Some(&Rebuilder { version: 2, hash: Some([8u8; 32]) } as &dyn RequestRebuilder), None] {
         let report = run(rebuilder);
         assert!(codes(&report, Level::Fail).is_empty());
         assert_eq!(codes(&report, Level::Note), BTreeSet::from(["request_unchecked"]));
@@ -201,6 +197,19 @@ fn a_request_hash_that_does_not_rebuild_is_a_failure() {
         assert!(!report.render(false).contains("request_unchecked"));
         assert!(report.render(true).contains("NOTE request_unchecked: "));
     }
+}
+
+#[test]
+fn a_request_of_this_builder_version_that_cannot_be_rebuilt_is_a_warning() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let session = session_with_a_request(dir.path(), &[7u8; 32]);
+    let rebuilder = Rebuilder { version: 1, hash: None };
+    let report = verify(&session, &VerifyOptions { gpg: None, seal_dir: None, rebuilder: Some(&rebuilder) }).unwrap();
+    assert!(codes(&report, Level::Fail).is_empty());
+    assert_eq!(codes(&report, Level::Warn), BTreeSet::from(["no_seals", "request_unrebuilt"]));
+    let finding = report.findings.iter().find(|finding| finding.code == "request_unrebuilt").unwrap();
+    assert_eq!(finding.seq, Some(2));
+    assert_eq!(finding.message, "the request of line 3 is of this context builder, but cannot be rebuilt from the log");
 }
 
 #[test]

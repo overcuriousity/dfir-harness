@@ -78,6 +78,7 @@ async fn a_prompt_with_a_text_answer_is_one_turn() {
     assert_eq!(messages[0], json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}));
     assert_eq!(messages[1]["content"], json!([{"type": "text", "text": "hello"}]));
     assert_eq!(messages[1]["model"], "fake-model");
+    assert_eq!(messages[1]["served"], "fake");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -379,7 +380,7 @@ async fn the_session_entry_records_the_facts_of_the_spec() {
         json!({
             "name": "local", "api": "openai", "base_url": rig.server.url(), "model": "fake-model",
             "max_tokens": 1024, "sampling": {}, "images": false, "context_window": 65536,
-            "file_sha256": null, "verified": false, "server": {"data": [{"id": "fake"}]},
+            "file_sha256": null, "verified": false, "server": {"id": "fake-model"},
         })
     );
     let prompt = data["system_prompt"].as_str().unwrap();
@@ -603,12 +604,15 @@ async fn state_reports_model_context_use_and_seal_position() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_commands_of_stage_4_say_so() {
-    let rig = Rig::new(vec![]).await;
-    let error = rig.handle().compact().await.unwrap_err();
-    assert!(matches!(error, dfh_agent::AgentError::NotYet("stage 4")), "{error}");
-    assert!(rig.handle().steer("x".into()).is_err());
-    assert!(rig.handle().tree().await.is_err());
+async fn after_a_thinking_binding_error_the_run_replays_no_thinking() {
+    let script = vec![signed_thinking_reply(), refused(), calls(&[("read", r#"{"path":"note.txt"}"#)]), text("done")];
+    let mut rig = Rig::with(script, |config, _| anthropic(config)).await;
+    assert_eq!(outcome(&rig.run("q1").await), RunOutcome::Done);
+    assert_eq!(outcome(&rig.run("q2").await), RunOutcome::Done);
+    let replayed: Vec<Value> =
+        of_type(&rig, EntryType::ModelRequest).iter().map(|r| r["thinking_replayed"].clone()).collect();
+    assert_eq!(replayed, [json!(true), json!(true), json!(false), json!(false)]);
+    assert!(!rig.server.requests()[3].to_string().contains("thinking"), "the turn after the tool call");
 }
 
 #[tokio::test(flavor = "multi_thread")]

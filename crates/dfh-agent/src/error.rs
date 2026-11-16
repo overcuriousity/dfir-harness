@@ -43,8 +43,16 @@ pub enum AgentError {
     Task(tokio::task::JoinError),
     #[error("The agent has stopped, so it takes no more commands.")]
     Stopped,
-    #[error("This is not available yet; it comes with {0}.")]
-    NotYet(&'static str),
+    #[error("Wait for the run to finish or abort it first.")]
+    Busy,
+    #[error("No entry of this session has the id `{0}`.")]
+    UnknownEntry(String),
+    #[error("Nothing to compact yet.")]
+    NothingToCompact,
+    #[error("The conversation could not be compacted: {}.", sentence_tail(.0.clone()))]
+    Compaction(String),
+    #[error("No model named `{name}`. The models are: {known}.")]
+    NoSuchModel { name: String, known: String },
 }
 
 pub type Result<T> = std::result::Result<T, AgentError>;

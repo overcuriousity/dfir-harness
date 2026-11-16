@@ -267,15 +267,9 @@ fn a_usage_error_exits_2() {
 #[test]
 fn later_stage_commands_say_when_they_arrive() {
     let Some(env) = Env::new(false) else { return };
-    for (args, code, text) in [
-        (&["sessions"][..], 1, "sessions arrives in stage 4."),
-        (&["hello"][..], 2, "The terminal interface arrives in stage 5; use -p or --mode json until then."),
-        (&["--mode", "rpc", "hello"][..], 2, "RPC mode arrives in stage 4."),
-        (&["-p", "-c", "hello"][..], 2, "Resuming a session arrives in stage 4."),
-    ] {
-        let ran = env.run(args);
-        assert_eq!((ran.code, ran.stderr.trim_end()), (code, text), "{args:?}");
-    }
+    let ran = env.run(&["hello"]);
+    let text = "The terminal interface arrives in stage 5; use -p, --mode json or --mode rpc until then.";
+    assert_eq!((ran.code, ran.stderr.trim_end()), (2, text));
 }
 
 #[test]
@@ -289,7 +283,7 @@ fn run_flags_before_a_subcommand_select_it_and_apply_to_it() {
     let ran = env.run(&["--sandbox", "off", "hello"]);
     assert_eq!(
         (ran.code, ran.stderr.trim_end()),
-        (2, "The terminal interface arrives in stage 5; use -p or --mode json until then.")
+        (2, "The terminal interface arrives in stage 5; use -p, --mode json or --mode rpc until then.")
     );
 }
 

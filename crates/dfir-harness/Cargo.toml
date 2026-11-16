@@ -18,13 +18,14 @@ dfh-session = { path = "../dfh-session" }
 dfh-sandbox = { path = "../dfh-sandbox" }
 dfh-provider = { path = "../dfh-provider" }
 serde.workspace = true
+chrono.workspace = true
 nix.workspace = true
 sha2.workspace = true
 hex.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 tokio-util.workspace = true
 clap.workspace = true
 toml.workspace = true

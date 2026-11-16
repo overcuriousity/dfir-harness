@@ -185,6 +185,7 @@ pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report> {
             .find(|seal| checks.get(&seal.name).is_some_and(|check| trusted(check, seal)))
             .map(|seal| seal.session_id.clone())
     });
+    check_session_ids(&entries, expected_id.as_deref(), &mut report);
     check_seals(&seals, &leaves, expected_id.as_deref(), &mut report);
     check_signatures(&seals, &checks, &mut report);
     match (options.seal_dir, expected_id.as_deref()) {
@@ -315,6 +316,25 @@ fn check_entries(lines: &[&[u8]], report: &mut Report) -> Vec<(usize, Entry)> {
         entries.push((index, entry));
     }
     entries
+}
+
+/// A `session` or `resume` entry that names a session names this one. Entries without the key (written before it
+/// existed, or by another writer) are not judged.
+fn check_session_ids(entries: &[(usize, Entry)], expected_id: Option<&str>, report: &mut Report) {
+    let Some(expected) = expected_id else { return };
+    for (index, entry) in entries {
+        if !matches!(entry.ty, EntryType::Session | EntryType::Resume) {
+            continue;
+        }
+        if let Some(named) = entry.data["session_id"].as_str().filter(|named| *named != expected) {
+            report.at_line(
+                Level::Fail,
+                "entry_session",
+                *index,
+                format!("line {} belongs to session {named}", index + 1),
+            );
+        }
+    }
 }
 
 /// Check 3: every blob an entry references exists with its size and SHA-256.
@@ -532,7 +552,22 @@ fn check_requests(entries: &[(usize, Entry)], rebuilder: Option<&dyn RequestRebu
                 builder.map_or("unknown".to_string(), |b| b.to_string()),
                 rebuilder.builder_version()
             )),
-            Some(rebuilder) => rebuilder.rebuild(&parsed, position).ok_or_else(|| "it cannot be rebuilt".to_string()),
+            Some(rebuilder) => match rebuilder.rebuild(&parsed, position) {
+                Some(hash) => Ok(hash),
+                // A request this build wrote the builder for should rebuild: say so where it is read.
+                None => {
+                    report.at_line(
+                        Level::Warn,
+                        "request_unrebuilt",
+                        *index,
+                        format!(
+                            "the request of line {number} is of this context builder, but cannot be rebuilt from the \
+                             log"
+                        ),
+                    );
+                    continue;
+                }
+            },
         };
         match rebuilt {
             Ok(hash) if entry.data["body_sha256"].as_str() == Some(merkle::to_hex(&hash).as_str()) => {}

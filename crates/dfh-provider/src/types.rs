@@ -41,9 +41,26 @@ pub enum Block {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Message {
-    User { content: Vec<Block> },
-    Assistant { content: Vec<Block>, model: String, usage: Usage, stop: StopReason, error: Option<String> },
-    ToolResult { call_id: String, tool: String, content: Vec<Block>, is_error: bool },
+    User {
+        content: Vec<Block>,
+    },
+    Assistant {
+        content: Vec<Block>,
+        /// The configured model id, as the request named it.
+        model: String,
+        /// The model name the server reported in its reply; logs written before the field existed lack it.
+        #[serde(default)]
+        served: Option<String>,
+        usage: Usage,
+        stop: StopReason,
+        error: Option<String>,
+    },
+    ToolResult {
+        call_id: String,
+        tool: String,
+        content: Vec<Block>,
+        is_error: bool,
+    },
 }
 
 /// Token counts of one reply.
@@ -186,15 +203,38 @@ mod tests {
                 },
             ],
             model: "qwen3-coder".into(),
+            served: Some("qwen3-coder-30b-q8".into()),
             usage: Usage { input: 10, output: 5, cache_read: 0, cache_write: 0, reported: true },
             stop: StopReason::ToolUse,
             error: None,
         };
         assert_eq!(
             canonical(&m),
-            r#"{"content":[{"signature":"sig","text":"hm","type":"thinking"},{"text":"hi","type":"text"},{"arguments":{"path":"a"},"id":"call_1","name":"read","type":"tool_call"}],"error":null,"model":"qwen3-coder","role":"assistant","stop":"toolUse","usage":{"cache_read":0,"cache_write":0,"input":10,"output":5,"reported":true}}"#
+            r#"{"content":[{"signature":"sig","text":"hm","type":"thinking"},{"text":"hi","type":"text"},{"arguments":{"path":"a"},"id":"call_1","name":"read","type":"tool_call"}],"error":null,"model":"qwen3-coder","role":"assistant","served":"qwen3-coder-30b-q8","stop":"toolUse","usage":{"cache_read":0,"cache_write":0,"input":10,"output":5,"reported":true}}"#
         );
         assert_eq!(serde_json::from_str::<Message>(&canonical(&m)).unwrap(), m);
+    }
+
+    #[test]
+    fn an_assistant_message_without_a_served_model_writes_null_and_reads_a_log_that_lacks_the_key() {
+        let m = Message::Assistant {
+            content: vec![],
+            model: "m".into(),
+            served: None,
+            usage: Usage::default(),
+            stop: StopReason::Stop,
+            error: None,
+        };
+        let usage = r#"{"cache_read":0,"cache_write":0,"input":0,"output":0,"reported":false}"#;
+        assert_eq!(
+            canonical(&m),
+            format!(
+                r#"{{"content":[],"error":null,"model":"m","role":"assistant","served":null,"stop":"stop","usage":{usage}}}"#
+            )
+        );
+        let older =
+            format!(r#"{{"content":[],"error":null,"model":"m","role":"assistant","stop":"stop","usage":{usage}}}"#);
+        assert_eq!(serde_json::from_str::<Message>(&older).unwrap(), m);
     }
 
     #[test]

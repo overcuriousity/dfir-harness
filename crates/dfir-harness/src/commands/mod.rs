@@ -1,6 +1,7 @@
 mod export;
 mod run_tool;
 mod seal;
+pub(crate) mod sessions;
 mod verify;
 
 use std::collections::BTreeMap;
@@ -33,7 +34,7 @@ pub fn run(cli: Cli, context: &Context) -> Result<i32> {
         }
         Some(Command::Export { session, out }) => export::run(context, &session, &out),
         Some(Command::Seal { session, sign_unsigned }) => seal::run(context, &session, sign_unsigned),
-        Some(Command::Sessions) => later("sessions", 4),
+        Some(Command::Sessions) => sessions::run(context),
         Some(Command::RunTool(flags)) => run_tool::run(context, &flags),
         None => crate::modes::run(context, &cli.agent),
     }
@@ -82,10 +83,6 @@ pub(crate) fn exposure_warning(
             exposed.join(" and ")
         )
     })
-}
-
-fn later(name: &str, stage: u8) -> Result<i32> {
-    Err(CliError::Message(format!("{name} arrives in stage {stage}.")))
 }
 
 pub(crate) fn resolve(context: &Context, arg: &str) -> Result<PathBuf> {

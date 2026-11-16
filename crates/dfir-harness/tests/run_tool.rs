@@ -203,6 +203,7 @@ fn the_session_entry_has_every_key_of_its_interface() {
         "model",
         "system_prompt",
         "builder",
+        "session_id",
     ]
     .into();
     assert_eq!(keys, expected);

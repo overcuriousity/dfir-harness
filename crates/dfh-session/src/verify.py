@@ -546,6 +546,18 @@ def check_entries(lines, report):
     return entries
 
 
+def check_session_ids(entries, expected_id, report):
+    """A session or resume entry that names a session names this one; entries without the key are not judged."""
+    if expected_id is None:
+        return
+    for index, entry in entries:
+        if entry["type"] not in ("session", "resume") or not isinstance(entry["data"], dict):
+            continue
+        named = entry["data"].get("session_id")
+        if isinstance(named, str) and named != expected_id:
+            report.add("FAIL", "entry_session", "line %d belongs to session %s" % (index + 1, named))
+
+
 def check_blobs(session_dir, entries, report):
     """Check 3: every blob an entry references exists with its size and SHA-256, checked once per (digest, size)."""
     checked = set()
@@ -948,6 +960,7 @@ def verify(target, gpg, seal_dir, bundled):
     if expected_id is None:
         expected_id = next((seal.session_id for seal in readable
                             if seal.name in checks and trusted(checks[seal.name], seal)), None)
+    check_session_ids(entries, expected_id, report)
     check_seals(seals, leaves, expected_id, report)
     check_signatures(seals, checks, bundled, report)
     if seal_dir is not None:

@@ -5,6 +5,7 @@ mod error;
 mod modes;
 mod paths;
 mod setup;
+mod term;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};

@@ -1,55 +1,109 @@
 //! Print mode (`-p`) and JSON mode (`--mode json`): one prompt, one run, then the session is closed and sealed.
+//! RPC mode (`--mode rpc`): commands on stdin until it closes.
 
 mod json;
 mod print;
+mod rpc;
 
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
-use dfh_agent::{Agent, AgentConfig, AgentHandle, Event, RunOutcome, SessionSource};
+use dfh_agent::{Agent, AgentConfig, AgentError, AgentHandle, Event, RunOutcome, SessionSource};
+use dfh_session::SessionError;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::cli::{AgentArgs, Mode};
-use crate::commands::{Context, exposure_warning};
+use crate::commands::{Context, exposure_warning, print, resolve, sessions};
 use crate::error::{CliError, Result};
-use crate::setup;
+use crate::{setup, term};
 
 /// The exit code after SIGINT or SIGTERM.
 const SIGNALLED: i32 = 130;
 
 pub fn run(context: &Context, args: &AgentArgs) -> Result<i32> {
-    let json = match (args.mode, args.print) {
-        (Some(Mode::Json), _) => true,
-        (Some(Mode::Rpc), _) => return Err(CliError::Usage("RPC mode arrives in stage 4.".into())),
-        (None, true) => false,
+    let shown = match (args.mode, args.print) {
+        (Some(Mode::Json), _) => Shown::Json,
+        (Some(Mode::Rpc), _) => Shown::Rpc,
+        (None, true) => Shown::Print,
         (None, false) => {
             return Err(CliError::Usage(
-                "The terminal interface arrives in stage 5; use -p or --mode json until then.".into(),
+                "The terminal interface arrives in stage 5; use -p, --mode json or --mode rpc until then.".into(),
             ));
         }
     };
-    if args.continue_last || args.resume.is_some() {
-        return Err(CliError::Usage("Resuming a session arrives in stage 4.".into()));
-    }
-    let prompt = prompt(args.prompt.as_deref())?;
+    let prompt = match shown {
+        Shown::Rpc if args.prompt.is_some() => {
+            return Err(CliError::Usage("RPC mode takes its prompts as commands on stdin, not as an argument.".into()));
+        }
+        Shown::Rpc => None,
+        Shown::Print | Shown::Json => Some(prompt(args.prompt.as_deref())?),
+    };
     let exe = std::env::current_exe().map_err(|source| CliError::Io { path: "/proc/self/exe".into(), source })?;
     let workdir = std::env::current_dir().map_err(|source| CliError::Io { path: ".".into(), source })?;
-    let config = setup::agent_config(&context.config, args, exe, workdir)?;
+    let source = source(context, args, &workdir)?;
+    let mut config = setup::agent_config(&context.config, args, exe, workdir)?;
+    // The client answers `approval_request` events; print and JSON mode have nobody to ask.
+    config.interactive_approvals = shown == Shown::Rpc;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| CliError::Message(format!("The async runtime could not start: {error}.")))?;
-    let launch = Launch {
-        sessions_root: context.config.sessions_root.clone(),
-        config_dir: context.config.config_dir.clone(),
-        prompt,
-        json,
-    };
+    let launch = Launch { source, config_dir: context.config.config_dir.clone(), prompt, shown };
     let code = runtime.block_on(drive(config, launch));
     // A signal during the close ends the process at once: no waiting for a seal that gpg still holds.
     runtime.shutdown_background();
     code
+}
+
+/// The session to work in: a new one, the newest of this directory (`-c`) or the one named (`-r ID`). Every
+/// refusal comes before anything is appended to a session.
+fn source(context: &Context, args: &AgentArgs, workdir: &Path) -> Result<SessionSource> {
+    let sessions_root = context.config.sessions_root.clone();
+    let canonical = workdir.canonicalize().map_err(|source| CliError::Io { path: workdir.to_path_buf(), source })?;
+    if args.continue_last {
+        return Ok(match dfh_session::list_sessions(&sessions_root, Some(&canonical))?.into_iter().next() {
+            Some(newest) => SessionSource::Attach { dir: newest.dir },
+            None => {
+                eprintln!("No earlier session here; starting a new one.");
+                SessionSource::New { sessions_root }
+            }
+        });
+    }
+    match &args.resume {
+        None => Ok(SessionSource::New { sessions_root }),
+        // Stage 5 replaces the list with a picker.
+        Some(None) => {
+            print(&sessions::listing(&sessions_root, &canonical)?)?;
+            Err(CliError::Message("Pass a session id to -r.".into()))
+        }
+        Some(Some(id)) => {
+            let dir = resolve(context, id)?;
+            belongs_here(&dir, &canonical)?;
+            Ok(SessionSource::Attach { dir })
+        }
+    }
+}
+
+/// A session continues only in the directory it was started in: its tool calls, rules and paths refer to it.
+fn belongs_here(session_dir: &Path, workdir: &Path) -> Result<()> {
+    let entries = dfh_session::read_entries(session_dir)?;
+    let recorded = entries.first().and_then(|entry| entry.data["workdir"].as_str());
+    match recorded {
+        Some(recorded) if Path::new(recorded) != workdir => Err(CliError::Message(format!(
+            "The session belongs to {}; start dfir-harness there.",
+            term::line(recorded)
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// A session that another process holds is refused in the session crate's own sentence.
+fn start_error(error: AgentError) -> CliError {
+    match error {
+        AgentError::Session(locked @ SessionError::Locked(_)) => CliError::Session(locked),
+        other => other.into(),
+    }
 }
 
 /// The argument, else stdin when it is not a terminal; empty is a usage error.
@@ -71,9 +125,22 @@ fn prompt(argument: Option<&str>) -> Result<String> {
     Ok(text)
 }
 
+/// What a mode writes to stdout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// The final text.
+    Print,
+    /// A header line, then the events of the one run.
+    Json,
+    /// Responses and every event.
+    Rpc,
+}
+
 /// How the conversation with the agent ended, before the session is closed.
 enum Ending {
     Run(RunOutcome),
+    /// RPC mode: the client closed stdin.
+    Eof,
     Signalled,
     /// The reader of stdout has gone (`… | head -1`).
     Closed,
@@ -81,7 +148,7 @@ enum Ending {
 
 /// What the modes show of the events.
 struct Output {
-    json: bool,
+    shown: Shown,
     stdout_open: bool,
     /// The run has ended; JSON mode prints no event after its `RunEnd`.
     ended: bool,
@@ -92,19 +159,31 @@ struct Output {
 
 /// What `run` passes on to the agent's task.
 struct Launch {
-    sessions_root: PathBuf,
+    source: SessionSource,
     config_dir: PathBuf,
-    prompt: String,
-    json: bool,
+    /// `None` in RPC mode.
+    prompt: Option<String>,
+    shown: Shown,
 }
 
 impl Output {
     /// Shows `event`; returns the outcome when it ends the run.
     fn show(&mut self, event: &Event) -> Result<Option<RunOutcome>> {
-        if let Event::Warning { message } = event {
-            eprintln!("warning: {message}");
+        match self.shown {
+            // In RPC mode a warning is an event like the others.
+            Shown::Rpc => {}
+            Shown::Print | Shown::Json => {
+                if let Event::Warning { message } = event {
+                    eprintln!("warning: {}", term::line(message));
+                }
+            }
         }
-        if self.json && self.stdout_open && !self.ended {
+        let wanted = match self.shown {
+            Shown::Print => false,
+            Shown::Json => !self.ended,
+            Shown::Rpc => true,
+        };
+        if wanted && self.stdout_open {
             self.stdout_open = json::event(event)?;
         }
         self.print.observe(event);
@@ -128,8 +207,8 @@ async fn drive(config: AgentConfig, launch: Launch) -> Result<i32> {
         workdir: config.runner.workdir.clone(),
         ro_paths: config.runner.ro_paths.clone(),
     };
-    let json = launch.json;
-    let source = SessionSource::New { sessions_root: launch.sessions_root };
+    let shown = launch.shown;
+    let source = launch.source;
     if config.hash_inputs && !config.runner.ro_paths.is_empty() {
         // The start hash can take as long as `max_timeout_s`: without this line the tool would look hung.
         eprintln!("inputs: hashing the read-only inputs");
@@ -146,17 +225,17 @@ async fn drive(config: AgentConfig, launch: Launch) -> Result<i32> {
             (start.await, true)
         }
     };
-    let (handle, mut events) = started?;
-    let mut output = Output { json, stdout_open: true, ended: false, print, session_dir: None };
+    let (handle, mut events) = started.map_err(start_error)?;
+    let mut output = Output { shown, stdout_open: true, ended: false, print, session_dir: None };
     let ended = converse(&handle, &mut events, launch.prompt, &mut output, &mut signals, reach, signalled).await;
     let mut code = match &ended {
-        Ok(Ending::Run(RunOutcome::Done)) => 0,
+        Ok(Ending::Run(RunOutcome::Done) | Ending::Eof) => 0,
         Ok(Ending::Signalled) => SIGNALLED,
         Ok(Ending::Run(_) | Ending::Closed) | Err(_) => 1,
     };
     // The run's result is shown before the session closes: a failure to close must not hide it.
     let shown = match &ended {
-        Ok(Ending::Run(outcome)) if !json => output.print.finish(*outcome),
+        Ok(Ending::Run(outcome)) if shown == Shown::Print => output.print.finish(*outcome),
         _ => Ok(()),
     };
     let closed = tokio::select! {
@@ -203,7 +282,7 @@ struct Reach {
 async fn converse(
     handle: &AgentHandle,
     events: &mut UnboundedReceiver<Event>,
-    prompt: String,
+    prompt: Option<String>,
     output: &mut Output,
     signals: &mut Signals,
     reach: Reach,
@@ -221,7 +300,10 @@ async fn converse(
     if signalled || signals.arrived().await {
         return Ok(Ending::Signalled);
     }
-    if output.json && !json::header(&state)? {
+    let Some(prompt) = prompt else {
+        return rpc::serve(handle, events, output, signals).await;
+    };
+    if output.shown == Shown::Json && !json::header(&state)? {
         return Ok(Ending::Closed);
     }
     handle.prompt(prompt, Vec::new());
