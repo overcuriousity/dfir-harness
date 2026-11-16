@@ -362,6 +362,41 @@ fn a_tool_call_that_is_not_json_is_refused_in_one_sentence() {
 }
 
 #[test]
+fn a_start_that_the_probe_refuses_leaves_no_session_and_no_tools_directory() {
+    let env = Env::new();
+    let ran = env.run_tool(&["--ro", "."], r#"{"tool":"read","path":"note.txt"}"#);
+    assert_eq!((ran.code, ran.stdout.as_str()), (1, ""), "{}", ran.stderr);
+    assert!(ran.stderr.starts_with("The working directory ") && ran.stderr.lines().count() == 1, "{}", ran.stderr);
+    assert!(ran.stderr.contains(" lies inside the read-only input "), "{}", ran.stderr);
+    assert_eq!(std::fs::read_dir(env.data.path()).unwrap().count(), 0, "nothing was created");
+}
+
+#[test]
+fn a_start_that_is_refused_once_the_session_exists_leaves_it_closed_and_sealed() {
+    // The session's stored outputs would lie in /tmp, which is known only when the session has its directory.
+    let mut env = Env::new();
+    let tools = tempdir();
+    env.data = tempfile::Builder::new().prefix("run-tool-").tempdir_in("/tmp").unwrap();
+    std::fs::create_dir_all(env.harness_config_dir()).unwrap();
+    std::fs::write(
+        env.harness_config_dir().join("config.toml"),
+        format!("[sandbox]\ntools_dir = \"{}\"\n", tools.path().display()),
+    )
+    .unwrap();
+    let ran = env.run_tool(&[], r#"{"tool":"read","path":"note.txt"}"#);
+    assert_eq!((ran.code, ran.stdout.as_str()), (1, ""), "{}", ran.stderr);
+    let last = ran.stderr.lines().last().unwrap();
+    assert!(last.starts_with("The stored outputs directory ") && last.contains(" lies in /tmp, "), "{}", ran.stderr);
+    let types: Vec<Value> = ran.entries().into_iter().map(|entry| entry["type"].clone()).collect();
+    assert_eq!(types, ["session", "close"]);
+    let seals: Vec<String> = std::fs::read_dir(ran.session_dir().join("seals"))
+        .unwrap()
+        .map(|seal| seal.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(seals.len() == 1 && seals[0].starts_with("2_"), "{seals:?}");
+}
+
+#[test]
 fn the_binary_started_as_a_worker_never_parses_the_command_line() {
     let env = Env::new();
     let output = env.command(&[OsStr::new("__worker"), OsStr::new("probe")]).stdin(Stdio::null()).output().unwrap();
