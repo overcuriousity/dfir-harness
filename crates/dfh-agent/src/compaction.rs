@@ -38,7 +38,27 @@ pub(crate) struct CompactionEntry {
     pub summary: String,
     /// The id of the first entry of the kept part.
     pub first_kept: String,
+    /// No request depends on it, so an entry without it is read like any other.
+    #[serde(default)]
     pub tokens_before: u64,
+}
+
+/// The newest compaction of a branch, as every reader of the branch takes it.
+pub(crate) struct NewestCompaction {
+    /// The index of the `compaction` entry.
+    pub entry: usize,
+    /// The index of the first entry of the kept part.
+    pub start: usize,
+    pub summary: String,
+}
+
+/// `None` without a compaction on `branch`, and when its newest one does not parse: the context is then the
+/// whole branch.
+pub(crate) fn newest_compaction(branch: &[&Entry]) -> Option<NewestCompaction> {
+    let entry = branch.iter().rposition(|entry| entry.ty == EntryType::Compaction)?;
+    let compaction = CompactionEntry::deserialize(&branch[entry].data).ok()?;
+    let start = branch[..entry].iter().position(|kept| kept.id == compaction.first_kept).unwrap_or(entry + 1);
+    Some(NewestCompaction { entry, start, summary: compaction.summary })
 }
 
 /// The reserve is the smaller of 16384 and a quarter of the window; the recent part kept is the smaller of 20000
@@ -123,14 +143,7 @@ pub(crate) fn plan(branch: &[&Entry], context_window: u64) -> Option<(Request, u
 /// Where the context of `branch` starts, and the summary before it: the kept part of the newest compaction, or
 /// the root.
 fn context_start(branch: &[&Entry]) -> (usize, Option<String>) {
-    let Some(index) = branch.iter().rposition(|entry| entry.ty == EntryType::Compaction) else { return (0, None) };
-    match CompactionEntry::deserialize(&branch[index].data) {
-        Ok(compaction) => {
-            let start = branch[..index].iter().position(|entry| entry.id == compaction.first_kept).unwrap_or(index + 1);
-            (start, Some(compaction.summary))
-        }
-        Err(_) => (0, None),
-    }
+    newest_compaction(branch).map_or((0, None), |compacted| (compacted.start, Some(compacted.summary)))
 }
 
 /// The estimate of what an entry adds to the context.
@@ -270,6 +283,33 @@ mod tests {
         let Block::Text { text } = &content[0] else { panic!() };
         assert!(text.starts_with("Earlier summary:\nS\n\nUSER: abcdef "), "{}", &text[..60]);
         assert!(!text.contains(&words(30000)));
+    }
+
+    #[test]
+    fn a_compaction_entry_means_the_same_to_the_next_turn_and_to_the_next_compaction() {
+        let mut log = Log::new();
+        log.message(user(&words(30000)));
+        let kept = log.message(user(&words(100)));
+        log.message(assistant(vec![text_block(&words(100))]));
+        // Without `tokens_before`, which neither reader needs.
+        log.push(EntryType::Compaction, json!({"summary": "S", "first_kept": kept}));
+        log.message(user(&words(1500)));
+        log.message(assistant(vec![text_block(&words(1500))]));
+        let branch = log.branch();
+        let model = crate::context::tests::model(dfh_provider::Api::Openai, true);
+        let options = crate::context::BuildOptions {
+            system_prompt: "S",
+            profile: crate::policy::Profile::Analysis,
+            model: &model,
+            replay_thinking: true,
+        };
+        let turn = crate::context::build_request(&branch, &options);
+        assert_eq!(turn.messages[..2], [user("Summary of the earlier conversation:\nS"), user(&words(100))]);
+        let (request, cut) = plan(&branch, 8192).unwrap();
+        assert_eq!(cut, 5);
+        let Message::User { content } = &request.messages[0] else { panic!() };
+        let Block::Text { text } = &content[0] else { panic!() };
+        assert!(text.starts_with(&format!("Earlier summary:\nS\n\nUSER: {}", words(100))), "{}", &text[..60]);
     }
 
     #[test]

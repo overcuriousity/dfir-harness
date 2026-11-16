@@ -232,6 +232,23 @@ fn thinking_without_a_signature_or_from_another_model_is_dropped() {
 }
 
 #[test]
+fn a_redacted_thinking_block_of_another_model_is_dropped() {
+    let redacted = |data: &str| Block::Thinking { text: String::new(), signature: None, redacted: Some(data.into()) };
+    let signed_too =
+        Block::Thinking { text: "t".into(), signature: Some("sig".into()), redacted: Some("opaque-signed".into()) };
+    let body = body_of(vec![
+        user("q"),
+        assistant_by("other", vec![redacted("opaque-foreign"), signed_too, text("a")]),
+        user("r"),
+        assistant(vec![redacted("opaque-own"), text("b")]),
+    ]);
+    assert_eq!(body["messages"][1]["content"], json!([{"type":"text","text":"a"}]));
+    assert_eq!(body["messages"][3]["content"][0], json!({"type":"redacted_thinking","data":"opaque-own"}));
+    let sent = body.to_string();
+    assert!(!sent.contains("opaque-foreign") && !sent.contains("opaque-signed") && !sent.contains("sig"), "{sent}");
+}
+
+#[test]
 fn a_redacted_thinking_block_is_replayed_as_redacted_thinking() {
     let redacted = Block::Thinking { text: String::new(), signature: None, redacted: Some("opaque".into()) };
     let body = body_of(vec![user("q"), assistant(vec![redacted, text("a")])]);

@@ -8,7 +8,7 @@ use common::Rig;
 use dfh_agent::{Rebuilder, TreeNode};
 use dfh_provider::testkit::Reply;
 use dfh_session::merkle::parse_hex;
-use dfh_session::{EntryType, RequestRebuilder, VerifyOptions, verify};
+use dfh_session::{EntryType, VerifyOptions, verify};
 
 fn text(t: &str) -> Reply {
     Reply::Text(t.into())
@@ -171,12 +171,28 @@ async fn a_branched_session_verifies_and_its_request_hashes_rebuild() {
     assert_eq!(requests.len(), 5);
     for index in requests {
         let logged = parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
-        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
     }
     let report =
         verify(&session_dir, &VerifyOptions { gpg: None, seal_dir: None, rebuilder: Some(&Rebuilder) }).unwrap();
     assert_eq!(report.exit_code(), 0, "{}", report.render(true));
     assert!(!report.render(true).contains("request_"), "{}", report.render(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_state_counts_the_context_of_the_branch_the_leaf_is_on() {
+    let mut rig = Rig::new(vec![text("answer A")]).await;
+    rig.run("question A").await;
+    let context_tokens = |rig: &Rig| {
+        let handle = rig.handle().clone();
+        async move { handle.state().await.unwrap().context_tokens }
+    };
+    // The fake server reports 100 tokens in and 20 out.
+    assert_eq!((context_tokens(&rig).await, context_tokens(&rig).await), (120, 120));
+    rig.handle().branch(nth(&rig, EntryType::Message, 0)).await.unwrap();
+    assert_eq!(context_tokens(&rig).await, 3, "the question alone, estimated");
+    rig.handle().label(nth(&rig, EntryType::Session, 0), Some("start".into())).await.unwrap();
+    assert_eq!(context_tokens(&rig).await, 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -198,7 +214,7 @@ async fn a_label_written_during_a_run_is_kept_and_the_run_goes_on() {
     let entries = dfh_session::read_entries(&session_dir).unwrap();
     for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.ty == EntryType::ModelRequest) {
         let logged = parse_hex(entry.data["body_sha256"].as_str().unwrap()).unwrap();
-        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
     }
 }
 

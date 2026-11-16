@@ -1,7 +1,8 @@
 //! The run loop: turns, the reply of each, and the tool calls of a reply.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dfh_provider::{
     Block, Message, ProviderError, StopReason, StreamEvent, Usage, body_bytes, is_thinking_binding_error, request_body,
@@ -13,14 +14,17 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use super::compact::Compacted;
-use super::{Core, Prompt, append, lock};
+use super::{Active, Core, Prompt, append, lock};
 use crate::compaction::{budget, needs_compaction};
-use crate::context::{BuildOptions, CONTEXT_BUILDER_VERSION, build_request, context_tokens};
+use crate::context::{BuildOptions, CONTEXT_BUILDER_VERSION, Context};
 use crate::entries::{ModelRequestEntry, Purpose};
 use crate::error::{AgentError, Result};
 use crate::events::{DeltaKind, Event, RunOutcome};
 use crate::runner::{ToolCall, ToolOutcome};
 use crate::tools::{parse_tool_call, tool_list};
+
+const OUTPUT_EVENT_BYTES: usize = 8 * 1024;
+const OUTPUT_EVENT_EVERY: Duration = Duration::from_millis(50);
 
 const CUT_OFF: &str = "The reply was cut off at the output limit before this call was complete. Issue it again.";
 
@@ -135,7 +139,7 @@ impl Core {
         let mut compacted = false;
         let mut summarised = false;
         loop {
-            let tokens = context_tokens(&lock(&self.session).branch());
+            let (tokens, mut body) = self.next_request(&active, *replay).await?;
             if !compacted && needs_compaction(tokens, &budget(active.config.context_window)) {
                 compacted = true;
                 match self.compact(cancel).await? {
@@ -146,17 +150,10 @@ impl Core {
                         self.emit(Event::Warning { message: AgentError::Compaction(why).to_string() });
                     }
                 }
+                if summarised {
+                    body = self.next_request(&active, *replay).await?.1;
+                }
             }
-            let body = {
-                let session = lock(&self.session);
-                let options = BuildOptions {
-                    system_prompt: &self.system_prompt,
-                    profile: self.profile,
-                    model: &active.config,
-                    replay_thinking: *replay,
-                };
-                request_body(&active.config, &build_request(&session.branch(), &options))
-            };
             self.log_request(&body, Purpose::Turn, *replay).await?;
             if !started {
                 self.emit(Event::MessageStart { role: "assistant".into() });
@@ -207,6 +204,24 @@ impl Core {
             };
             return Ok(Some(received.into_error(&active.config.model, failed)));
         }
+    }
+
+    /// The tokens the context takes and the body of the request for it, from one reading of the branch on a
+    /// blocking thread.
+    async fn next_request(&self, active: &Arc<Active>, replay_thinking: bool) -> Result<(u64, Value)> {
+        let (session, size, active) = (self.session.clone(), self.context_size.clone(), active.clone());
+        let (system_prompt, profile) = (self.system_prompt.clone(), self.profile);
+        tokio::task::spawn_blocking(move || {
+            let session = lock(&session);
+            let context = Context::read(&session.branch());
+            let tokens = size.note(&session, context.tokens());
+            drop(session);
+            let options =
+                BuildOptions { system_prompt: &system_prompt, profile, model: &active.config, replay_thinking };
+            (tokens, request_body(&active.config, &context.into_request(&options)))
+        })
+        .await
+        .map_err(AgentError::Task)
     }
 
     pub(super) async fn log_request(&self, body: &Value, purpose: Purpose, thinking_replayed: bool) -> Result<()> {
@@ -262,19 +277,28 @@ impl Core {
     }
 
     /// Runs a call; its `ToolStart` comes from the runner's call hook once the `tool_call` entry is written, which
-    /// is also when the call has its id (output only flows after that).
+    /// is also when the call has its id (output only flows after that). Output is shown in events of at most
+    /// `OUTPUT_EVENT_BYTES`, a smaller rest every `OUTPUT_EVENT_EVERY`: the event channel has no bound of its own.
     async fn execute(&self, call: &Call<'_>, parsed: ToolCall, cancel: &CancellationToken) -> Result<()> {
-        let mut decoder = Utf8Stream::default();
+        let output = Mutex::new(OutputBuffer::default());
+        let show = |text: String| self.emit(Event::ToolOutput { call: lock(&self.current_call).clone(), text });
         let outcome = {
-            let mut on_output = |bytes: &[u8]| {
-                let text = decoder.push(bytes);
-                if !text.is_empty() {
-                    self.emit(Event::ToolOutput { call: lock(&self.current_call).clone(), text });
+            let mut on_output = |bytes: &[u8]| lock(&output).push(bytes).into_iter().for_each(show);
+            let run = self.runner.run(parsed, Some(call.id.to_owned()), cancel, &mut on_output);
+            tokio::pin!(run);
+            let mut tick = tokio::time::interval(OUTPUT_EVENT_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    outcome = &mut run => break outcome?,
+                    _ = tick.tick() => {
+                        let waiting = lock(&output).take();
+                        waiting.into_iter().for_each(show);
+                    }
                 }
-            };
-            self.runner.run(parsed, Some(call.id.to_owned()), cancel, &mut on_output).await?
+            }
         };
-        let rest = decoder.finish();
+        let rest = lock(&output).finish();
         if !rest.is_empty() {
             self.emit(Event::ToolOutput { call: outcome.call.clone(), text: rest });
         }
@@ -343,6 +367,37 @@ impl Received {
     }
 }
 
+/// The output of a call that no event has shown yet.
+#[derive(Default)]
+struct OutputBuffer {
+    decoder: Utf8Stream,
+    text: String,
+}
+
+impl OutputBuffer {
+    /// Adds `bytes` and returns every full piece, each cut between two characters.
+    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.text.push_str(&self.decoder.push(bytes));
+        let mut full = Vec::new();
+        while self.text.len() >= OUTPUT_EVENT_BYTES {
+            let rest = self.text.split_off(self.text.floor_char_boundary(OUTPUT_EVENT_BYTES));
+            full.push(std::mem::replace(&mut self.text, rest));
+        }
+        full
+    }
+
+    fn take(&mut self) -> Option<String> {
+        (!self.text.is_empty()).then(|| std::mem::take(&mut self.text))
+    }
+
+    /// What is left at the end of the output, an incomplete character included.
+    fn finish(&mut self) -> String {
+        let mut text = std::mem::take(&mut self.text);
+        text.push_str(&self.decoder.finish());
+        text
+    }
+}
+
 /// Turns output chunks into text without splitting a character that straddles two chunks.
 #[derive(Default)]
 struct Utf8Stream {
@@ -398,6 +453,22 @@ mod tests {
         shown.push_str(&stream.finish());
         assert_eq!(shown, "aé€😀");
         assert_eq!(stream.push(b"\xff ok"), "\u{fffd} ok");
+    }
+
+    #[test]
+    fn buffered_output_comes_out_in_full_pieces_and_a_rest_with_nothing_lost() {
+        let mut buffer = OutputBuffer::default();
+        let text = "€".repeat(OUTPUT_EVENT_BYTES);
+        let (head, tail) = text.as_bytes().split_at(OUTPUT_EVENT_BYTES + 1);
+        assert_eq!(buffer.push(b"ab"), Vec::<String>::new());
+        let mut pieces = buffer.push(head);
+        pieces.extend(buffer.push(tail));
+        assert!(pieces.iter().all(|piece| piece.len() > OUTPUT_EVENT_BYTES - 4 && piece.len() <= OUTPUT_EVENT_BYTES));
+        pieces.extend(buffer.take());
+        assert_eq!(buffer.take(), None);
+        assert_eq!(buffer.push(b"z\xe2\x82"), Vec::<String>::new());
+        pieces.push(buffer.finish());
+        assert_eq!(pieces.concat(), format!("ab{text}z\u{fffd}"));
     }
 
     #[test]

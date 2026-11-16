@@ -453,18 +453,26 @@ fn parse_authority(authority: &str, default_port: Option<u16>) -> Option<Target>
     Some(Target { host, port })
 }
 
-fn load_rules(allow: &AllowFile) -> Rules {
-    allow.load().unwrap_or_else(|error| {
-        // Without rules every connection that is not public asks: the broken file costs questions, not safety.
-        tracing::warn!(%error, "the allow file could not be loaded; deciding connections without its rules");
-        Rules::default()
-    })
+/// Without rules every connection that is not public asks: a broken file costs questions, not safety.
+async fn load_rules(allow: &AllowFile) -> Rules {
+    let allow = allow.clone();
+    match tokio::task::spawn_blocking(move || allow.load()).await {
+        Ok(Ok(rules)) => rules,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "the allow file could not be loaded; deciding connections without its rules");
+            Rules::default()
+        }
+        Err(error) => {
+            tracing::warn!(%error, "reading the allow file failed; deciding connections without its rules");
+            Rules::default()
+        }
+    }
 }
 
 /// Decides the connection; on allow, the one address that was checked and will be connected to.
 async fn authorize(shared: &Shared, target: &Target, meter: &mut Meter) -> std::result::Result<SocketAddr, Refusal> {
     let config = &shared.config;
-    let rules = load_rules(&config.allow);
+    let rules = load_rules(&config.allow).await;
     let decide_for =
         |private| decide(config.profile, config.mode, &rules, &PolicyRequest::Connect { host: &target.host, private });
     // As if private: only a profile, the mode or a listed host decide before the name is resolved.

@@ -118,13 +118,15 @@ fn reaches(outer: &Path, inner: &Path) -> bool {
 }
 
 /// A path as one field of a line: a backslash doubled, every control byte and every byte that is not part of
-/// valid UTF-8 as `\xHH`, so that a name cannot break or forge a line.
+/// valid UTF-8 as `\xHH`, so that a name cannot break or forge a line. A `>` after ` -` is written `\x3e`, so
+/// that no field holds ` ->` and the first ` -> ` of a link line is the one between its path and its target.
 fn escape(path: &OsStr) -> String {
     let mut shown = String::new();
     for chunk in path.as_bytes().utf8_chunks() {
         for c in chunk.valid().chars() {
             match c {
                 '\\' => shown.push_str("\\\\"),
+                '>' if shown.ends_with(" -") => shown.push_str("\\x3e"),
                 c if c.is_ascii_control() => {
                     let _ = write!(shown, "\\x{:02x}", u32::from(c));
                 }
@@ -199,6 +201,33 @@ mod tests {
         assert_eq!(files, 1);
         assert!(listing.contains(&format!("link  0  {0}/link -> {0}/real\n", base.display())), "{listing}");
         assert_eq!(listing.matches("  3  ").count(), 1, "{listing}");
+    }
+
+    #[test]
+    fn a_link_line_reads_one_way_whatever_the_names_hold() {
+        let listing_of = |name: &str, target: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(target, dir.path().join(name)).unwrap();
+            let BuiltinResult::Hashed { listing, .. } = hash_tree(&[dir.path().to_path_buf()]) else {
+                panic!("not hashed");
+            };
+            listing.replace(&format!("{}/", dir.path().display()), "")
+        };
+        assert_eq!(listing_of("a -> b", "c"), "link  0  a -\\x3e b -> c\n");
+        assert_eq!(listing_of("a", "b -> c"), "link  0  a -> b -\\x3e c\n");
+        assert_eq!(listing_of("a ->", " -> c"), "link  0  a -\\x3e ->  -\\x3e c\n");
+        // What is not ` ->` stays as it is, and a name that spells the escape is told from it by its backslash.
+        assert_eq!(listing_of("a->b - > -", "> -\\x3e"), "link  0  a->b - > - -> > -\\\\x3e\n");
+    }
+
+    #[test]
+    fn a_file_name_with_an_arrow_is_written_as_it_would_be_in_a_link_line() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("x -> y"), "abc").unwrap();
+        let BuiltinResult::Hashed { listing, .. } = hash_tree(&[dir.path().to_path_buf()]) else {
+            panic!("not hashed");
+        };
+        assert_eq!(listing, format!("{ABC}  3  {}/x -\\x3e y\n", dir.path().display()));
     }
 
     #[test]

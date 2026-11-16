@@ -145,10 +145,112 @@ impl RequestRebuilder for Rebuilder {
         self.version
     }
 
-    fn rebuild(&self, entries: &[Entry], index: usize) -> Option<Hash> {
-        assert_eq!(entries[index].ty, dfh_session::EntryType::ModelRequest);
+    fn rebuild(&self, _branch: &[&Entry], request: &Entry) -> Option<Hash> {
+        assert_eq!(request.ty, dfh_session::EntryType::ModelRequest);
         self.hash
     }
+}
+
+/// Answers with the logged hash and keeps the ids of each branch it was given, with the request's id last.
+#[derive(Default)]
+struct Recording {
+    seen: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl RequestRebuilder for Recording {
+    fn builder_version(&self) -> u32 {
+        1
+    }
+
+    fn rebuild(&self, branch: &[&Entry], request: &Entry) -> Option<Hash> {
+        let mut ids: Vec<String> = branch.iter().map(|entry| entry.id.clone()).collect();
+        ids.push(request.id.clone());
+        self.seen.lock().unwrap().push(ids);
+        dfh_session::merkle::parse_hex(request.data["body_sha256"].as_str()?)
+    }
+}
+
+/// A session whose entries are `(type, parent)` in order, with the ids `a0000000`, `a0000001` …; a parent is the
+/// number of an entry.
+fn session_with_parents(dir: &Path, shape: &[(&str, Option<u64>)]) -> std::path::PathBuf {
+    let session = dir.join("20261112T104000000Z_6f1c2a3e-0000-4000-8000-000000000003");
+    std::fs::create_dir_all(session.join("blobs")).unwrap();
+    std::fs::create_dir_all(session.join("seals")).unwrap();
+    let request = json!({"body_sha256": hex::encode([7u8; 32]), "model": "m", "sampling": {}, "builder": 1,
+                         "purpose": "turn", "thinking_replayed": false});
+    let mut log = String::new();
+    for (seq, (ty, parent)) in (0..).zip(shape) {
+        let data = if *ty == "model_request" { request.clone() } else { json!({}) };
+        let mut line = entry(seq, ty, seq * 10, data);
+        line["parent"] = parent.map_or(serde_json::Value::Null, |parent| json!(format!("a{parent:07}")));
+        log.push_str(&canonical_json(&line));
+        log.push('\n');
+    }
+    std::fs::write(session.join("log.jsonl"), log).unwrap();
+    session
+}
+
+#[test]
+fn the_rebuilder_is_given_the_branch_of_each_request_root_first() {
+    let dir = tempfile::TempDir::new().unwrap();
+    // Two branches from entry 1, written in turns, and a third from the root.
+    let shape = [
+        ("session", None),
+        ("message", Some(0)),
+        ("model_request", Some(1)),
+        ("message", Some(2)),
+        ("message", Some(1)),
+        ("model_request", Some(4)),
+        ("model_request", Some(3)),
+        ("label", Some(6)),
+        ("model_request", Some(5)),
+        ("model_request", Some(0)),
+        ("model_request", Some(7)),
+    ];
+    let session = session_with_parents(dir.path(), &shape);
+    let recording = Recording::default();
+    let report = verify(&session, &VerifyOptions { gpg: None, seal_dir: None, rebuilder: Some(&recording) }).unwrap();
+    assert!(codes(&report, Level::Fail).is_empty(), "{}", report.render(true));
+    assert_eq!(codes(&report, Level::Warn), BTreeSet::from(["no_seals"]));
+    let seen: Vec<Vec<u64>> = recording
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|ids| ids.iter().map(|id| id[1..].parse().unwrap()).collect())
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            vec![0, 1, 2],
+            vec![0, 1, 4, 5],
+            vec![0, 1, 2, 3, 6],
+            vec![0, 1, 4, 5, 8],
+            vec![0, 9],
+            vec![0, 1, 2, 3, 6, 7, 10]
+        ]
+    );
+}
+
+#[test]
+fn a_request_whose_branch_is_broken_is_not_given_to_the_rebuilder() {
+    let dir = tempfile::TempDir::new().unwrap();
+    // The parent of entry 1 comes after it; entry 4 has no parent; the last request is whole.
+    let shape = [
+        ("session", None),
+        ("message", Some(3)),
+        ("model_request", Some(1)),
+        ("message", Some(0)),
+        ("model_request", None),
+        ("model_request", Some(3)),
+    ];
+    let session = session_with_parents(dir.path(), &shape);
+    let recording = Recording::default();
+    let report = verify(&session, &VerifyOptions { gpg: None, seal_dir: None, rebuilder: Some(&recording) }).unwrap();
+    let unrebuilt: Vec<Option<u64>> =
+        report.findings.iter().filter(|finding| finding.code == "request_unrebuilt").map(|f| f.seq).collect();
+    assert_eq!(unrebuilt, [Some(2)]);
+    assert_eq!(*recording.seen.lock().unwrap(), [vec!["a0000004"], vec!["a0000000", "a0000003", "a0000005"]]);
 }
 
 fn session_with_a_request(dir: &Path, body_sha256: &Hash) -> std::path::PathBuf {

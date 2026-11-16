@@ -7,11 +7,11 @@ mod common;
 use std::time::Duration;
 
 use common::{Rig, kinds, model};
-use dfh_agent::{AgentConfig, Event, Rebuilder, RunOutcome, SUMMARY_SYSTEM};
+use dfh_agent::{AgentConfig, Event, RunOutcome, SUMMARY_SYSTEM};
 use dfh_provider::Api;
 use dfh_provider::testkit::Reply;
+use dfh_session::EntryType;
 use dfh_session::merkle::parse_hex;
-use dfh_session::{EntryType, RequestRebuilder};
 use serde_json::{Value, json};
 
 fn text(t: &str) -> Reply {
@@ -262,7 +262,7 @@ async fn compaction_request_hashes_rebuild_in_verify() {
     assert_eq!(purposes, ["turn", "turn", "turn", "compaction", "turn", "turn", "compaction"]);
     for index in requests {
         let logged = parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
-        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
     }
 }
 

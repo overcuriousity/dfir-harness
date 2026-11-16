@@ -225,6 +225,22 @@ impl Drop for Rig {
     }
 }
 
+/// The hash `verify`'s rebuilder gives for the request at `index`, from the branch that ends at its parent;
+/// `None` also when there is no such entry or its branch is broken.
+pub fn rebuilt(entries: &[Entry], index: usize) -> Option<dfh_session::Hash> {
+    use dfh_session::RequestRebuilder;
+    let request = entries.get(index)?;
+    let mut branch = Vec::new();
+    let mut next = request.parent.as_deref();
+    while let Some(id) = next {
+        let entry = entries[..index].iter().find(|entry| entry.id == id)?;
+        branch.push(entry);
+        next = entry.parent.as_deref();
+    }
+    branch.reverse();
+    dfh_agent::Rebuilder.rebuild(&branch, request)
+}
+
 /// The `type` of each event.
 pub fn kinds(events: &[Event]) -> Vec<String> {
     events.iter().map(|event| serde_json::to_value(event).unwrap()["type"].as_str().unwrap().to_string()).collect()

@@ -765,6 +765,38 @@ async fn the_api_key_in_an_error_event_of_the_stream_is_replaced() {
 }
 
 #[tokio::test]
+async fn an_unknown_stop_reason_is_shown_without_the_api_key_and_cut_to_200_characters() {
+    let reason = format!("{}{KEY}{}", "x".repeat(190), "y".repeat(100));
+    let shown = format!("`{}[api key]y`", "x".repeat(190));
+    let openai = format!(r#"{{"choices":[{{"index":0,"delta":{{}},"finish_reason":"{reason}"}}]}}"#);
+    match run_with_key(Api::Openai, KEY, vec![Reply::Sse(vec![openai])]).await {
+        Err(ProviderError::Protocol(text)) => {
+            assert_eq!(text, format!("the server ended the reply with {shown}"));
+        }
+        other => panic!("{other:?}"),
+    }
+    let stop = |delta: &str| {
+        let start = r#"{"type":"message_start","message":{"model":"m","usage":{"input_tokens":1}}}"#.to_string();
+        let delta = format!(r#"{{"type":"message_delta","delta":{delta},"usage":{{"output_tokens":1}}}}"#);
+        Reply::Sse(vec![start, delta, r#"{"type":"message_stop"}"#.to_string()])
+    };
+    let error = |outcome| match outcome {
+        Ok(Message::Assistant { stop: StopReason::Error, error: Some(error), .. }) => error,
+        other => panic!("{other:?}"),
+    };
+    let unknown = stop(&format!(r#"{{"stop_reason":"{reason}"}}"#));
+    assert_eq!(
+        error(run_with_key(Api::Anthropic, KEY, vec![unknown]).await),
+        format!("The model ended the reply with {shown}.")
+    );
+    let refusal = stop(&format!(r#"{{"stop_reason":"refusal","stop_details":{{"category":"{reason}"}}}}"#));
+    assert_eq!(
+        error(run_with_key(Api::Anthropic, KEY, vec![refusal]).await),
+        format!("The model declined the request ({}[api key]y).", "x".repeat(190))
+    );
+}
+
+#[tokio::test]
 async fn an_empty_or_absent_api_key_replaces_nothing() {
     for api in APIS {
         match run_with_key(api, "", vec![raw(401, &[], "no key given")]).await {

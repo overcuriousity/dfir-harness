@@ -68,7 +68,7 @@ fn assert_all_rebuild(entries: &[Entry], expected: usize) {
     let requests = requests(entries);
     assert_eq!(requests.len(), expected, "{entries:?}");
     for (index, logged) in requests {
-        assert_eq!(Rebuilder.rebuild(entries, index), Some(logged), "the request at {index}");
+        assert_eq!(common::rebuilt(entries, index), Some(logged), "the request at {index}");
     }
 }
 
@@ -140,7 +140,7 @@ async fn a_changed_message_no_longer_rebuilds() {
     let requests = requests(&entries);
     assert_eq!(requests.len(), 2);
     for (index, logged) in requests {
-        let rebuilt = Rebuilder.rebuild(&entries, index);
+        let rebuilt = common::rebuilt(&entries, index);
         assert!(rebuilt.is_some_and(|hash| hash != logged), "the request at {index}: {rebuilt:?}");
     }
 }
@@ -190,16 +190,16 @@ fn small_log(session_model: bool, request: Value) -> Vec<Entry> {
 fn a_request_of_another_builder_version_is_not_rebuilt() {
     let entries = small_log(true, json!({}));
     let logged = parse_hex(entries[2].data["body_sha256"].as_str().unwrap()).unwrap();
-    assert_eq!(Rebuilder.rebuild(&entries, 2), Some(logged));
+    assert_eq!(common::rebuilt(&entries, 2), Some(logged));
     assert_eq!(Rebuilder.builder_version(), dfh_agent::CONTEXT_BUILDER_VERSION);
-    assert_eq!(Rebuilder.rebuild(&small_log(true, json!({"builder": 2})), 2), None);
+    assert_eq!(common::rebuilt(&small_log(true, json!({"builder": 2})), 2), None);
 }
 
 #[test]
 fn a_compaction_request_or_a_session_without_a_model_is_not_rebuilt() {
-    assert_eq!(Rebuilder.rebuild(&small_log(true, json!({"purpose": "compaction"})), 2), None);
-    assert_eq!(Rebuilder.rebuild(&small_log(false, json!({})), 2), None);
+    assert_eq!(common::rebuilt(&small_log(true, json!({"purpose": "compaction"})), 2), None);
+    assert_eq!(common::rebuilt(&small_log(false, json!({})), 2), None);
     // Not a request, and an index past the end.
-    assert_eq!(Rebuilder.rebuild(&small_log(true, json!({})), 1), None);
-    assert_eq!(Rebuilder.rebuild(&small_log(true, json!({})), 3), None);
+    assert_eq!(common::rebuilt(&small_log(true, json!({})), 1), None);
+    assert_eq!(common::rebuilt(&small_log(true, json!({})), 3), None);
 }

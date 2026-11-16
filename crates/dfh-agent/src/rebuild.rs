@@ -1,11 +1,9 @@
 //! `verify`'s rebuilder (I7): the hash of the body a `model_request` entry must have had, from the log alone (D17).
 //!
-//! The request at `index` was built from the branch at the time it was logged: the path from its `parent` to the
-//! root. The system prompt, profile and model come from the newest `session`, `resume` or `model_change` entry on
+//! A request was built from the branch at the time it was logged: the path from the root to its `parent`, which
+//! `verify` hands over. The system prompt, profile and model come from the newest `session`, `resume` or `model_change` entry on
 //! that path, whether thinking was replayed from the entry itself (D24). The model's `ModelConfig` is filled from
 //! the logged identity alone: `request_body` reads neither the API key, the proxy nor the idle timeout.
-
-use std::collections::HashMap;
 
 use dfh_provider::{ModelConfig, body_bytes, request_body};
 use dfh_session::{Entry, EntryType, Hash, RequestRebuilder};
@@ -37,16 +35,17 @@ impl RequestRebuilder for Rebuilder {
         CONTEXT_BUILDER_VERSION
     }
 
-    /// `None` for an entry that is not a request of this builder version, a request with no model before it,
-    /// and a broken parent chain (which `verify` reports by itself).
-    fn rebuild(&self, entries: &[Entry], index: usize) -> Option<Hash> {
-        let entry = entries.get(index).filter(|entry| entry.ty == EntryType::ModelRequest)?;
-        let request = ModelRequestEntry::deserialize(&entry.data).ok()?;
+    /// `None` for an entry that is not a request of this builder version, and for a request with no model before
+    /// it.
+    fn rebuild(&self, branch: &[&Entry], request: &Entry) -> Option<Hash> {
+        if request.ty != EntryType::ModelRequest {
+            return None;
+        }
+        let request = ModelRequestEntry::deserialize(&request.data).ok()?;
         if request.builder != CONTEXT_BUILDER_VERSION {
             return None;
         }
-        let branch = branch(&entries[..index], entry.parent.as_deref())?;
-        let (identity, system_prompt, profile) = basis(&branch)?;
+        let (identity, system_prompt, profile) = basis(branch)?;
         let system_prompt = system_prompt.as_str();
         let model = ModelConfig {
             name: identity.name,
@@ -65,10 +64,10 @@ impl RequestRebuilder for Rebuilder {
             Purpose::Turn => {
                 let options =
                     BuildOptions { system_prompt, profile, model: &model, replay_thinking: request.thinking_replayed };
-                build_request(&branch, &options)
+                build_request(branch, &options)
             }
             // What a compaction summarises follows from the branch and the window alone.
-            Purpose::Compaction => plan(&branch, model.context_window)?.0,
+            Purpose::Compaction => plan(branch, model.context_window)?.0,
         };
         let body = request_body(&model, &built);
         Some(Sha256::digest(body_bytes(&body)).into())
@@ -89,22 +88,4 @@ pub(crate) fn basis(branch: &[&Entry]) -> Option<(ModelIdentity, String, Profile
     let system_prompt = bases.iter().find_map(|basis| basis.system_prompt.clone())?;
     let profile = bases.iter().find_map(|basis| basis.profile)?;
     Some((identity, system_prompt, profile))
-}
-
-/// The entries from the root to `leaf`, root first, following `parent` within `entries`; `None` when a parent is
-/// missing or does not come before its child.
-fn branch<'a>(entries: &'a [Entry], leaf: Option<&str>) -> Option<Vec<&'a Entry>> {
-    let positions: HashMap<&str, usize> =
-        entries.iter().enumerate().map(|(position, entry)| (entry.id.as_str(), position)).collect();
-    let mut path = Vec::new();
-    let mut before = entries.len();
-    let mut next = leaf;
-    while let Some(id) = next {
-        let position = *positions.get(id).filter(|&&position| position < before)?;
-        path.push(&entries[position]);
-        before = position;
-        next = entries[position].parent.as_deref();
-    }
-    path.reverse();
-    Some(path)
 }

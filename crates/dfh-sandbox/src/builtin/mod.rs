@@ -55,7 +55,8 @@ pub enum BuiltinResult {
     /// One line per regular file (`<sha256>  <size>  <path>`), link (`link  0  <path> -> <target>`), other special
     /// file such as a fifo (`special  0  <path>`), directory on another device than its root, not entered
     /// (`mount  0  <path>`), and entry that could not be read (`error  <errno name>  <path>`), sorted by path. A path
-    /// has `\` written `\\` and each control byte or byte that is not valid UTF-8 written `\xHH`. `files` and
+    /// (and a link target) has `\` written `\\`, each control byte or byte that is not valid UTF-8 written `\xHH`,
+    /// and a `>` that follows ` -` written `\x3e`: the first ` -> ` of a link line ends its path. `files` and
     /// `bytes` count regular files only; `errors` counts the error lines; `mounts` the mount lines of directories
     /// that are not walked as a root of their own, whose contents are not hashed.
     Hashed {

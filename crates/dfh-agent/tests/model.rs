@@ -10,8 +10,8 @@ use common::{Rig, model};
 use dfh_agent::{AgentConfig, Event, Rebuilder, RunOutcome};
 use dfh_provider::testkit::{FakeServer, Reply};
 use dfh_provider::{Api, ModelConfig};
+use dfh_session::EntryType;
 use dfh_session::merkle::parse_hex;
-use dfh_session::{EntryType, RequestRebuilder};
 use serde_json::{Value, json};
 
 fn text(t: &str) -> Reply {
@@ -127,6 +127,55 @@ async fn thinking_from_the_previous_model_is_not_replayed() {
     assert!(body.contains("first") && !body.contains("c2lnbmVk") && !body.contains("let me see"), "{body}");
 }
 
+/// A reply that starts with a redacted thinking block, in the Anthropic format.
+fn redacted_thinking_reply() -> Reply {
+    let frames = [
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant",
+            "model":"fake-model","content":[],"stop_reason":null,"stop_sequence":null,
+            "usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"redacted_thinking","data":"b3BhcXVl"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"first"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},
+            "usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ];
+    Reply::Sse(frames.iter().map(Value::to_string).collect())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redacted_thinking_goes_back_to_the_model_that_wrote_it_and_to_no_other() {
+    let (mut rig, other) = two_models(
+        vec![redacted_thinking_reply(), text("again"), text("back")],
+        vec![text("two")],
+        Api::Anthropic,
+        |_, _| {},
+    )
+    .await;
+    rig.run("one").await;
+    assert_eq!(of_type(&rig, EntryType::Message)[1]["content"][0]["redacted"], "b3BhcXVl", "the log keeps it");
+    rig.run("two").await;
+    let replayed = &rig.server.requests()[1]["messages"][1]["content"][0];
+    assert_eq!(replayed, &json!({"type": "redacted_thinking", "data": "b3BhcXVl"}));
+    rig.handle().set_model("second".into()).await.unwrap();
+    rig.run("three").await;
+    let body = other.requests()[0].to_string();
+    assert!(body.contains("first") && !body.contains("b3BhcXVl") && !body.contains("redacted_thinking"), "{body}");
+    // Back at the model that wrote it: the change in between has broken the block's binding (D24).
+    rig.handle().set_model("local".into()).await.unwrap();
+    rig.run("four").await;
+    let body = rig.server.requests()[2].to_string();
+    assert!(body.contains("first") && !body.contains("b3BhcXVl"), "{body}");
+    let entries = rig.entries();
+    for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.ty == EntryType::ModelRequest) {
+        let logged = parse_hex(entry.data["body_sha256"].as_str().unwrap()).unwrap();
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_without_image_input_gets_placeholders_for_earlier_images() {
     let (mut rig, other) = two_models(vec![text("a picture")], vec![text("ok")], Api::Openai, |local, second| {
@@ -162,8 +211,63 @@ async fn request_hashes_after_a_model_change_rebuild_in_verify() {
     assert_eq!(requests.len(), 3);
     for index in requests {
         let logged = parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
-        assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged), "the request at {index}");
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_rebuilds_every_request_after_two_compactions_across_a_model_change() {
+    let long = |tag: &str| format!("{tag} {}", "abcdef ".repeat(650));
+    let (mut rig, other) = two_models(
+        vec![text("first answer"), text("second answer"), text("SUMMARY ONE"), text("fifth answer")],
+        vec![text("third answer"), text("SUMMARY TWO"), text("fourth answer")],
+        Api::Openai,
+        |local, second| {
+            // The recent part kept is 1228 tokens: each long prompt alone.
+            local.context_window = 4096;
+            second.context_window = 4096;
+            second.sampling.insert("temperature".into(), json!(0.2));
+        },
+    )
+    .await;
+    rig.run("first question").await;
+    rig.run(&long("second question")).await;
+    rig.handle().compact().await.unwrap();
+    rig.handle().set_model("second".into()).await.unwrap();
+    rig.run(&long("third question")).await;
+    rig.handle().compact().await.unwrap();
+    rig.run("fourth question").await;
+    rig.handle().set_model("local".into()).await.unwrap();
+    rig.run("fifth question").await;
+    let asked = other.requests()[1]["messages"][1]["content"].as_str().unwrap().to_string();
+    assert!(asked.starts_with("Earlier summary:\nSUMMARY ONE\n\nUSER: second question"), "{}", &asked[..80]);
+    let last = rig.server.requests()[3].to_string();
+    assert!(last.contains("SUMMARY TWO") && !last.contains("SUMMARY ONE") && !last.contains("second question"));
+    let requests = of_type(&rig, EntryType::ModelRequest);
+    let sent: Vec<(&str, &str)> =
+        requests.iter().map(|r| (r["model"].as_str().unwrap(), r["purpose"].as_str().unwrap())).collect();
+    assert_eq!(
+        sent,
+        [
+            ("local", "turn"),
+            ("local", "turn"),
+            ("local", "compaction"),
+            ("second", "turn"),
+            ("second", "compaction"),
+            ("second", "turn"),
+            ("local", "turn")
+        ]
+    );
+    let (_dirs, session_dir) = rig.into_dirs().await;
+    let entries = dfh_session::read_entries(&session_dir).unwrap();
+    for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.ty == EntryType::ModelRequest) {
+        let logged = parse_hex(entry.data["body_sha256"].as_str().unwrap()).unwrap();
+        assert_eq!(common::rebuilt(&entries, index), Some(logged), "the request at {index}");
+    }
+    let options = dfh_session::VerifyOptions { gpg: None, seal_dir: None, rebuilder: Some(&Rebuilder) };
+    let report = dfh_session::verify(&session_dir, &options).unwrap();
+    assert_eq!(report.exit_code(), 0, "{}", report.render(true));
+    assert!(!report.render(true).contains("request_"), "{}", report.render(true));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -209,7 +313,7 @@ async fn branching_to_before_a_model_change_records_the_model_in_use_on_the_new_
     let entries = rig.entries();
     let index = entries.iter().rposition(|entry| entry.ty == EntryType::ModelRequest).unwrap();
     let logged = parse_hex(entries[index].data["body_sha256"].as_str().unwrap()).unwrap();
-    assert_eq!(Rebuilder.rebuild(&entries, index), Some(logged));
+    assert_eq!(common::rebuilt(&entries, index), Some(logged));
 }
 
 #[tokio::test(flavor = "multi_thread")]

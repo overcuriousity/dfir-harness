@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 pub use self::actor::AgentHandle;
 use self::actor::actor;
 use crate::approval::{Answer, Approver, DenyAll, Question};
-use crate::context::CONTEXT_BUILDER_VERSION;
+use crate::context::{CONTEXT_BUILDER_VERSION, context_tokens};
 use crate::entries::{HarnessEntry, ModelIdentity, SandboxEntry, SessionEntry};
 use crate::error::{AgentError, Result};
 use crate::events::Event;
@@ -224,6 +224,7 @@ impl Agent {
             // A cancelled start asks for the session to end, not for a second hash of the same size.
             hash_inputs: hash_inputs && !(inputs_start.is_none() && cancel_start.is_cancelled()),
             inputs_start,
+            context_size: ContextSize::default(),
         });
         let (commands, inbox) = unbounded_channel();
         tokio::spawn(actor(core, inbox, asking));
@@ -290,6 +291,26 @@ struct Core {
     hash_inputs: bool,
     /// The listing of the `start` entry, for the comparison at close; `None` when it could not be made.
     inputs_start: Option<Vec<u8>>,
+    context_size: ContextSize,
+}
+
+/// The newest `context_tokens`, with the leaf it was counted at: a branch never changes once its leaf exists, and
+/// the state is asked for far more often than the leaf moves.
+#[derive(Clone, Default)]
+struct ContextSize(Arc<Mutex<Option<(String, u64)>>>);
+
+impl ContextSize {
+    fn note(&self, session: &Session, tokens: u64) -> u64 {
+        *lock(&self.0) = session.leaf().map(|leaf| (leaf.to_owned(), tokens));
+        tokens
+    }
+
+    /// Parses the branch unless its size is known. For a blocking thread, as every reading of the session is: an
+    /// append may hold the lock while it syncs.
+    fn of(&self, session: &Session) -> u64 {
+        let known = lock(&self.0).as_ref().filter(|(leaf, _)| session.leaf() == Some(leaf)).map(|(_, tokens)| *tokens);
+        known.unwrap_or_else(|| self.note(session, context_tokens(&session.branch())))
+    }
 }
 
 impl Core {

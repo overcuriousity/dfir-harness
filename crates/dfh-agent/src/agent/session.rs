@@ -4,7 +4,6 @@ use dfh_provider::Message;
 use dfh_session::{EntryType, SealOutcome, SealReason};
 
 use super::{Core, State, append, lock, seal};
-use crate::context::context_tokens;
 use crate::entries::ModelChangeEntry;
 use crate::error::{AgentError, Result};
 use crate::events::Event;
@@ -60,7 +59,7 @@ impl Core {
             session_dir: self.dir.clone(),
             model: active.config.name.clone(),
             busy,
-            context_tokens: context_tokens(&session.branch()),
+            context_tokens: self.context_size.of(&session),
             context_window: active.config.context_window,
             sandbox: self.runner.expected().summary(),
             layers: self.runner.expected().clone(),

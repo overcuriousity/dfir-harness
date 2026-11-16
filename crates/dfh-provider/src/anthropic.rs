@@ -207,7 +207,7 @@ impl Stream {
             "message_delta" => {
                 if let Some(reason) = value["delta"]["stop_reason"].as_str() {
                     self.stop = Some(reason.to_string());
-                    self.refusal = refusal_text(&value["delta"]["stop_details"]);
+                    self.refusal = refusal_text(&value["delta"]["stop_details"], self.key.as_deref());
                 }
                 if let Some(output) = value["usage"]["output_tokens"].as_u64() {
                     let usage = self.usage.get_or_insert_with(Usage::default);
@@ -322,7 +322,10 @@ impl Stream {
             Some("max_tokens") => (StopReason::Length, None),
             Some("tool_use") => (StopReason::ToolUse, None),
             Some("refusal") => (StopReason::Error, Some(self.refusal.clone().unwrap_or_else(refusal_default))),
-            Some(other) => (StopReason::Error, Some(format!("The model ended the reply with `{other}`."))),
+            Some(other) => {
+                let shown = server_text(other, self.key.as_deref(), EVENT_TEXT_MAX);
+                (StopReason::Error, Some(format!("The model ended the reply with `{shown}`.")))
+            }
         };
         Ok(self.message(stop, error, true))
     }
@@ -373,10 +376,12 @@ fn refusal_default() -> String {
 }
 
 /// The error text of a refusal; `stop_details` and its `category` can be null or missing.
-fn refusal_text(details: &Value) -> Option<String> {
+fn refusal_text(details: &Value, key: Option<&str>) -> Option<String> {
     let category = details["category"].as_str().filter(|c| !c.is_empty());
     Some(match category {
-        Some(category) => format!("The model declined the request ({category})."),
+        Some(category) => {
+            format!("The model declined the request ({}).", server_text(category, key, EVENT_TEXT_MAX))
+        }
         None => refusal_default(),
     })
 }
