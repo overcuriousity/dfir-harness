@@ -7,7 +7,6 @@ pub fn line(text: &str) -> String {
 }
 
 /// For text of several lines: newline and tab are kept.
-#[allow(dead_code, reason = "print mode on a terminal, from stage 5")]
 pub fn block(text: &str) -> String {
     escape(text, true)
 }

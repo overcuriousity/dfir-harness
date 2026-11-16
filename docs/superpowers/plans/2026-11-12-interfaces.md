@@ -819,7 +819,7 @@ pub enum Event {
   (inside a run) or the error of `compact`. The log gets `model_request{purpose "compaction"}` before the summary
   is asked for and `compaction` only when one came back. An overflow that stays is logged as an assistant
   `message` with `stop: error`: "The conversation does not fit the context window even after compaction.", or
-  "… of model `x`, and there is nothing older to summarise: <server text>", or "…, and it could not be compacted:
+  "… of model `x`, and there is nothing older to summarise; branch to an earlier entry or use a model with a larger window: <server text>", or "…, and it could not be compacted:
   <why>". `compact` outside a run seals afterwards when the session seals on idle.
 - `tree`: one node per entry in log order; `summary` is at most 80 characters on one line: a message's first text
   block, else `→ <tool> <argv joined or path>`; a `tool_result`'s header line; `compaction: <summary>`; else the
@@ -946,4 +946,7 @@ In RPC mode approvals are interactive: `approval_request` events are answered wi
 - `prompt`, `steer`, `follow_up`, `abort` and `approval_response` are answered at once, before any event they
   cause. The others are answered when the agent has answered, possibly after later commands' responses; match by
   `id`. Every line on stdout is one JSON object, written whole.
+- At the end of stdin the commands already read are answered before the agent is shut down.
+- The request for a summary clips each tool result's body to its first 2000 characters and names the result id.
+- Print mode escapes the answer with `term::block` when stdout is a terminal; a pipe gets it as it is.
 - `seal` data: `{"file","tree_size","root_hash","signed","copy","warning"}`.

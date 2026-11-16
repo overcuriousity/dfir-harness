@@ -451,3 +451,19 @@ fn a_prompt_argument_is_refused_in_rpc_mode() {
     assert_eq!(ran.stderr, "RPC mode takes its prompts as commands on stdin, not as an argument.\n");
     assert!(env.sessions().is_empty());
 }
+
+#[test]
+fn a_command_followed_at_once_by_the_end_of_stdin_is_still_answered() {
+    // printf '%s\n' '{"id":"1","type":"get_state"}' | dfir-harness --mode rpc
+    let env = Env::new(vec![]);
+    for round in 0..40 {
+        let ran = env.run(
+            &["--mode", "rpc"],
+            Some("{\"id\":\"1\",\"type\":\"get_state\"}\n{\"id\":\"2\",\"type\":\"get_tree\"}\n"),
+        );
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        let lines: Vec<Value> = ran.stdout.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let answered = |id: &str| lines.iter().any(|line| line["id"] == id && line["success"] == true);
+        assert!(answered("1") && answered("2"), "round {round}: {}", ran.stdout);
+    }
+}

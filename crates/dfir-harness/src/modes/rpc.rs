@@ -7,6 +7,7 @@ use dfh_agent::{AgentHandle, Answer, Event};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::JoinSet;
 
 use super::{Ending, Output, Signals};
 use crate::commands::print;
@@ -24,6 +25,7 @@ pub(super) async fn serve(
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     // The questions the client has been shown and not yet seen resolved.
     let mut open: HashSet<String> = HashSet::new();
+    let mut pending = JoinSet::new();
     loop {
         tokio::select! {
             () = signals.any() => return Ok(Ending::Signalled),
@@ -48,13 +50,15 @@ pub(super) async fn serve(
             line = lines.next_line() => match line {
                 Ok(Some(line)) if line.trim().is_empty() => {}
                 Ok(Some(line)) => {
-                    if !command(handle, &line, &open)? {
+                    if !command(handle, &line, &open, &mut pending)? {
                         return Ok(Ending::Closed);
                     }
                 }
                 // The client has gone: what runs is aborted, and the caller closes and seals the session.
+                // Commands read before the end are still answered: the agent stops only after them.
                 Ok(None) => {
                     let _ = handle.abort();
+                    while pending.join_next().await.is_some() {}
                     return Ok(Ending::Eof);
                 }
                 Err(error) => {
@@ -96,7 +100,7 @@ impl Asked {
 /// Answers one command line. What only tells the agent something is answered at once, so that the response comes
 /// before any event it causes; what waits for the agent is answered from a task of its own, so that an abort or an
 /// approval is still read meanwhile.
-fn command(handle: &AgentHandle, line: &str, open: &HashSet<String>) -> Result<bool> {
+fn command(handle: &AgentHandle, line: &str, open: &HashSet<String>, pending: &mut JoinSet<()>) -> Result<bool> {
     let fields = match serde_json::from_str::<Value>(line) {
         Ok(Value::Object(fields)) => fields,
         Ok(_) => return Asked { id: Value::Null, name: Value::Null }.respond(Err(not_an_object(None))),
@@ -131,17 +135,17 @@ fn command(handle: &AgentHandle, line: &str, open: &HashSet<String>) -> Result<b
             handle.answer(approval, answer);
             Ok(Value::Null)
         }),
-        "get_state" => return Ok(later(asked, async move { encode(handle.state().await) })),
+        "get_state" => return Ok(later(pending, asked, async move { encode(handle.state().await) })),
         "get_messages" => {
-            return Ok(later(asked, async move {
+            return Ok(later(pending, asked, async move {
                 let messages = handle.messages().await.map_err(|error| error.to_string())?;
                 Ok(messages.into_iter().map(|(entry, message)| json!({"entry": entry, "message": message})).collect())
             }));
         }
-        "get_tree" => return Ok(later(asked, async move { encode(handle.tree().await) })),
-        "compact" => return Ok(later(asked, async move { encode(handle.compact().await) })),
+        "get_tree" => return Ok(later(pending, asked, async move { encode(handle.tree().await) })),
+        "compact" => return Ok(later(pending, asked, async move { encode(handle.compact().await) })),
         "seal" => {
-            return Ok(later(asked, async move {
+            return Ok(later(pending, asked, async move {
                 let sealed = handle.seal().await.map_err(|error| error.to_string())?;
                 Ok(sealed.map_or(Value::Null, |seal| {
                     json!({"file": seal.file, "tree_size": seal.tree_size, "root_hash": seal.root_hash,
@@ -150,20 +154,20 @@ fn command(handle: &AgentHandle, line: &str, open: &HashSet<String>) -> Result<b
             }));
         }
         "set_model" => match text("model") {
-            Ok(model) => return Ok(later(asked, async move { encode(handle.set_model(model).await) })),
+            Ok(model) => return Ok(later(pending, asked, async move { encode(handle.set_model(model).await) })),
             Err(missing) => Err(missing),
         },
         "branch" => match text("entry") {
-            Ok(entry) => return Ok(later(asked, async move { encode(handle.branch(entry).await) })),
+            Ok(entry) => return Ok(later(pending, asked, async move { encode(handle.branch(entry).await) })),
             Err(missing) => Err(missing),
         },
         "label" => match (text("entry"), fields.get("label")) {
             (Ok(entry), Some(Value::String(label))) => {
                 let label = Some(label.clone());
-                return Ok(later(asked, async move { encode(handle.label(entry, label).await) }));
+                return Ok(later(pending, asked, async move { encode(handle.label(entry, label).await) }));
             }
             (Ok(entry), Some(Value::Null)) => {
-                return Ok(later(asked, async move { encode(handle.label(entry, None).await) }));
+                return Ok(later(pending, asked, async move { encode(handle.label(entry, None).await) }));
             }
             (Ok(_), _) => Err("`label` needs `label`, a text or null.".to_owned()),
             (Err(missing), _) => Err(missing),
@@ -174,8 +178,12 @@ fn command(handle: &AgentHandle, line: &str, open: &HashSet<String>) -> Result<b
 }
 
 /// Answers `asked` when `work` is done; always `true`: whether stdout is still read shows at the next event.
-fn later(asked: Asked, work: impl Future<Output = std::result::Result<Value, String>> + Send + 'static) -> bool {
-    tokio::spawn(async move {
+fn later(
+    pending: &mut JoinSet<()>,
+    asked: Asked,
+    work: impl Future<Output = std::result::Result<Value, String>> + Send + 'static,
+) -> bool {
+    pending.spawn(async move {
         if let Err(error) = asked.respond(work.await) {
             tracing::warn!(%error, "a response could not be written");
         }

@@ -1,5 +1,7 @@
 //! Print mode: the final assistant text on stdout, and one sentence on stderr when the run did not end `Done`.
 
+use std::io::{self, IsTerminal};
+
 use dfh_agent::{Event, RunOutcome};
 use dfh_provider::{Block, Message, StopReason, without_userinfo};
 
@@ -41,13 +43,20 @@ impl Print {
     /// The sentence is printed whatever became of the text.
     pub fn finish(&self, outcome: RunOutcome) -> Result<()> {
         let printed = match outcome {
-            RunOutcome::Done | RunOutcome::Length => print(&format!("{}\n", self.text.join("\n"))).map(drop),
+            RunOutcome::Done | RunOutcome::Length => print(&self.answer(io::stdout().is_terminal())).map(drop),
             RunOutcome::Error | RunOutcome::Aborted => Ok(()),
         };
         if let Some(sentence) = self.sentence(outcome) {
             eprintln!("{}", term::line(&sentence));
         }
         printed
+    }
+
+    /// The answer as stdout gets it. On a terminal its control characters are shown, not sent: what the model
+    /// says can be steered by the evidence it reads. A pipe gets the text as it is.
+    fn answer(&self, terminal: bool) -> String {
+        let text = format!("{}\n", self.text.join("\n"));
+        if terminal { term::block(&text) } else { text }
     }
 
     fn sentence(&self, outcome: RunOutcome) -> Option<String> {
@@ -93,6 +102,18 @@ mod tests {
             error: error.map(Into::into),
         };
         Event::MessageEnd { entry: "e".into(), message }
+    }
+
+    #[test]
+    fn the_answer_is_escaped_for_a_terminal_and_raw_for_a_pipe() {
+        let mut print = Print::default();
+        print.observe(&assistant(
+            vec![Block::Text { text: "a\u{1b}]52;c;eA==\u{7}\tb\nc".into() }],
+            StopReason::Stop,
+            None,
+        ));
+        assert_eq!(print.answer(true), "a\\x1b]52;c;eA==\\x07\tb\nc\n");
+        assert_eq!(print.answer(false), "a\u{1b}]52;c;eA==\u{7}\tb\nc\n");
     }
 
     #[test]

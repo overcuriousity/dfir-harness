@@ -18,6 +18,9 @@ examined and where it is (full paths); every finding together with the tool resu
 what failed and why; what is still open and the next step. Leave out pleasantries and anything already superseded. \
 Answer with the summary only.";
 
+/// A tool result is summarised from its start: the whole of it stays in the log under its id. Without a bound
+/// the request for the summary could itself exceed the window it is meant to relieve.
+const RESULT_CHARS: usize = 2000;
 const EARLIER: &str = "Earlier summary:\n";
 const MAX_RESERVE: u64 = 16384;
 const MAX_KEEP_RECENT: u64 = 20000;
@@ -85,6 +88,7 @@ pub fn summary_request(to_summarise: &[&Entry], previous_summary: Option<&str>) 
                 if let Some(text) = entry.data["text"].as_str() {
                     let (header, body) = text.split_once('\n').unwrap_or((text, ""));
                     let image = if entry.data["image"].is_object() { "\n[image]" } else { "" };
+                    let body = clip(body, entry.data["call"].as_str().unwrap_or_default());
                     parts.push(format!("TOOL RESULT {header}: {body}{image}"));
                 }
             }
@@ -97,6 +101,15 @@ pub fn summary_request(to_summarise: &[&Entry], previous_summary: Option<&str>) 
         messages: vec![Message::User { content: vec![Block::Text { text: parts.join("\n\n") }] }],
         tools: Vec::new(),
     }
+}
+
+fn clip(body: &str, call: &str) -> String {
+    let chars = body.chars().count();
+    if chars <= RESULT_CHARS {
+        return body.to_owned();
+    }
+    let kept: String = body.chars().take(RESULT_CHARS).collect();
+    format!("{kept} [… {} more characters; the full result is [{call}]]", chars - RESULT_CHARS)
 }
 
 /// What a compaction of `branch` would do for a model with `context_window`: the request for the summary and the
@@ -283,6 +296,21 @@ mod tests {
         assert_eq!(request.messages, [user(&expected)]);
         let Message::User { content } = &summary_request(&branch, None).messages[0] else { panic!() };
         assert!(matches!(&content[0], Block::Text { text } if text.starts_with("USER: find the key")));
+    }
+
+    #[test]
+    fn a_long_tool_result_is_clipped_in_the_summary_request() {
+        let mut log = Log::new();
+        log.message(assistant_with(vec![tool_call("c1")], StopReason::ToolUse, Usage::default()));
+        log.call("t1", "c1", "read");
+        log.result("t1", &format!("[t1 ok]\n{}END", "é".repeat(5000)), None);
+        let request = summary_request(&log.branch(), None);
+        let Message::User { content } = &request.messages[0] else { panic!() };
+        let Block::Text { text } = &content[0] else { panic!() };
+        let expected =
+            format!("TOOL RESULT [t1 ok]: {} [… 3003 more characters; the full result is [t1]]\n\n", "é".repeat(2000));
+        assert!(text.contains(&expected), "{}", &text[..200]);
+        assert!(!text.contains("END"));
     }
 
     #[test]

@@ -278,3 +278,15 @@ async fn a_second_compaction_summarises_the_first_summary_too() {
     assert_eq!(last[0], "Summary of the earlier conversation:\nSUMMARY TWO");
     assert!(last[1].starts_with("third question") && !last.concat().contains("SUMMARY ONE"), "{last:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overflow_with_nothing_to_summarise_does_not_claim_a_compaction() {
+    // The first prompt alone is over the budget: nothing older exists, before the request or after its refusal.
+    let mut rig = Rig::with(vec![overflow()], |config, _| small_window(config)).await;
+    let events = rig.run(&long("only question", 3100)).await;
+    assert_eq!(outcome(&events), RunOutcome::Error);
+    let last = rig.entries().into_iter().rfind(|entry| entry.ty == EntryType::Message).unwrap().data;
+    let error = last["error"].as_str().unwrap();
+    assert!(error.contains("there is nothing older to summarise") && !error.contains("even after"), "{error}");
+    assert_eq!(rig.server.requests().len(), 1);
+}

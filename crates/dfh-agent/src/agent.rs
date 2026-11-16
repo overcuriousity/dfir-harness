@@ -701,13 +701,19 @@ impl Core {
     async fn reply(&self, cancel: &CancellationToken, replay: &mut bool) -> Result<Message> {
         let active = self.active();
         let mut started = false;
+        // At most one compaction per reply; `summarised`: it produced a summary.
         let mut compacted = false;
+        let mut summarised = false;
         loop {
             let tokens = context_tokens(&lock(&self.session).branch());
             if !compacted && needs_compaction(tokens, &budget(active.config.context_window)) {
                 compacted = true;
-                if let Compacted::Failed(why) = self.compact(cancel).await? {
-                    self.emit(Event::Warning { message: AgentError::Compaction(why).to_string() });
+                match self.compact(cancel).await? {
+                    Compacted::Done => summarised = true,
+                    Compacted::Nothing => {}
+                    Compacted::Failed(why) => {
+                        self.emit(Event::Warning { message: AgentError::Compaction(why).to_string() });
+                    }
                 }
             }
             let body = {
@@ -730,17 +736,23 @@ impl Core {
             let sent = active.client.send(&body, cancel, &mut |event| received.forward(event, events)).await;
             let failed = match sent {
                 Ok(message) => return Ok(message),
-                Err(ProviderError::Overflow(_)) if compacted => {
+                Err(ProviderError::Overflow(_)) if summarised => {
                     "The conversation does not fit the context window even after compaction.".to_owned()
                 }
                 Err(ProviderError::Overflow(text)) => {
-                    compacted = true;
                     let name = &active.config.name;
-                    match self.compact(cancel).await? {
-                        Compacted::Done => continue,
+                    // A compaction tried before this request found nothing or failed; it would again.
+                    let again = if compacted { Compacted::Nothing } else { self.compact(cancel).await? };
+                    compacted = true;
+                    match again {
+                        Compacted::Done => {
+                            summarised = true;
+                            continue;
+                        }
                         Compacted::Nothing => format!(
                             "The conversation does not fit the context window of model `{name}`, and there is \
-                             nothing older to summarise: {}",
+                             nothing older to summarise; branch to an earlier entry or use a model with a larger \
+                             window: {}",
                             text.trim()
                         ),
                         Compacted::Failed(why) => format!(
