@@ -8,6 +8,8 @@ use dfh_agent::{DeltaKind, Event, RunOutcome, State};
 use dfh_provider::{Block, Message, StopReason};
 use serde_json::Value;
 
+use super::input::Input;
+use super::keys::Action;
 use super::text::sanitise;
 use super::theme::{Status, Theme};
 
@@ -53,6 +55,14 @@ pub struct App {
     pub(super) expand_thinking: bool,
     /// Rows of the transcript and of its area at the last draw, which scrolling goes by.
     pub(super) view: Cell<(usize, usize)>,
+    pub(super) input: Input,
+    /// The prompts sent in this session, oldest first, and where Up has got to among them.
+    pub(super) history: Vec<String>,
+    pub(super) history_at: Option<usize>,
+    /// What was being typed when Up left it.
+    pub(super) draft: String,
+    /// When the first Ctrl+C of a quit came.
+    pub(super) quit_armed: Option<Instant>,
 }
 
 impl App {
@@ -69,6 +79,11 @@ impl App {
             expand_tools: false,
             expand_thinking: false,
             view: Cell::new((0, 0)),
+            input: Input::default(),
+            history: Vec::new(),
+            history_at: None,
+            draft: String::new(),
+            quit_armed: None,
         };
         startup.into_iter().for_each(|item| app.push(item));
         app
@@ -311,6 +326,22 @@ impl App {
             }
         }
     }
+
+    /// The input has the keys: no dialog or picker is open.
+    pub(super) fn typing(&self) -> bool {
+        true
+    }
+
+    /// A key for whatever lies over the input; `None` when nothing does.
+    pub(super) fn overlay_key(&mut self, _key: crossterm::event::KeyEvent, _now: Instant) -> Option<Vec<Action>> {
+        None
+    }
+
+    pub(super) fn command(&mut self, _text: &str) -> Vec<Action> {
+        Vec::new()
+    }
+
+    pub(super) fn complete(&mut self) {}
 
     fn asked(&mut self, _question: dfh_agent::Question, _now: Instant) {}
 

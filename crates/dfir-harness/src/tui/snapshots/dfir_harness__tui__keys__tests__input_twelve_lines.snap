@@ -1,0 +1,16 @@
+---
+source: crates/dfir-harness/src/tui/keys.rs
+expression: "screen(&app, 40, 12)"
+---
+
+
+
+› 5
+  6
+  7
+  8
+  9
+  10
+  11
+  twelve
+○ ready · local · 31% of 65k

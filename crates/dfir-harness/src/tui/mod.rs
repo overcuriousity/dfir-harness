@@ -10,6 +10,7 @@ mod theme;
 mod transcript;
 
 mod input;
+mod keys;
 mod status;
 #[cfg(test)]
 pub(crate) mod testing;

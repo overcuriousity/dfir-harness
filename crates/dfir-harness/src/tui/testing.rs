@@ -99,3 +99,39 @@ pub fn tool_end(call: &str, exit: i32, body: &str) -> Event {
         text: format!("[{call} exit={exit} 2.1s]\n{body}"),
     }
 }
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::keys::Action;
+
+pub fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+pub fn ctrl(character: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL)
+}
+
+pub fn with(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
+
+/// Presses `keys` one after another at `now` and returns every action.
+pub fn press_at(app: &mut App, keys: impl IntoIterator<Item = KeyEvent>, now: Instant) -> Vec<Action> {
+    keys.into_iter().flat_map(|key| app.on_key(key, now)).collect()
+}
+
+pub fn press(app: &mut App, keys: impl IntoIterator<Item = KeyEvent>) -> Vec<Action> {
+    press_at(app, keys, Instant::now())
+}
+
+pub fn typed(app: &mut App, text: &str) -> Vec<Action> {
+    press(app, text.chars().map(|character| key(KeyCode::Char(character))))
+}
+
+/// Types `text` and presses Enter.
+pub fn enter(app: &mut App, text: &str) -> Vec<Action> {
+    let mut actions = typed(app, text);
+    actions.extend(press(app, [key(KeyCode::Enter)]));
+    actions
+}
