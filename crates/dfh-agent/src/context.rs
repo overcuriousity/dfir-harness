@@ -4,7 +4,7 @@
 //! rebuild every logged request body from the log (D17). The texts it adds are part of builder version
 //! [`CONTEXT_BUILDER_VERSION`]; changing any of them, or what is kept and dropped, means raising it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dfh_provider::{Api, Block, Message, ModelConfig, Request, StopReason, estimate_tokens};
 use dfh_session::{Entry, EntryType};
@@ -221,8 +221,16 @@ fn context(branch: &[&Entry]) -> Vec<(usize, Message)> {
 }
 
 /// The calls of an assistant message. A repeated id is renamed in the request (the log keeps it), so that no
-/// endpoint sees two calls with one id.
+/// endpoint sees two calls with one id: the `n`th use of `id` becomes `id~n`, or the next number whose name no
+/// call of the message has, since a model may itself have named a call `id~n`.
 fn open_calls(content: &mut [Block]) -> Vec<Open> {
+    let mut taken: BTreeSet<String> = content
+        .iter()
+        .filter_map(|block| match block {
+            Block::ToolCall { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut calls = Vec::new();
     for block in content {
@@ -231,7 +239,11 @@ fn open_calls(content: &mut [Block]) -> Vec<Open> {
             let count = seen.entry(original.clone()).or_insert(0);
             *count += 1;
             if *count > 1 {
-                *id = format!("{original}~{count}");
+                let free = (*count..).map(|number| format!("{original}~{number}")).find(|name| !taken.contains(name));
+                if let Some(free) = free {
+                    taken.insert(free.clone());
+                    *id = free;
+                }
             }
             calls.push(Open { id: original, sent: id.clone(), name: name.clone() });
         }
@@ -712,6 +724,54 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(Message::deserialize(&log.0[2].data).unwrap(), logged);
+    }
+
+    /// The ids of the calls and of the results in the request for one assistant message with the call `ids`.
+    fn sent_ids(ids: &[&str]) -> (Vec<String>, Vec<String>) {
+        let mut log = Log::new();
+        log.message(user("q"));
+        log.message(assistant_with(
+            ids.iter().map(|id| tool_call(id)).collect(),
+            StopReason::ToolUse,
+            Usage::default(),
+        ));
+        for (number, id) in ids.iter().enumerate() {
+            log.call(&format!("t{number}"), id, "read");
+            log.result(&format!("t{number}"), "[ok]", None);
+        }
+        let request = build(&log, &model(Api::Openai, true), true);
+        let Message::Assistant { content, .. } = &request.messages[1] else { panic!() };
+        let calls = content
+            .iter()
+            .filter_map(|block| match block {
+                Block::ToolCall { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let results = request.messages[2..]
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        (calls, results)
+    }
+
+    #[test]
+    fn a_renamed_call_id_never_equals_another_id_of_the_message() {
+        for (ids, sent) in [
+            (vec!["c1", "c1", "c1~2"], vec!["c1", "c1~3", "c1~2"]),
+            (vec!["c1~2", "c1", "c1"], vec!["c1~2", "c1", "c1~3"]),
+            (vec!["c1", "c1", "c1", "c1~2"], vec!["c1", "c1~3", "c1~4", "c1~2"]),
+            (vec!["c1", "c1", "c1~2", "c1~2"], vec!["c1", "c1~3", "c1~2", "c1~2~2"]),
+            // Without a collision the names are what they always were.
+            (vec!["c1", "c1", "c1", "c2", "c2"], vec!["c1", "c1~2", "c1~3", "c2", "c2~2"]),
+        ] {
+            let (calls, results) = sent_ids(&ids);
+            assert_eq!(calls, sent, "{ids:?}");
+            assert_eq!(results, sent, "the results of {ids:?}");
+        }
     }
 
     #[test]
