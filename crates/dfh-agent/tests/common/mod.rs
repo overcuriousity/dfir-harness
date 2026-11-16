@@ -100,6 +100,7 @@ pub fn agent_config(dirs: &Dirs, url: &str) -> AgentConfig {
         context_file: None,
         seal_on_idle: true,
         gpg_key: None,
+        gpg_without_pinentry: false,
         seal_dir: None,
         hash_inputs: false,
         cancel_start: tokio_util::sync::CancellationToken::new(),

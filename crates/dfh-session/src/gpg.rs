@@ -28,6 +28,7 @@ pub struct Gpg {
     binary: PathBuf,
     home: Option<PathBuf>,
     allow_tty: bool,
+    no_pinentry: bool,
 }
 
 impl Gpg {
@@ -39,7 +40,7 @@ impl Gpg {
             .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join("gpg"))
             .find(|candidate| candidate.is_file())?;
-        Some(Gpg { binary, home: home.map(Path::to_path_buf), allow_tty: false })
+        Some(Gpg { binary, home: home.map(Path::to_path_buf), allow_tty: false, no_pinentry: false })
     }
 
     /// By default gpg gets `--no-tty` and never takes the terminal.
@@ -48,12 +49,23 @@ impl Gpg {
         self
     }
 
-    /// No `--pinentry-mode`: gpg-agent's pinentry can still ask for the PIN of a hardware token.
+    /// `--pinentry-mode error`: signing then works only with a passphrase or PIN that gpg-agent has cached. For a
+    /// caller that owns the terminal, where a terminal pinentry would draw over its screen and compete for keys.
+    pub fn without_pinentry(mut self, without: bool) -> Gpg {
+        self.no_pinentry = without;
+        self
+    }
+
+    /// No `--pinentry-mode` unless [`Gpg::without_pinentry`]: gpg-agent's pinentry can still ask for the PIN of a
+    /// hardware token.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.binary);
         command.args(["--batch", "--status-fd", "2"]);
         if !self.allow_tty {
             command.arg("--no-tty");
+        }
+        if self.no_pinentry {
+            command.args(["--pinentry-mode", "error"]);
         }
         // gpg writes user IDs in its messages in the locale's charset unless told otherwise
         command.args(["--no-verbose", "--display-charset", "utf-8"]);
@@ -269,7 +281,65 @@ mod tests {
     }
 
     fn gpg(allow_tty: bool) -> Gpg {
-        Gpg { binary: "gpg".into(), home: Some("/tmp/h".into()), allow_tty }
+        Gpg { binary: "gpg".into(), home: Some("/tmp/h".into()), allow_tty, no_pinentry: false }
+    }
+
+    #[test]
+    fn without_pinentry_sets_the_error_mode() {
+        let args = args_of(&gpg(false).without_pinentry(true));
+        let at = args.iter().position(|a| a == "--pinentry-mode").unwrap();
+        assert_eq!(args[at + 1], "error");
+    }
+
+    /// A key with a passphrase, and a pinentry that answers it and notes that it ran: by default the pinentry is
+    /// asked and the signature made; without a pinentry it is never started and signing fails at once.
+    #[test]
+    fn without_pinentry_a_passphrase_that_is_not_cached_fails_without_starting_one() {
+        use std::os::unix::fs::PermissionsExt;
+        if Gpg::find(None).is_none() {
+            eprintln!("SKIPPED without_pinentry_a_passphrase_that_is_not_cached_fails_without_starting_one: gpg");
+            return;
+        }
+        // under /tmp: gpg-agent's socket path must stay short
+        let home = tempfile::Builder::new().prefix("dfh-pin-").tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = home.path().join("pinentry-ran");
+        let pinentry = home.path().join("pinentry");
+        std::fs::write(
+            &pinentry,
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho OK\nwhile read -r line; do case \"$line\" in GETPIN*) echo 'D secret'; echo OK ;; \
+                 BYE*) echo OK; exit 0 ;; *) echo OK ;; esac; done\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pinentry, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(home.path().join("gpg-agent.conf"), format!("pinentry-program {}\n", pinentry.display()))
+            .unwrap();
+        let made = Command::new("gpg")
+            .arg("--homedir")
+            .arg(home.path())
+            .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", "secret", "--quick-gen-key"])
+            .args(["Pin <pin@dfir-harness.invalid>", "ed25519", "sign", "never"])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let kill_agent = || {
+            let _ = Command::new("gpgconf").arg("--homedir").arg(home.path()).args(["--kill", "gpg-agent"]).status();
+        };
+        kill_agent(); // forget the passphrase the key was made with
+        let gpg = Gpg::find(Some(home.path())).unwrap();
+        let key = "pin@dfir-harness.invalid";
+
+        let refused = gpg.clone().without_pinentry(true).clearsign(key, "payload");
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(!marker.exists(), "a pinentry was started");
+
+        let signed = gpg.clearsign(key, "payload");
+        kill_agent();
+        assert!(signed.is_ok_and(|block| block.contains("payload")));
+        assert!(marker.exists(), "the default should ask the pinentry");
     }
 
     #[test]

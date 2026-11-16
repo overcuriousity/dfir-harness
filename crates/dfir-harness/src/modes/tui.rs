@@ -40,6 +40,12 @@ pub fn run(context: &Context, args: &AgentArgs) -> Result<i32> {
     code
 }
 
+/// A pinentry can open a window of its own. Without one, gpg-agent's pinentry would take this terminal, which the
+/// interface draws on and reads keys from, so seals then sign only with a cached passphrase or PIN.
+fn graphical_display(env: &std::collections::BTreeMap<String, String>) -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| env.get(*name).is_some_and(|value| !value.is_empty()))
+}
+
 async fn drive(
     context: &Context,
     args: &AgentArgs,
@@ -54,6 +60,7 @@ async fn drive(
     let config = |cancel: Option<&tokio_util::sync::CancellationToken>| {
         let mut config = setup::agent_config(&context.config, args, exe.clone(), workdir.clone())?;
         config.interactive_approvals = true;
+        config.gpg_without_pinentry = !graphical_display(&context.env);
         if let Some(cancel) = cancel {
             config.cancel_start = cancel.clone();
         }
@@ -172,5 +179,21 @@ async fn drive(
             Ok(SIGNALLED)
         }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::graphical_display;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_pinentry_may_run_only_with_a_graphical_display() {
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let none: BTreeMap<String, String> = env(&[("GPG_TTY", "/dev/pts/3"), ("TERM", "xterm")]);
+        assert!(!graphical_display(&none));
+        assert!(!graphical_display(&env(&[("DISPLAY", "")])));
+        assert!(graphical_display(&env(&[("DISPLAY", ":0")])));
+        assert!(graphical_display(&env(&[("WAYLAND_DISPLAY", "wayland-0")])));
     }
 }
