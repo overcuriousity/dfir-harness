@@ -396,6 +396,26 @@ fn a_missing_field_is_named() {
 }
 
 #[test]
+fn a_message_that_is_empty_or_blank_is_refused_and_starts_no_run() {
+    let env = Env::new(vec![]);
+    let mut client = Client::start(&env, &[]);
+    for (name, message) in [("prompt", ""), ("prompt", " \n\t"), ("steer", ""), ("follow_up", "  ")] {
+        let response = client.call("1", json!({"type": name, "message": message}));
+        assert_eq!(
+            (response["success"].as_bool(), response["error"].as_str()),
+            (Some(false), Some(format!("`{name}` needs a non-empty `message`.").as_str())),
+            "{name} {message:?}"
+        );
+    }
+    let state = client.ok("2", json!({"type": "get_state"}));
+    assert_eq!(state["busy"], false);
+    let (code, stderr) = client.close();
+    assert_eq!(code, 0);
+    assert_eq!(entries(&session_dir(&stderr)).len(), 2, "session and close: no message reached the agent");
+    assert!(env.server.requests().is_empty());
+}
+
+#[test]
 fn an_approval_response_for_an_unknown_id_is_an_error() {
     let env = Env::new(vec![]);
     let mut client = Client::start(&env, &[]);

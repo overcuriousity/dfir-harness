@@ -125,16 +125,24 @@ fn command(handle: &AgentHandle, line: &str, open: &HashSet<String>, pending: &m
     let text = |key: &str| {
         fields.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| format!("`{name}` needs `{key}`."))
     };
+    let message = || {
+        text("message").and_then(|message| {
+            if message.trim().is_empty() {
+                return Err(format!("`{name}` needs a non-empty `message`."));
+            }
+            Ok(message)
+        })
+    };
     let told = |sent: dfh_agent::Result<()>| sent.map(|()| Value::Null).map_err(|error| error.to_string());
     let handle = handle.clone();
     let result = match name {
-        "prompt" => text("message").and_then(|message| {
+        "prompt" => message().and_then(|message| {
             let images = images(fields.get("images"))?;
             handle.prompt(message, images);
             Ok(Value::Null)
         }),
-        "steer" => text("message").and_then(|message| told(handle.steer(message))),
-        "follow_up" => text("message").and_then(|message| told(handle.follow_up(message))),
+        "steer" => message().and_then(|message| told(handle.steer(message))),
+        "follow_up" => message().and_then(|message| told(handle.follow_up(message))),
         "abort" => told(handle.abort()),
         "approval_response" => text("approval").and_then(|approval| {
             let answer = answer(fields.get("answer").and_then(Value::as_str), fields.get("note"))?;
