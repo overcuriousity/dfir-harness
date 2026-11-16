@@ -87,8 +87,8 @@ fn the_terminal_is_restored_after_quit() {
 fn a_prompt_is_answered_and_a_program_is_asked_about_on_a_real_terminal() {
     let call = Reply::ToolCalls(vec![("exec".into(), r#"{"argv":["sh","-c","printf 'a\\033[2Jb\\n'"]}"#.into())]);
     let env = Env::new(vec![call, Reply::Text("It printed two letters [t1].".into())]);
-    let typed: [(&str, &[u8]); 4] =
-        [("ready", b"what does it print?\r"), ("Run a program?", b"o"), ("letters", b""), ("ready", b"\x04")];
+    // A streamed word can be drawn in pieces; the status row changes in one.
+    let typed: [(&str, &[u8]); 3] = [("ready", b"what does it print?\r"), ("Run a program?", b"o"), ("ready", b"\x04")];
     let Some((shown, code)) = on_a_terminal(&env, "", &typed) else { return };
     assert_eq!(code, Some(0), "{shown:?}");
     // The program's escape sequence reached the terminal only as its picture.
