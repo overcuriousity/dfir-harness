@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use dfh_agent::{AgentHandle, Event, SessionSource, State};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -19,6 +19,8 @@ use crate::error::{CliError, Result};
 const FRAME: Duration = Duration::from_millis(16);
 /// What counts down is drawn once a second.
 const TICK: Duration = Duration::from_secs(1);
+/// The events taken between two looks at the keys.
+const BATCH: usize = 512;
 
 pub enum UiInput {
     Key(KeyEvent),
@@ -68,8 +70,9 @@ struct Driver<'a, S> {
     generation: u64,
 }
 
-/// Runs the interface until the user quits, `stop` resolves or the input ends; the session is then closed and
-/// sealed. Returns the directory of the session that was open last.
+/// Runs the interface until the user quits, a signal arrives on `stops` or the input ends; the session is then
+/// closed and sealed, unless a second signal or Ctrl+C gives that up. Returns the directory of the session that
+/// was open last.
 pub async fn run<S, F>(
     app: App,
     screen: &mut (dyn Screen + Send),
@@ -77,7 +80,7 @@ pub async fn run<S, F>(
     session: Started,
     start: S,
     places: &Places,
-    stop: impl Future<Output = ()>,
+    stops: &mut UnboundedReceiver<()>,
 ) -> Result<PathBuf>
 where
     S: Fn(SessionSource) -> F,
@@ -89,7 +92,6 @@ where
     let mut drawn: Option<Instant> = None;
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    tokio::pin!(stop);
     let ended = loop {
         let wait = drawn.map_or(Duration::ZERO, |drawn| FRAME.saturating_sub(drawn.elapsed()));
         if dirty && wait.is_zero() {
@@ -100,7 +102,7 @@ where
         }
         tokio::select! {
             biased;
-            () = &mut stop => break Ok(()),
+            () = signalled(stops) => break Ok(()),
             input = inputs.recv() => {
                 let actions = match input {
                     None => break Ok(()),
@@ -125,6 +127,13 @@ where
                     break Err(CliError::Message("The agent stopped while the interface was open.".into()));
                 };
                 driver.on_event(event);
+                // What has piled up is taken before the next draw, or a fast producer would outrun the screen.
+                for _ in 0..BATCH {
+                    match driver.session.events.try_recv() {
+                        Ok(event) => driver.on_event(event),
+                        Err(_) => break,
+                    }
+                }
                 dirty = true;
             }
             Some((generation, answer)) = answers.recv() => {
@@ -141,10 +150,36 @@ where
         }
     };
     let dir = driver.app.state().session_dir.clone();
-    let closed = driver.session.handle.shutdown().await;
+    // Closing can take as long as hashing the inputs does: it is announced, and it can be given up.
+    driver.app.notice(Status::Neutral, "Closing the session.");
+    let _ = screen.draw(&driver.app);
+    let closing = driver.session.handle.shutdown();
+    tokio::pin!(closing);
+    let closed = loop {
+        tokio::select! {
+            biased;
+            closed = &mut closing => break closed.map_err(CliError::from),
+            () = signalled(stops) => break Err(CliError::Message(crate::modes::not_closed(Some(&dir)))),
+            input = inputs.recv() => {
+                let interrupt = |key: &KeyEvent| {
+                    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+                };
+                if !matches!(&input, Some(UiInput::Key(key)) if !interrupt(key)) && !matches!(input, Some(UiInput::Paste(_) | UiInput::Resize)) {
+                    break Err(CliError::Message(crate::modes::not_closed(Some(&dir))));
+                }
+            }
+        }
+    };
     ended?;
     closed?;
     Ok(dir)
+}
+
+/// The next signal; a channel nobody sends on any more never signals.
+async fn signalled(stops: &mut UnboundedReceiver<()>) {
+    if stops.recv().await.is_none() {
+        std::future::pending::<()>().await;
+    }
 }
 
 impl<S, F> Driver<'_, S>
@@ -313,13 +348,11 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
-    use crossterm::event::{KeyCode, KeyModifiers};
     use dfh_agent::{Agent, AgentConfig, NetworkMode, Profile, RunnerConfig, SandboxSettings};
     use dfh_provider::testkit::{FakeServer, Reply};
     use dfh_provider::{Api, ModelConfig};
     use dfh_sandbox::LevelRequest;
     use serde_json::Value;
-    use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
 
     use super::*;
@@ -405,7 +438,7 @@ mod tests {
         keys: UnboundedSender<UiInput>,
         frames: Arc<Mutex<Vec<String>>>,
         task: Option<JoinHandle<Result<PathBuf>>>,
-        stop: Option<oneshot::Sender<()>>,
+        stop: UnboundedSender<()>,
         sessions: PathBuf,
         _server: FakeServer,
         _root: tempfile::TempDir,
@@ -436,23 +469,18 @@ mod tests {
                 .with_models(vec!["local".into()]);
             let frames = Arc::new(Mutex::new(Vec::new()));
             let (keys, mut inputs) = unbounded_channel();
-            let (stop, stopped) = oneshot::channel::<()>();
+            let (stop, mut stopped) = unbounded_channel::<()>();
             let places = Places {
                 sessions_root: sessions.clone(),
                 workdir: base.join("work"),
                 startup: Box::new(|_| Vec::new()),
             };
             let mut recorder = Recorder { frames: frames.clone() };
-            let task = tokio::spawn(async move {
-                let stop = async {
-                    // A sender that is dropped is no signal.
-                    if stopped.await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                };
-                run(app, &mut recorder, &mut inputs, first, start, &places, stop).await
-            });
-            Ui { keys, frames, task: Some(task), stop: Some(stop), sessions, _server: server, _root: root }
+            let task =
+                tokio::spawn(
+                    async move { run(app, &mut recorder, &mut inputs, first, start, &places, &mut stopped).await },
+                );
+            Ui { keys, frames, task: Some(task), stop, sessions, _server: server, _root: root }
         }
 
         fn key(&self, code: KeyCode) {
@@ -618,7 +646,7 @@ mod tests {
         let mut ui = Ui::start(vec![Reply::Stall]).await;
         ui.line("hang");
         ui.shows("● working").await;
-        ui.stop.take().unwrap().send(()).unwrap();
+        ui.stop.send(()).unwrap();
         let dir = ui.ended().await;
         assert!(closed_and_sealed(&dir), "{:?}", types(&dir));
     }
@@ -647,5 +675,14 @@ mod tests {
         ui.line("/resume");
         ui.shows("○ No other session for this directory.").await;
         ui.quit().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_is_shown_before_the_session_is_closed() {
+        let mut ui = Ui::start(vec![]).await;
+        ui.shows("○ ready").await;
+        ui.quit().await;
+        let last = ui.frames.lock().unwrap().last().cloned().unwrap();
+        assert!(last.contains("○ Closing the session."), "{last}");
     }
 }

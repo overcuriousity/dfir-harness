@@ -426,4 +426,17 @@ mod tests {
         press(&mut app, [release]);
         assert_eq!(app.input.text(), "");
     }
+
+    #[test]
+    fn at_the_end_of_a_full_row_the_cursor_is_on_the_next() {
+        let mut input = Input::default();
+        input.insert("abcd");
+        assert_eq!(input.cursor_position(4), (0, 1));
+        assert_eq!(input.rows(4).0, ["abcd", ""]);
+        input.left();
+        assert_eq!((input.cursor_position(4), input.rows(4).0.len()), ((3, 0), 1));
+        input.insert("日本");
+        input.end();
+        assert_eq!(input.rows(4).0, ["abc", "日本", "d"], "a wide character that does not fit moves down whole");
+    }
 }

@@ -295,7 +295,7 @@ async fn drive(config: AgentConfig, launch: Launch) -> Result<i32> {
 }
 
 /// The sentence for a signal that arrives while the session closes.
-fn not_closed(dir: Option<&Path>) -> String {
+pub(crate) fn not_closed(dir: Option<&Path>) -> String {
     let session = dir.map_or_else(|| "the session".to_string(), |dir| format!("the session {}", dir.display()));
     format!("A signal arrived while {session} was closing, so it is not closed; the next attach recovers it.")
 }

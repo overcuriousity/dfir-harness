@@ -22,4 +22,5 @@ pub use run::{Places, Started, run};
 pub use state::{App, Item};
 pub use status::startup_items;
 pub use terminal::{Tty, inputs};
+pub use text::sanitise;
 pub use theme::{Status, Theme};

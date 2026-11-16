@@ -1,18 +1,22 @@
 //! The terminal interface, the mode without `-p` or `--mode`.
 
-use std::cell::Cell;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dfh_agent::{Agent, SessionSource, State};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc::unbounded_channel;
 
 use super::{SIGNALLED, Signals, source, start_error};
 use crate::cli::AgentArgs;
 use crate::commands::{Context, exposure_warning};
 use crate::error::{CliError, Result};
 use crate::setup;
-use crate::tui::{App, Item, PickerKind, Places, Started, Status, Theme, Tty, inputs, run as run_loop, startup_items};
+use crate::tui::{
+    App, Item, PickerKind, Places, Started, Status, Theme, Tty, inputs, run as run_loop, sanitise, startup_items,
+};
 
 pub fn run(context: &Context, args: &AgentArgs) -> Result<i32> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -79,7 +83,14 @@ async fn drive(
         handle.shutdown().await?;
         return Ok(SIGNALLED);
     }
-    let state = handle.state().await?;
+    let state = match handle.state().await {
+        Ok(state) => state,
+        Err(error) => {
+            // The session exists: it is closed before the error is reported.
+            let _ = handle.shutdown().await;
+            return Err(error.into());
+        }
+    };
     let config_dir = context.config.config_dir.clone();
     let startup = {
         let workdir = workdir.clone();
@@ -87,7 +98,7 @@ async fn drive(
             let mut items = startup_items(state, hash_inputs);
             let dirs = [Some(state.session_dir.clone()), Some(config_dir.clone())];
             if let Some(warning) = exposure_warning(&state.layers, &dirs, &workdir, &ro_paths) {
-                items.push(Item::Notice { status: Status::Attention, text: warning });
+                items.push(Item::Notice { status: Status::Attention, text: sanitise(&warning) });
             }
             items
         }
@@ -98,17 +109,23 @@ async fn drive(
         .with_models(models);
     let sessions_root = context.config.sessions_root.clone();
     if pick {
-        let mut sessions = dfh_session::list_sessions(&sessions_root, Some(&workdir))?;
-        sessions.retain(|session| session.dir != state.session_dir);
-        if sessions.is_empty() {
-            app.notice(Status::Neutral, "No earlier session for this directory.");
-        } else {
-            app.open_picker(PickerKind::Resume(sessions));
+        match dfh_session::list_sessions(&sessions_root, Some(&workdir)) {
+            Ok(mut sessions) => {
+                sessions.retain(|session| session.dir != state.session_dir);
+                if sessions.is_empty() {
+                    app.notice(Status::Neutral, "No earlier session for this directory.");
+                } else {
+                    app.open_picker(PickerKind::Resume(sessions));
+                }
+            }
+            Err(error) => app.notice(Status::Attention, &error.to_string()),
         }
     }
     if let Some(prompt) = &args.prompt {
         app.show_sent(prompt, None);
-        handle.prompt(prompt.clone(), Vec::new())?;
+        if let Err(error) = handle.prompt(prompt.clone(), Vec::new()) {
+            app.notice(Status::Failure, &error.to_string());
+        }
     }
     let places = Places { sessions_root, workdir, startup: Box::new(startup) };
     let restart = |source: SessionSource| {
@@ -118,14 +135,22 @@ async fn drive(
             Ok(Started { handle, events })
         }
     };
-    let stopped = Cell::new(false);
-    let stop = async {
-        tokio::select! {
-            () = signals.any() => {}
-            _ = hangup.recv() => {}
+    // Every signal goes to the loop: the first closes the session, one more gives the closing up.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let (signal_sender, mut stops) = unbounded_channel();
+    let seen = stopped.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = signals.any() => {}
+                _ = hangup.recv() => {}
+            }
+            seen.store(true, Ordering::Relaxed);
+            if signal_sender.send(()).is_err() {
+                break;
+            }
         }
-        stopped.set(true);
-    };
+    });
     let mut tty = match Tty::enter() {
         Ok(tty) => tty,
         Err(error) => {
@@ -134,9 +159,18 @@ async fn drive(
         }
     };
     let mut keys = inputs();
-    let ended = run_loop(app, &mut tty, &mut keys, Started { handle, events }, restart, &places, stop).await;
+    let ended = run_loop(app, &mut tty, &mut keys, Started { handle, events }, restart, &places, &mut stops).await;
     drop(tty);
-    let dir = ended?;
-    eprintln!("session: {}", dir.display());
-    Ok(if stopped.get() { SIGNALLED } else { 0 })
+    let signalled = stopped.load(Ordering::Relaxed);
+    match ended {
+        Ok(dir) => {
+            eprintln!("session: {}", dir.display());
+            Ok(if signalled { SIGNALLED } else { 0 })
+        }
+        Err(error) if signalled => {
+            eprintln!("{error}");
+            Ok(SIGNALLED)
+        }
+        Err(error) => Err(error),
+    }
 }

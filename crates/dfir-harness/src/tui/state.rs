@@ -15,6 +15,9 @@ use super::picker::Picker;
 use super::text::{one_line, sanitise};
 use super::theme::{Status, Theme};
 
+/// What is kept of the output of a call while it runs: its end. The row shows a few lines of it, and the whole
+/// output is in the session's store.
+pub const LIVE_OUTPUT: usize = 64 * 1024;
 /// The attempts the model client makes (spec 9).
 const ATTEMPTS: u32 = 3;
 
@@ -69,6 +72,8 @@ pub struct App {
     pub(super) dialogs: VecDeque<Dialog>,
     /// A page of a dialog's details and the last row they scroll to, as of the last draw.
     pub(super) dialog_page: Cell<(usize, usize)>,
+    /// Whether the last draw showed the first question with details.
+    pub(super) dialog_shown: Cell<bool>,
     /// The time of the newest event, key or tick, for what counts down.
     pub(super) clock: Instant,
     pub(super) workdir: String,
@@ -98,6 +103,7 @@ impl App {
             quit_armed: None,
             dialogs: VecDeque::new(),
             dialog_page: Cell::new((1, 0)),
+            dialog_shown: Cell::new(true),
             clock: Instant::now(),
             workdir: String::new(),
             picker: None,
@@ -225,7 +231,8 @@ impl App {
     }
 
     fn tool(&self, id: &str) -> Option<usize> {
-        self.items.iter().rposition(|item| matches!(item, Item::Tool { call, .. } if call == id))
+        let id = one_line(id);
+        self.items.iter().rposition(|item| matches!(item, Item::Tool { call, .. } if *call == id))
     }
 
     // No `_` arm: a new event has to be placed here before this compiles.
@@ -235,6 +242,12 @@ impl App {
             Event::RunStart => self.state.busy = true,
             Event::RunEnd { outcome } => {
                 self.state.busy = false;
+                // A reply whose end was never reported (the log could not be written) is over too.
+                while let Some(at) = self.streaming() {
+                    if let Item::Assistant { streaming, .. } = self.change(at) {
+                        *streaming = false;
+                    }
+                }
                 match outcome {
                     RunOutcome::Done | RunOutcome::Error => {}
                     RunOutcome::Aborted => {
@@ -266,6 +279,7 @@ impl App {
             Event::MessageEnd { message, .. } => self.message(message),
             Event::ToolStart { call, tool, arguments, network } => {
                 let summary = one_line(&summary(&tool, &arguments));
+                let call = one_line(&call);
                 self.known.insert(call.clone());
                 self.push(Item::Tool {
                     call,
@@ -281,6 +295,13 @@ impl App {
                     && let Item::Tool { output, .. } = self.change(at)
                 {
                     output.push_str(&sanitise(&text));
+                    if output.len() > LIVE_OUTPUT {
+                        let mut from = output.len() - LIVE_OUTPUT / 2;
+                        while !output.is_char_boundary(from) {
+                            from += 1;
+                        }
+                        output.replace_range(..from, "…");
+                    }
                 }
             }
             Event::ToolEnd { call, is_error, exit, duration_ms, truncated, text } => {
@@ -300,6 +321,10 @@ impl App {
             Event::CompactionStart => self.compacting = true,
             Event::CompactionEnd { tokens_before, tokens_after, error, .. } => {
                 self.compacting = false;
+                // Outside a run only an abort ends it early, and that emptied the queues.
+                if error.is_some() && !self.state.busy {
+                    self.drop_queued();
+                }
                 // A failure is told by the warning or the command's answer that comes with it.
                 if error.is_none() {
                     self.state.context_tokens = tokens_after;
@@ -688,5 +713,47 @@ mod tests {
         assert!(app.knows("t1") && !app.knows("t9"));
         feed(&mut app, [exec_start("t2", &["ls"])]);
         assert!(app.knows("t1") && app.knows("t2"));
+    }
+
+    #[test]
+    fn the_output_of_a_running_call_is_kept_only_at_its_end() {
+        let mut app = app();
+        feed(&mut app, [exec_start("t1", &["cat", "disk.img"])]);
+        for piece in 0..400 {
+            feed(&mut app, [output("t1", &format!("{piece:04}{}", "\x00".repeat(8188)))]);
+        }
+        let kept = tool(&app, 0).1;
+        assert!(kept.len() <= LIVE_OUTPUT, "{} bytes kept", kept.len());
+        assert!(kept.contains("0399") && !kept.contains("0100"), "the newest stays");
+        assert!(kept.starts_with('…'));
+    }
+
+    #[test]
+    fn a_reply_that_never_ends_stops_streaming_with_its_run() {
+        let mut app = app();
+        feed(&mut app, [Event::RunStart, start(), delta("par"), Event::RunEnd { outcome: RunOutcome::Error }]);
+        assert!(matches!(&app.items()[0], Item::Assistant { streaming: false, .. }), "{:?}", app.items());
+    }
+
+    #[test]
+    fn a_compaction_that_ends_without_a_run_drops_what_an_abort_emptied() {
+        let mut app = app();
+        feed(&mut app, [Event::CompactionStart]);
+        app.show_sent("wait", Some(Queued::Steering));
+        let failed = Event::CompactionEnd {
+            entry: None,
+            tokens_before: 9,
+            tokens_after: 9,
+            error: Some("it was aborted".into()),
+        };
+        feed(&mut app, [failed]);
+        assert!(app.items().is_empty(), "{:?}", app.items());
+    }
+
+    #[test]
+    fn a_call_id_from_a_log_is_drawn_harmless() {
+        let mut app = app();
+        feed(&mut app, [exec_start("t1\x1b[2J", &["ls"]), tool_end("t1\x1b[2J", 0, "x")]);
+        assert!(matches!(&app.items()[0], Item::Tool { call, outcome: Some(_), .. } if call == "t1␛[2J"));
     }
 }

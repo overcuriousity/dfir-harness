@@ -73,8 +73,7 @@ impl App {
                 Picker::new("Use a model", rows, current)
             }
             PickerKind::Tree(nodes) => {
-                let rows = tree_rows(&nodes, on_branch);
-                let leaf = rows.iter().rposition(|(label, _)| label.trim_start().starts_with(on_branch)).unwrap_or(0);
+                let (rows, leaf) = tree_rows(&nodes, on_branch);
                 Picker::new("Continue from", rows, leaf)
             }
             PickerKind::Resume(sessions) => {
@@ -191,8 +190,8 @@ impl App {
 }
 
 /// The entries one can continue from (the session's start, messages, summaries, anything labelled), each
-/// indented by the branchings above it and marked when it lies on the current branch.
-fn tree_rows(nodes: &[TreeNode], on_branch: &str) -> Vec<(String, Action)> {
+/// indented by the branchings above it and marked when it lies on the current branch; and the row of the leaf.
+fn tree_rows(nodes: &[TreeNode], on_branch: &str) -> (Vec<(String, Action)>, usize) {
     let shown = |node: &TreeNode| {
         matches!(node.ty, EntryType::Session | EntryType::Message | EntryType::Compaction) || node.label.is_some()
     };
@@ -212,7 +211,8 @@ fn tree_rows(nodes: &[TreeNode], on_branch: &str) -> Vec<(String, Action)> {
         nodes.iter().filter(|node| shown(node)).map(|node| (node, parent_of(node))).collect();
     let children = |id: &str| listed.iter().filter(|(_, parent)| *parent == Some(id)).count();
     let mut depths: Vec<(&str, usize)> = Vec::new();
-    listed
+    let leaf = listed.iter().rposition(|(node, _)| node.on_branch).unwrap_or(0);
+    let rows = listed
         .iter()
         .map(|(node, parent)| {
             let depth = parent.map_or(0, |parent| {
@@ -227,7 +227,8 @@ fn tree_rows(nodes: &[TreeNode], on_branch: &str) -> Vec<(String, Action)> {
             }
             (label, Action::Branch(node.id.clone()))
         })
-        .collect()
+        .collect();
+    (rows, leaf)
 }
 
 #[cfg(test)]
@@ -361,5 +362,15 @@ mod tests {
         feed(&mut app, [dfh_agent::Event::ApprovalRequest { question }]);
         let shown = screen(&app, 60, 12);
         assert!(shown.contains("Run a program?") && !shown.contains("Use a model"), "{shown}");
+    }
+
+    #[test]
+    fn the_tree_opens_on_the_leaf_whatever_the_entries_say() {
+        let mut nodes = tree();
+        // An entry off the branch whose text starts like the mark of the branch.
+        nodes.push(node("b", Some("a1"), EntryType::Message, "● a bullet", false));
+        let mut app = app();
+        app.open_picker(PickerKind::Tree(nodes));
+        assert_eq!(press(&mut app, [key(KeyCode::Enter)]), [Action::Branch("a3".into())]);
     }
 }

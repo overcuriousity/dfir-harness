@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthStr;
 const REPLACEMENT: char = '\u{fffd}';
 
 /// Text from a model, a tool or a log as it may be drawn: a control character becomes its picture, and a
-/// character that would reorder or hide text becomes U+FFFD. Newlines stay; a tab becomes four spaces.
+/// character that would reorder text, or that takes no room and so hides text, becomes U+FFFD. Newlines stay; a tab becomes four spaces.
 pub fn sanitise(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
@@ -18,7 +18,13 @@ pub fn sanitise(text: &str) -> String {
             '\u{7f}' => out.push('␡'),
             c0 if u32::from(c0) < 0x20 => out.push(char::from_u32(0x2400 + u32::from(c0)).unwrap_or(REPLACEMENT)),
             '\u{80}'..='\u{9f}'
+            | '\u{ad}'
             | '\u{61c}'
+            | '\u{180e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{206a}'..='\u{206f}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
             | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
             | '\u{2066}'..='\u{2069}'
@@ -135,6 +141,24 @@ mod tests {
         assert_eq!(sanitise("tab\there\nnext"), "tab    here\nnext");
         assert_eq!(sanitise("\u{202e}x\u{200b}"), "\u{fffd}x\u{fffd}");
         assert_eq!(sanitise("\x7f\u{9b}31m\u{2028}"), "␡\u{fffd}31m\u{fffd}");
+    }
+
+    #[test]
+    fn characters_that_take_no_room_are_made_visible() {
+        // Text a model would read and an examiner would not see.
+        for hidden in [
+            '\u{ad}',
+            '\u{180e}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{206a}',
+            '\u{fff9}',
+            '\u{e0001}',
+            '\u{e0041}',
+            '\u{e007f}',
+        ] {
+            assert_eq!(sanitise(&format!("a{hidden}b")), "a\u{fffd}b", "{:x}", u32::from(hidden));
+        }
     }
 
     #[test]

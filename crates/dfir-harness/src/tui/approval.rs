@@ -65,7 +65,7 @@ impl App {
     /// A key while a question is shown. Every key ends here: none reaches the input.
     pub(super) fn dialog_key(&mut self, key: KeyEvent, now: Instant) -> Option<Vec<Action>> {
         let (page, end) = self.dialog_page.get();
-        let page = page.max(1);
+        let (page, shown) = (page.max(1), self.dialog_shown.get());
         let dialog = self.dialogs.front_mut()?;
         // Scrolling goes by what the last draw showed.
         dialog.scroll = dialog.scroll.min(end);
@@ -106,6 +106,8 @@ impl App {
             }
         } else {
             match key.code {
+                // Nothing is allowed that was not on the screen with its details.
+                KeyCode::Char('o' | 'd' | 'a') if !shown => None,
                 KeyCode::Char('o') => Some(Answer::Once),
                 KeyCode::Char('d') => Some(Answer::Directory),
                 KeyCode::Char('a') => Some(Answer::Always),
@@ -143,23 +145,41 @@ impl App {
     /// and the choices, which are always in view.
     pub(super) fn draw_dialog(&self, frame: &mut Frame, area: Rect) {
         let Some(dialog) = self.dialogs.front() else { return };
-        if area.height < 2 || area.width < 4 {
+        let theme = &self.theme;
+        // Until the details are drawn below, the question counts as not shown.
+        self.dialog_shown.set(false);
+        if area.height < 4 || area.width < 4 {
+            if area.height > 0 {
+                let y = area.y + area.height - 1;
+                frame.render_widget(Clear, Rect { y, height: 1, ..area });
+                let line = Line::from(vec![
+                    Span::styled(format!("{} ", Status::Attention.symbol()), theme.attention),
+                    Span::styled("Enlarge the terminal to answer a question.", theme.plain),
+                ]);
+                frame.buffer_mut().set_line(area.x, y, &line, area.width);
+            }
             return;
         }
-        let theme = &self.theme;
         let inner = area.width.saturating_sub(2);
-        let indented = |row: String| Line::from(vec![Span::raw("  "), Span::styled(row, theme.plain)]);
+        let styled = |row: String, style| Line::from(vec![Span::raw("  "), Span::styled(row, style)]);
+        let indented = |row: String| styled(row, theme.plain);
         let question = &dialog.question;
         let detail = &question.detail;
         let mut details: Vec<Line> = Vec::new();
         let title = match question.kind {
             QuestionKind::Exec => {
                 let program = one_line(detail["program"].as_str().unwrap_or(""));
-                details.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(one_line(&question.subject), theme.user),
-                    Span::styled(format!("  {program}"), theme.dim),
-                ]));
+                let named = one_line(&question.subject);
+                if width(&named) + width(&program) + 2 <= usize::from(inner) {
+                    details.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(named, theme.user),
+                        Span::styled(format!("  {program}"), theme.dim),
+                    ]));
+                } else {
+                    details.extend(wrap(&named, inner).into_iter().map(|row| styled(row, theme.user)));
+                    details.extend(wrap(&program, inner).into_iter().map(|row| styled(row, theme.dim)));
+                }
                 let argv = detail["argv"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let command = one_line(&command_line(argv.iter().map(|arg| arg.as_str().unwrap_or("?"))));
                 details.extend(wrap(&command, inner).into_iter().map(indented));
@@ -172,7 +192,8 @@ impl App {
                 "Run a program?"
             }
             QuestionKind::Connect => {
-                details.push(Line::from(vec![Span::raw("  "), Span::styled(one_line(&question.subject), theme.user)]));
+                details
+                    .extend(wrap(&one_line(&question.subject), inner).into_iter().map(|row| styled(row, theme.user)));
                 for address in detail["addresses"].as_array().map(Vec::as_slice).unwrap_or_default() {
                     let address = address.as_str().unwrap_or("?");
                     let mut row = vec![Span::raw("  "), Span::styled(one_line(address), theme.plain)];
@@ -213,7 +234,16 @@ impl App {
         // A rule, the title, the details that fit, the choices.
         let fixed = 2 + foot.len();
         let room = usize::from(area.height).saturating_sub(fixed);
+        if room == 0 {
+            // The choices alone would ask for an answer to something unseen.
+            foot = vec![Line::from(vec![
+                Span::styled(format!("{} ", Status::Attention.symbol()), theme.attention),
+                Span::styled("Enlarge the terminal to see what is asked.", theme.plain),
+            ])];
+        }
+        let fixed = 2 + foot.len();
         let shown = details.len().min(room);
+        self.dialog_shown.set(shown > 0);
         let top = dialog.scroll.min(details.len() - shown);
         self.dialog_page.set((shown.saturating_sub(1), details.len() - shown));
         let height = u16::try_from((fixed + shown).min(usize::from(area.height))).unwrap_or(area.height);
@@ -437,5 +467,48 @@ mod tests {
         assert!(shown.contains("printf '\\''␛]0;owned␇'\\''␍␊rm x"), "{shown}");
         assert!(shown.contains("sh␇") && shown.contains("a␛[2J1"), "{shown}");
         assert!(!shown.chars().any(|c| c.is_control() && c != '\n'), "{shown:?}");
+    }
+
+    #[test]
+    fn a_question_that_is_not_shown_with_its_details_cannot_be_allowed() {
+        for (columns, rows) in [(80, 2), (80, 3), (80, 4), (80, 5), (20, 5)] {
+            let (mut app, later) = asked([exec("a1", &DOTNET)]);
+            let shown = screen(&app, columns, rows);
+            for allow in ['o', 'd', 'a'] {
+                let sent = press_at(&mut app, [key(KeyCode::Char(allow))], later);
+                assert!(sent.is_empty(), "{allow} at {columns}x{rows} allowed what was not shown:\n{shown}");
+            }
+            if rows >= 4 {
+                assert!(shown.contains("▲ Enlarge"), "{columns}x{rows}:\n{shown}");
+            }
+            // Saying no needs no details.
+            assert_eq!(press_at(&mut app, [key(KeyCode::Char('n'))], later), answer("a1", Answer::Deny { note: None }));
+        }
+        let (mut app, later) = asked([exec("a1", &DOTNET)]);
+        screen(&app, 80, 3);
+        screen(&app, 80, 14);
+        assert_eq!(press_at(&mut app, [key(KeyCode::Char('o'))], later), answer("a1", Answer::Once));
+    }
+
+    #[test]
+    fn a_long_host_or_program_wraps_and_is_never_cut() {
+        let host = format!("updates.microsoft.com.{}.evil.example:443", "a".repeat(120));
+        let question = Question {
+            id: "a1".into(),
+            kind: QuestionKind::Connect,
+            call: "t1".into(),
+            subject: host,
+            detail: json!({"addresses": ["203.0.113.9"]}),
+        };
+        let (app, _) = asked([Event::ApprovalRequest { question }]);
+        let shown = screen(&app, 80, 16).replace("\n  ", "");
+        assert!(shown.contains("aaaa.evil.example:443"), "{shown}");
+        let long = format!("/opt/{}/bin/tool", "deep/".repeat(30));
+        let detail = json!({"argv": [long, "x"], "program": long, "network": false});
+        let question =
+            Question { id: "a2".into(), kind: QuestionKind::Exec, call: "t2".into(), subject: long.clone(), detail };
+        let (app, _) = asked([Event::ApprovalRequest { question }]);
+        let shown = screen(&app, 80, 24).replace("\n  ", "");
+        assert_eq!(shown.matches("deep//bin/tool").count(), 3, "subject, program and command line:\n{shown}");
     }
 }

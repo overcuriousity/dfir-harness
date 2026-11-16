@@ -179,6 +179,10 @@ impl Input {
                 at += grapheme.len();
             }
             if at == self.cursor {
+                // After a full row the next character goes to the next one, and so does the cursor.
+                if width(&row) >= columns {
+                    rows.push(std::mem::take(&mut row));
+                }
                 cursor = (rows.len(), width(&row));
             }
             rows.push(row);
