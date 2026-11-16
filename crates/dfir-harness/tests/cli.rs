@@ -444,3 +444,15 @@ fn common_append(path: &Path, bytes: &[u8]) {
     use std::io::Write;
     std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(bytes).unwrap();
 }
+
+#[test]
+fn version_names_the_cargo_version_the_target_and_the_commit() {
+    let env = Env::new(false).unwrap();
+    let ran = env.run(&["--version"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let line = ran.stdout.trim_end();
+    let rest = line.strip_prefix(&format!("dfir-harness {} (", env!("CARGO_PKG_VERSION"))).expect(line);
+    let (target, commit) = rest.strip_suffix(')').and_then(|r| r.split_once(", ")).expect(line);
+    assert!(target.contains("-linux-"), "{line}");
+    assert!(commit == "source" || (commit.len() >= 7 && commit.bytes().all(|b| b.is_ascii_hexdigit())), "{line}");
+}

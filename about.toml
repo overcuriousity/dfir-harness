@@ -1,3 +1,6 @@
+# Only what is compiled into the binary: no test-only crates, and not the workspace's own (publish = false).
+ignore-dev-dependencies = true
+private = { ignore = true }
 accepted = [
   "MIT",
   "Apache-2.0",

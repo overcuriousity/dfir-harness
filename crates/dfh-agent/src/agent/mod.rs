@@ -43,6 +43,10 @@ pub struct AgentConfig {
     /// Seal each time a run ends (`log.seal = "idle"`); a seal is made on close either way.
     pub seal_on_idle: bool,
     pub gpg_key: Option<String>,
+    /// gpg may not start a pinentry ([`Gpg::without_pinentry`]): for the terminal interface without a graphical
+    /// display, where a terminal pinentry would draw over the screen. A seal then needs a cached passphrase or PIN,
+    /// or is written unsigned with a warning.
+    pub gpg_without_pinentry: bool,
     pub seal_dir: Option<PathBuf>,
     pub hash_inputs: bool,
     /// Cancels the hash of the inputs at the start: its `inputs` entry then records the cancel, and the close is not
@@ -95,6 +99,7 @@ impl Agent {
             context_file,
             seal_on_idle,
             gpg_key,
+            gpg_without_pinentry,
             seal_dir,
             hash_inputs,
             cancel_start,
@@ -162,7 +167,7 @@ impl Agent {
             None => Arc::new(DenyAll),
         };
         let (profile, network) = (runner.profile, runner.network);
-        let seal = SealSettings { on_idle: seal_on_idle, gpg_key, seal_dir };
+        let seal = SealSettings { on_idle: seal_on_idle, gpg_key, without_pinentry: gpg_without_pinentry, seal_dir };
         let mut runner = match ToolRunner::new(runner, session.clone(), approver).await {
             Ok(runner) => runner,
             Err(error) => {
@@ -262,6 +267,7 @@ enum Lane {
 struct SealSettings {
     on_idle: bool,
     gpg_key: Option<String>,
+    without_pinentry: bool,
     seal_dir: Option<PathBuf>,
 }
 
@@ -444,8 +450,9 @@ async fn seal(dir: &Path, reason: SealReason, settings: &SealSettings) -> Result
     let dir = dir.to_path_buf();
     let key = settings.gpg_key.clone();
     let seal_dir = settings.seal_dir.clone();
+    let without_pinentry = settings.without_pinentry;
     tokio::task::spawn_blocking(move || {
-        let gpg = key.as_ref().and_then(|_| Gpg::find(None));
+        let gpg = key.as_ref().and_then(|_| Gpg::find(None)).map(|gpg| gpg.without_pinentry(without_pinentry));
         let signing = Signing { gpg: gpg.as_ref(), key: key.as_deref(), seal_dir: seal_dir.as_deref() };
         dfh_session::seal(&dir, reason, &signing)
     })

@@ -159,6 +159,7 @@ pub struct Gpg { /* binary, home */ }
 impl Gpg {
     pub fn find(home: Option<&Path>) -> Option<Gpg>;
     pub fn allow_tty(self, allow: bool) -> Gpg;    // default false: gpg gets --no-tty and never takes the terminal
+    pub fn without_pinentry(self, without: bool) -> Gpg; // --pinentry-mode error: only a cached passphrase or PIN
     pub fn clearsign(&self, key: &str, text: &str) -> Result<String>;
     pub fn detach_sign(&self, key: &str, data: &[u8]) -> Result<String>;
     pub fn verify_clearsigned(&self, block: &str) -> SignatureCheck;
@@ -744,7 +745,8 @@ pub const SUMMARY_SYSTEM: &str; pub const SUMMARY_INSTRUCTION: &str; // part of 
 
 pub struct AgentConfig { pub runner: RunnerConfig, pub models: BTreeMap<String, ModelConfig>, pub model: String,
     pub model_files: BTreeMap<String, PathBuf>, pub context_file: Option<String>, pub seal_on_idle: bool,
-    pub gpg_key: Option<String>, pub seal_dir: Option<PathBuf>, pub hash_inputs: bool,
+    pub gpg_key: Option<String>, pub gpg_without_pinentry: bool, // the interface without DISPLAY/WAYLAND_DISPLAY
+    pub seal_dir: Option<PathBuf>, pub hash_inputs: bool,
     pub cancel_start: CancellationToken,                             // cancels the start hash only
     pub interactive_approvals: bool, pub harness_version: String }
 
@@ -973,7 +975,11 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
   - The output shown under a finished call is the result text the model was given (bounded, the same after a
     resume); while it runs, what has streamed so far.
   - A question takes no key in its first 500 ms; `o d a n e`, Esc denies, Ctrl+C aborts the run.
-  - `/resume` and `/new` start the other session first and close and seal the one left once it runs.
+  - `/resume` and `/new` start the other session beside the loop (`start: Fn(SessionSource, CancellationToken)`),
+    which goes on drawing; meanwhile only `/quit`, answers and Esc/Ctrl+C are taken, and Esc cancels the token (an
+    input hash ends) and closes the other session once it has started. Once it runs, the one left is closed and
+    sealed beside the loop; the loop does not end before every such close has. Esc and Ctrl+C also abort a
+    `/model` change that waits.
 - Stage 5, other modes. `--mode rpc -r` without an id: "In RPC mode -r needs a session id; `dfir-harness sessions`
   lists them." (exit 2, stdout empty). A resume that is refused because the session is open elsewhere is refused
   before the probe and before the model server is asked (the lock is tried and released in `source`); stderr then

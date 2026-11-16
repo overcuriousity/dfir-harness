@@ -32,6 +32,7 @@ pub fn agent_config(config: &Config, args: &AgentArgs, exe: PathBuf, workdir: Pa
         context_file: context_file(config, args.context.as_deref())?,
         seal_on_idle: config.log.seal == SealWhen::Idle,
         gpg_key: some(&config.log.gpg_key),
+        gpg_without_pinentry: false,
         seal_dir: some(&config.log.seal_dir).map(PathBuf::from),
         hash_inputs: args.hash_inputs || config.log.hash_inputs,
         cancel_start: tokio_util::sync::CancellationToken::new(),

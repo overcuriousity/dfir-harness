@@ -54,6 +54,10 @@ pub struct App {
     unlogged: usize,
     known: HashSet<String>,
     pub(super) compacting: bool,
+    /// Another session is being started for `/new` or `/resume`; this one takes no prompts meanwhile.
+    pub(super) opening: bool,
+    /// A `/model` change waits for the model file's hash or the server; Esc aborts it.
+    pub(super) changing_model: bool,
     /// The first transcript row shown; `None` follows the end.
     pub(super) scroll_top: Option<usize>,
     pub(super) expand_tools: bool,
@@ -92,6 +96,8 @@ impl App {
             unlogged: 0,
             known: HashSet::new(),
             compacting: false,
+            opening: false,
+            changing_model: false,
             scroll_top: None,
             expand_tools: false,
             expand_thinking: false,
@@ -187,6 +193,7 @@ impl App {
         self.known.clear();
         self.unlogged = 0;
         self.compacting = false;
+        self.changing_model = false;
         self.scroll_top = None;
         self.dialogs.clear();
         self.picker = None;
@@ -202,6 +209,20 @@ impl App {
         self.items.push(Item::User { text: sanitise(text), queued });
         self.drawn.borrow_mut().push(None);
         self.unlogged += 1;
+    }
+
+    pub fn set_changing_model(&mut self, changing: bool) {
+        self.changing_model = changing;
+    }
+
+    /// What Esc and Ctrl+C stop: a run, a compaction, a model change, or the start of another session.
+    pub(super) fn can_abort(&self) -> bool {
+        self.is_busy() || self.opening || self.changing_model
+    }
+
+    /// While another session starts, Esc and Ctrl+C give it up and only `/quit` is taken from the input.
+    pub fn set_opening(&mut self, opening: bool) {
+        self.opening = opening;
     }
 
     pub fn notice(&mut self, status: Status, text: &str) {

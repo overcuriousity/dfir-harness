@@ -3,8 +3,11 @@ use std::path::PathBuf;
 use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
+/// `--version`: the Cargo version, the target triple and the commit (`source` without a git checkout).
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("DFH_TARGET"), ", ", env!("DFH_COMMIT"), ")");
+
 #[derive(Debug, Parser)]
-#[command(name = "dfir-harness", version, about = "Sandboxed agent harness for forensic examiners.")]
+#[command(name = "dfir-harness", version = VERSION, about = "Sandboxed agent harness for forensic examiners.")]
 #[command(subcommand_precedence_over_arg = true)]
 pub struct Cli {
     #[command(subcommand)]
@@ -31,12 +34,15 @@ pub enum Command {
     },
     /// Copy a session with its keys and a standalone verify.py into a new folder.
     Export {
+        /// A session folder, id or unique id prefix.
         session: String,
+        /// The folder to write; it must be empty or not exist.
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
     },
     /// Seal the log as it is now.
     Seal {
+        /// A session folder, id or unique id prefix.
         session: String,
         /// Sign the seals that were written unsigned.
         #[arg(long)]
@@ -98,12 +104,16 @@ impl Command {
 /// The flags that shape the sandbox and the policy, shared by the agent and `run-tool`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
 pub struct RunFlags {
+    /// Show PATH to tool calls, read-only; repeatable.
     #[arg(long, value_name = "PATH")]
     pub ro: Vec<PathBuf>,
+    /// `analysis` (default) or `triage`: read and the built-in programs only, nothing asks.
     #[arg(long, value_enum)]
     pub profile: Option<Profile>,
+    /// Network for tool calls that ask for it [default: `network.mode`].
     #[arg(long, value_enum)]
     pub network: Option<Network>,
+    /// `off` runs tool calls without a sandbox.
     #[arg(long, value_enum)]
     pub sandbox: Option<Sandbox>,
 }
@@ -122,13 +132,17 @@ impl RunFlags {
 
 #[derive(Debug, Args)]
 pub struct AgentArgs {
+    /// The first message; with -p, the prompt (read from stdin when left out).
     pub prompt: Option<String>,
     #[command(flatten)]
     pub run: RunFlags,
+    /// A model of `[models]` in the configuration [default: `default_model`].
     #[arg(long, value_name = "NAME")]
     pub model: Option<String>,
+    /// List and hash every file under the --ro paths into the log, at start and again at close.
     #[arg(long)]
     pub hash_inputs: bool,
+    /// Instructions for the model from FILE, instead of `AGENTS.md` in the configuration directory.
     #[arg(long, value_name = "FILE")]
     pub context: Option<PathBuf>,
     /// Continue the latest session of this directory.
@@ -137,8 +151,10 @@ pub struct AgentArgs {
     /// Resume a session, choosing from a list when no id is given.
     #[arg(short = 'r', value_name = "ID", num_args = 0..=1)]
     pub resume: Option<Option<String>>,
+    /// Print mode: run one prompt and print the final answer.
     #[arg(short = 'p')]
     pub print: bool,
+    /// `json`: events as JSON lines; `rpc`: commands on stdin as JSON lines.
     #[arg(long, value_enum)]
     pub mode: Option<Mode>,
 }

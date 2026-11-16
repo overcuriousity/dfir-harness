@@ -1,15 +1,17 @@
 //! The run loop: it owns the agent and the screen, feeds `App` with events and keys and carries out what it asks.
 
 use std::future::Future;
-use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use dfh_agent::{AgentHandle, Event, SessionSource, State};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
-use super::keys::Action;
+use super::keys::{Action, OPENING};
 use super::picker::PickerKind;
 use super::state::{App, Item};
 use super::theme::Status;
@@ -58,6 +60,30 @@ enum Back {
     /// A branch as `AgentHandle::replay` gives it.
     Loaded(Vec<Event>),
     Picker(PickerKind),
+    /// A model change has ended, with the error when it failed.
+    ModelSet(Option<String>),
+}
+
+/// What a start for `/new` or `/resume` came to.
+enum Opened {
+    Ready {
+        next: Started,
+        state: Box<State>,
+        branch: Vec<Event>,
+    },
+    /// `next` is there when the agent started but could not be read; it is closed.
+    Failed {
+        next: Option<Started>,
+        error: String,
+    },
+}
+
+/// What the loop does after an action.
+enum Step {
+    Continue,
+    Quit,
+    /// Start another session beside the loop; this one is closed once the other runs.
+    Open(SessionSource),
 }
 
 struct Driver<'a, S> {
@@ -68,11 +94,16 @@ struct Driver<'a, S> {
     /// Tagged with the session they belong to, so that an answer for a session left behind is dropped.
     back: UnboundedSender<(u64, Back)>,
     generation: u64,
+    /// The start of another session under way: cancelling gives it up, which also ends an input hash.
+    opening: Option<CancellationToken>,
+    /// Sessions being closed beside the loop; the loop does not end before they are.
+    closing: Vec<JoinHandle<()>>,
 }
 
 /// Runs the interface until the user quits, a signal arrives on `stops` or the input ends; the session is then
 /// closed and sealed, unless a second signal or Ctrl+C gives that up. Returns the directory of the session that
 /// was open last.
+/// `start` gets the token that gives a start up; a start given up still returns its agent, which is then closed.
 pub async fn run<S, F>(
     app: App,
     screen: &mut (dyn Screen + Send),
@@ -83,11 +114,12 @@ pub async fn run<S, F>(
     stops: &mut UnboundedReceiver<()>,
 ) -> Result<PathBuf>
 where
-    S: Fn(SessionSource) -> F,
-    F: Future<Output = Result<Started>>,
+    S: Fn(SessionSource, CancellationToken) -> F,
+    F: Future<Output = Result<Started>> + Send,
 {
     let (back, mut answers) = unbounded_channel();
-    let mut driver = Driver { app, session, start, places, back, generation: 0 };
+    let mut driver = Driver { app, session, start, places, back, generation: 0, opening: None, closing: Vec::new() };
+    let mut opening: Option<Pin<Box<dyn Future<Output = Opened> + Send + '_>>> = None;
     let mut dirty = true;
     let mut drawn: Option<Instant> = None;
     let mut ticker = tokio::time::interval(TICK);
@@ -116,11 +148,31 @@ where
                 dirty = true;
                 let mut quit = false;
                 for action in actions {
-                    quit |= driver.perform(action).await.is_break();
+                    match driver.perform(action) {
+                        Step::Continue => {}
+                        Step::Quit => quit = true,
+                        Step::Open(source) => {
+                            let cancel = CancellationToken::new();
+                            opening = Some(Box::pin(open((driver.start)(source, cancel.clone()))));
+                            driver.opening = Some(cancel);
+                            driver.app.set_opening(true);
+                            driver.app.notice(Status::Neutral, "Opening the session; Esc gives it up.");
+                        }
+                    }
                 }
                 if quit {
                     break Ok(());
                 }
+            }
+            opened = async {
+                match opening.as_mut() {
+                    Some(starting) => starting.as_mut().await,
+                    None => std::future::pending().await,
+                }
+            }, if opening.is_some() => {
+                opening = None;
+                driver.opened(opened);
+                dirty = true;
             }
             event = driver.session.events.recv() => {
                 let Some(event) = event else {
@@ -153,7 +205,23 @@ where
     // Closing can take as long as hashing the inputs does: it is announced, and it can be given up.
     driver.app.notice(Status::Neutral, "Closing the session.");
     let _ = screen.draw(&driver.app);
-    let closing = driver.session.handle.shutdown();
+    if let Some(cancel) = &driver.opening {
+        cancel.cancel();
+    }
+    let (current, left) = (driver.session.handle.clone(), std::mem::take(&mut driver.closing));
+    let closing = async move {
+        let closed = current.shutdown().await;
+        // A session that was being opened is closed too, and so is every one left behind.
+        if let Some(starting) = opening
+            && let Opened::Ready { next, .. } | Opened::Failed { next: Some(next), .. } = starting.await
+        {
+            let _ = next.handle.shutdown().await;
+        }
+        for task in left {
+            let _ = task.await;
+        }
+        closed
+    };
     tokio::pin!(closing);
     let closed = loop {
         tokio::select! {
@@ -182,10 +250,22 @@ async fn signalled(stops: &mut UnboundedReceiver<()>) {
     }
 }
 
+/// Starts the agent of another session and reads it.
+async fn open<F: Future<Output = Result<Started>> + Send>(starting: F) -> Opened {
+    let next = match starting.await {
+        Ok(next) => next,
+        Err(error) => return Opened::Failed { next: None, error: error.to_string() },
+    };
+    match (next.handle.state().await, next.handle.replay().await) {
+        (Ok(state), Ok(branch)) => Opened::Ready { next, state: Box::new(state), branch },
+        (Err(error), _) | (_, Err(error)) => Opened::Failed { next: Some(next), error: error.to_string() },
+    }
+}
+
 impl<S, F> Driver<'_, S>
 where
-    S: Fn(SessionSource) -> F,
-    F: Future<Output = Result<Started>>,
+    S: Fn(SessionSource, CancellationToken) -> F,
+    F: Future<Output = Result<Started>> + Send,
 {
     fn on_event(&mut self, event: Event) {
         // What moves the numbers of the status row.
@@ -210,6 +290,12 @@ where
             Back::Notice(status, text) => self.app.notice(status, &text),
             Back::Loaded(branch) => self.app.load(branch, Instant::now()),
             Back::Picker(kind) => self.app.open_picker(kind),
+            Back::ModelSet(error) => {
+                self.app.set_changing_model(false);
+                if let Some(error) = error {
+                    self.app.notice(Status::Attention, &error);
+                }
+            }
         }
     }
 
@@ -234,10 +320,23 @@ where
         }
     }
 
-    async fn perform(&mut self, action: Action) -> ControlFlow<()> {
+    fn perform(&mut self, action: Action) -> Step {
         let failed = |error: dfh_agent::AgentError| Some(Back::Notice(Status::Attention, error.to_string()));
+        if let Some(cancel) = &self.opening {
+            match action {
+                Action::Quit => return Step::Quit,
+                Action::Abort => {
+                    cancel.cancel();
+                    self.app.notice(Status::Neutral, "Giving up the other session; it is closed once it has started.");
+                }
+                // A question of this session is still answered.
+                Action::Answer { id, answer } => self.session.handle.answer(id, answer),
+                _ => self.app.notice(Status::Attention, OPENING),
+            }
+            return Step::Continue;
+        }
         match action {
-            Action::Quit => return ControlFlow::Break(()),
+            Action::Quit => return Step::Quit,
             Action::Prompt(text) => {
                 let sent = self.session.handle.prompt(text, Vec::new());
                 self.refused(sent);
@@ -265,7 +364,10 @@ where
                 }
             }),
             Action::SetModel(name) => {
-                self.later(move |handle| async move { handle.set_model(name).await.err().and_then(failed) });
+                self.app.set_changing_model(true);
+                self.later(move |handle| async move {
+                    Some(Back::ModelSet(handle.set_model(name).await.err().map(|error| error.to_string())))
+                });
             }
             Action::Branch(entry) => self.later(move |handle| async move {
                 match handle.branch(entry).await {
@@ -299,45 +401,64 @@ where
                     })
                 });
             }
-            Action::Resume(dir) => self.switch(SessionSource::Attach { dir }).await,
+            Action::Resume(dir) => return self.switch(SessionSource::Attach { dir }),
             Action::NewSession => {
                 let sessions_root = self.places.sessions_root.clone();
-                self.switch(SessionSource::New { sessions_root }).await;
+                return self.switch(SessionSource::New { sessions_root });
             }
         }
-        ControlFlow::Continue(())
+        Step::Continue
     }
 
-    /// Starts the agent of another session and, once it runs, closes this one. A start that fails leaves this
-    /// session as it is.
-    async fn switch(&mut self, source: SessionSource) {
+    /// Another session is started beside the loop and, once it runs, this one is closed ([`Driver::opened`]).
+    fn switch(&mut self, source: SessionSource) -> Step {
         if self.app.is_busy() {
             self.app.notice(Status::Attention, "Wait for the run to finish or abort it first.");
-            return;
+            return Step::Continue;
         }
-        let next = match (self.start)(source).await {
-            Ok(next) => next,
-            Err(error) => {
-                self.app.notice(Status::Failure, &error.to_string());
-                return;
+        Step::Open(source)
+    }
+
+    /// The other session runs: it takes this one's place, which is closed beside the loop. A start that failed or
+    /// was given up leaves this session as it is.
+    fn opened(&mut self, opened: Opened) {
+        let given_up = self.opening.take().is_some_and(|cancel| cancel.is_cancelled());
+        self.app.set_opening(false);
+        match opened {
+            Opened::Ready { next, state, branch } if !given_up => {
+                let left = std::mem::replace(&mut self.session, next);
+                self.generation += 1;
+                self.close_beside(left);
+                let startup = (self.places.startup)(&state);
+                self.app.restart(*state, startup);
+                self.app.load_onto(branch, Instant::now());
             }
-        };
-        let (state, branch) = match (next.handle.state().await, next.handle.replay().await) {
-            (Ok(state), Ok(branch)) => (state, branch),
-            (Err(error), _) | (_, Err(error)) => {
-                self.app.notice(Status::Failure, &error.to_string());
-                return;
+            Opened::Ready { next, .. } => {
+                self.close_beside(next);
+                self.app.notice(Status::Neutral, "The other session was given up; this one goes on.");
             }
-        };
-        let left = std::mem::replace(&mut self.session, next);
-        self.generation += 1;
-        let closed = left.handle.shutdown().await;
-        let startup = (self.places.startup)(&state);
-        self.app.restart(state, startup);
-        self.app.load_onto(branch, Instant::now());
-        if let Err(error) = closed {
-            self.app.notice(Status::Failure, &error.to_string());
+            Opened::Failed { next, error } => {
+                if let Some(next) = next {
+                    self.close_beside(next);
+                }
+                self.app.notice(Status::Failure, &error);
+            }
         }
+    }
+
+    /// Closes `session` in a task; a failure is reported to the session shown then.
+    fn close_beside(&mut self, session: Started) {
+        let (back, generation) = (self.back.clone(), self.generation);
+        self.closing.retain(|task| !task.is_finished());
+        self.closing.push(tokio::spawn(async move {
+            // Its events are taken in until it has closed, so that the agent never writes to a channel that is gone.
+            let Started { handle, events } = session;
+            let closed = handle.shutdown().await;
+            drop(events);
+            if let Err(error) = closed {
+                let _ = back.send((generation, Back::Notice(Status::Failure, error.to_string())));
+            }
+        }));
     }
 }
 
@@ -414,6 +535,7 @@ mod tests {
             context_file: None,
             seal_on_idle: true,
             gpg_key: None,
+            gpg_without_pinentry: false,
             seal_dir: None,
             hash_inputs: false,
             cancel_start: tokio_util::sync::CancellationToken::new(),
@@ -436,6 +558,8 @@ mod tests {
     /// The interface on a real agent and the fake model server, drawn into a recorder.
     struct Ui {
         keys: UnboundedSender<UiInput>,
+        /// While set, a start waits for its cancel, as one that hashes large inputs would.
+        hold: Arc<std::sync::atomic::AtomicBool>,
         frames: Arc<Mutex<Vec<String>>>,
         task: Option<JoinHandle<Result<PathBuf>>>,
         stop: UnboundedSender<()>,
@@ -455,14 +579,21 @@ mod tests {
             let server = FakeServer::start(script).await;
             let sessions = base.join("data/sessions");
             let (url, home) = (server.url(), base.clone());
-            let start = move |source: SessionSource| {
+            let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let held = hold.clone();
+            let start = move |source: SessionSource, cancel: CancellationToken| {
                 let config = config(&home, &url);
+                let held = held.load(std::sync::atomic::Ordering::SeqCst);
                 async move {
+                    if held {
+                        cancel.cancelled().await;
+                    }
                     let (handle, events) = Agent::start(config, source).await?;
                     Ok(Started { handle, events })
                 }
             };
-            let first = start(SessionSource::New { sessions_root: sessions.clone() }).await.unwrap();
+            let first =
+                start(SessionSource::New { sessions_root: sessions.clone() }, CancellationToken::new()).await.unwrap();
             let state = first.handle.state().await.unwrap();
             let app = App::new(state, Theme::from_env(false), Vec::new())
                 .with_workdir(&base.join("work").to_string_lossy())
@@ -480,7 +611,7 @@ mod tests {
                 tokio::spawn(
                     async move { run(app, &mut recorder, &mut inputs, first, start, &places, &mut stopped).await },
                 );
-            Ui { keys, frames, task: Some(task), stop, sessions, _server: server, _root: root }
+            Ui { keys, hold, frames, task: Some(task), stop, sessions, _server: server, _root: root }
         }
 
         fn key(&self, code: KeyCode) {
@@ -540,6 +671,18 @@ mod tests {
             .collect()
     }
 
+    /// Whether `dir` is closed and sealed within a few seconds: a session left by `/new` or `/resume` is closed
+    /// beside the loop.
+    async fn closes(dir: &Path) -> bool {
+        for _ in 0..500 {
+            if closed_and_sealed(dir) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
     fn closed_and_sealed(dir: &Path) -> bool {
         let seals = std::fs::read_dir(dir.join("seals")).map_or(0, Iterator::count);
         types(dir).last().is_some_and(|last| last == "close") && seals > 0
@@ -585,9 +728,52 @@ mod tests {
         ui.until(|frame| !frame.contains("first question") && !frame.contains("/new")).await;
         let dirs = ui.session_dirs();
         assert_eq!(dirs.len(), 2);
-        assert!(closed_and_sealed(&dirs[0]), "{:?}", types(&dirs[0]));
+        assert!(closes(&dirs[0]).await, "{:?}", types(&dirs[0]));
         assert_eq!(types(&dirs[1]), ["session"]);
         assert_eq!(ui.quit().await, dirs[1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn while_another_session_opens_the_screen_goes_on_and_esc_gives_it_up() {
+        let mut ui = Ui::start(vec![text("sent after all")]).await;
+        ui.shows("○ ready").await;
+        ui.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        ui.line("/new");
+        ui.shows("Opening the session; Esc gives it up.").await;
+        // Keys are still taken: typing shows, and a prompt waits in the input.
+        ui.line("held back");
+        let frame = ui.shows("Another session is being opened").await;
+        // Only in the input row, above the status row; it did not go to the transcript.
+        let rows: Vec<&str> = frame.lines().collect();
+        assert_eq!(frame.matches("held back").count(), 1, "{frame}");
+        assert!(rows[rows.len() - 2].contains("held back"), "{frame}");
+        ui.key(KeyCode::Esc);
+        ui.shows("The other session was given up; this one goes on.").await;
+        let dirs = ui.session_dirs();
+        assert_eq!(dirs.len(), 2);
+        // The session given up was started, so it is closed; the first goes on and takes the prompt.
+        assert!(closes(&dirs[1]).await, "{:?}", types(&dirs[1]));
+        // The prompt kept in the input goes to the first session now.
+        ui.key(KeyCode::Enter);
+        let frame = ui.until(|frame| frame.contains("sent after all") && frame.contains("○ ready")).await;
+        assert!(frame.contains("› held back"), "{frame}");
+        assert_eq!(ui.quit().await, dirs[0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quitting_while_another_session_opens_closes_both() {
+        let mut ui = Ui::start(vec![]).await;
+        ui.shows("○ ready").await;
+        ui.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        ui.line("/new");
+        ui.shows("Opening the session").await;
+        let first = ui.quit().await;
+        let dirs = ui.session_dirs();
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(first, dirs[0]);
+        for dir in &dirs {
+            assert!(closed_and_sealed(dir), "{}: {:?}", dir.display(), types(dir));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -605,7 +791,7 @@ mod tests {
         let frame = ui.until(|frame| frame.contains("first answer [t1]") && !frame.contains("Resume a")).await;
         assert!(frame.contains("› first question") && frame.contains("● t1 read note.txt"), "{frame}");
         let dirs = ui.session_dirs();
-        assert!(closed_and_sealed(&dirs[1]), "the session left behind: {:?}", types(&dirs[1]));
+        assert!(closes(&dirs[1]).await, "the session left behind: {:?}", types(&dirs[1]));
         // The resumed session goes on.
         ui.line("second question");
         ui.until(|frame| frame.contains("second answer") && frame.contains("○ ready")).await;

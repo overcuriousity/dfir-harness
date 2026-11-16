@@ -3,3 +3,5 @@
 .superpowers/
 .claude/
 docs/superpowers/
+/dist/
+/dist-test/
