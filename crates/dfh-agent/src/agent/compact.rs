@@ -8,7 +8,6 @@ use super::{Active, Core, append, lock};
 
 const ABORTED: &str = "it was aborted";
 use crate::compaction::{self, CompactionEntry};
-use crate::context::context_tokens;
 use crate::entries::Purpose;
 use crate::error::{AgentError, Result};
 use crate::events::Event;
@@ -27,13 +26,15 @@ impl Core {
     /// gets the request's hash before it is sent, and no `compaction` entry unless a summary came back.
     pub(super) async fn compact(&self, cancel: &CancellationToken) -> Result<Compacted> {
         let active = self.active();
-        let (planned, tokens_before) = {
-            let session = lock(&self.session);
+        let (session, size, window) = (self.session.clone(), self.context_size.clone(), active.config.context_window);
+        let (planned, tokens_before) = tokio::task::spawn_blocking(move || {
+            let session = lock(&session);
             let branch = session.branch();
-            let planned = compaction::plan(&branch, active.config.context_window)
-                .map(|(request, cut)| (request, branch[cut].id.clone()));
-            (planned, context_tokens(&branch))
-        };
+            let planned = compaction::plan(&branch, window).map(|(request, cut)| (request, branch[cut].id.clone()));
+            (planned, size.of(&session))
+        })
+        .await
+        .map_err(AgentError::Task)?;
         let Some((request, first_kept)) = planned else { return Ok(Compacted::Nothing) };
         self.emit(Event::CompactionStart);
         let body = request_body(&active.config, &request);
@@ -55,7 +56,7 @@ impl Core {
         };
         match written {
             Ok(Ok(entry)) => {
-                let tokens_after = context_tokens(&lock(&self.session).branch());
+                let tokens_after = self.context_tokens().await?;
                 self.emit(Event::CompactionEnd { entry: Some(entry.id), tokens_before, tokens_after, error: None });
                 Ok(Compacted::Done)
             }
@@ -68,6 +69,11 @@ impl Core {
                 Err(error)
             }
         }
+    }
+
+    async fn context_tokens(&self) -> Result<u64> {
+        let (session, size) = (self.session.clone(), self.context_size.clone());
+        tokio::task::spawn_blocking(move || size.of(&lock(&session))).await.map_err(AgentError::Task)
     }
 
     /// The summary, or why there is none; `Err` when the log could not be written.

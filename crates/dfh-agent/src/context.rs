@@ -30,65 +30,92 @@ pub struct BuildOptions<'a> {
 
 /// The request for the model after `branch` (root first).
 pub fn build_request(branch: &[&Entry], options: &BuildOptions) -> Request {
-    // D24: thinking goes back only to an Anthropic endpoint, to the model that wrote it, and only from replies
-    // after the newest entry that changed what came before them.
-    let fence = branch
-        .iter()
-        .rposition(|entry| matches!(entry.ty, EntryType::Compaction | EntryType::Resume | EntryType::ModelChange));
-    let replay = options.replay_thinking && options.model.api == Api::Anthropic;
-    let messages = context(branch)
-        .into_iter()
-        .map(|(index, message)| match message {
-            Message::Assistant { content, model, served, usage, stop, error } => {
-                let keep = replay && model == options.model.model && fence.is_none_or(|fence| index > fence);
-                let content = if keep {
-                    content
-                } else {
-                    content.into_iter().filter(|block| !matches!(block, Block::Thinking { .. })).collect()
-                };
-                Message::Assistant { content, model, served, usage, stop, error }
-            }
-            Message::ToolResult { call_id, tool, content, is_error } if !options.model.images => {
-                Message::ToolResult { call_id, tool, content: image_placeholders(content), is_error }
-            }
-            Message::User { content } if !options.model.images => {
-                let content = content
-                    .into_iter()
-                    .map(|block| match block {
-                        Block::Image { mime, data } => Block::Text { text: placeholder(&mime, &data) },
-                        other => other,
-                    })
-                    .collect();
-                Message::User { content }
-            }
-            other => other,
-        })
-        .collect();
-    Request { system: options.system_prompt.to_owned(), messages, tools: tool_defs(options.profile) }
+    Context::read(branch).into_request(options)
 }
 
 /// The tokens the context after `branch` takes: the last reported usage, plus an estimate of what follows it.
 pub fn context_tokens(branch: &[&Entry]) -> u64 {
-    let compaction = branch.iter().rposition(|entry| entry.ty == EntryType::Compaction);
-    let messages = context(branch);
-    // A reply's usage counts only when the server reported it and it describes this context: not from before
-    // the newest compaction, and not from a reply that failed or was aborted.
-    let last = messages.iter().enumerate().rev().find_map(|(position, (index, message))| match message {
-        Message::Assistant { usage, stop, .. }
-            if usage.reported
-                && total(usage) > 0
-                && !matches!(stop, StopReason::Error | StopReason::Aborted)
-                && compaction.is_none_or(|compaction| *index > compaction) =>
-        {
-            Some((position, total(usage)))
+    Context::read(branch).tokens()
+}
+
+/// The context of a branch, parsed once for whoever needs both its size and its request.
+pub(crate) struct Context {
+    messages: Vec<(usize, Message)>,
+    /// The index of the newest `compaction` entry.
+    compaction: Option<usize>,
+    /// The index of the newest `compaction`, `resume` or `model_change` entry.
+    fence: Option<usize>,
+}
+
+impl Context {
+    pub(crate) fn read(branch: &[&Entry]) -> Context {
+        Context {
+            messages: context(branch),
+            compaction: branch.iter().rposition(|entry| entry.ty == EntryType::Compaction),
+            fence: branch.iter().rposition(|entry| {
+                matches!(entry.ty, EntryType::Compaction | EntryType::Resume | EntryType::ModelChange)
+            }),
         }
-        _ => None,
-    });
-    let (used, rest) = match last {
-        Some((position, used)) => (used, &messages[position + 1..]),
-        None => (0, &messages[..]),
-    };
-    used + rest.iter().map(|(_, message)| estimate(message)).sum::<u64>()
+    }
+
+    pub(crate) fn into_request(self, options: &BuildOptions) -> Request {
+        // D24: thinking goes back only to an Anthropic endpoint, to the model that wrote it, and only from replies
+        // after the newest entry that changed what came before them.
+        let fence = self.fence;
+        let replay = options.replay_thinking && options.model.api == Api::Anthropic;
+        let messages = self
+            .messages
+            .into_iter()
+            .map(|(index, message)| match message {
+                Message::Assistant { content, model, served, usage, stop, error } => {
+                    let keep = replay && model == options.model.model && fence.is_none_or(|fence| index > fence);
+                    let content = if keep {
+                        content
+                    } else {
+                        content.into_iter().filter(|block| !matches!(block, Block::Thinking { .. })).collect()
+                    };
+                    Message::Assistant { content, model, served, usage, stop, error }
+                }
+                Message::ToolResult { call_id, tool, content, is_error } if !options.model.images => {
+                    Message::ToolResult { call_id, tool, content: image_placeholders(content), is_error }
+                }
+                Message::User { content } if !options.model.images => {
+                    let content = content
+                        .into_iter()
+                        .map(|block| match block {
+                            Block::Image { mime, data } => Block::Text { text: placeholder(&mime, &data) },
+                            other => other,
+                        })
+                        .collect();
+                    Message::User { content }
+                }
+                other => other,
+            })
+            .collect();
+        Request { system: options.system_prompt.to_owned(), messages, tools: tool_defs(options.profile) }
+    }
+
+    pub(crate) fn tokens(&self) -> u64 {
+        let compaction = self.compaction;
+        // A reply's usage counts only when the server reported it and it describes this context: not from before
+        // the newest compaction, and not from a reply that failed or was aborted.
+        let last = self.messages.iter().enumerate().rev().find_map(|(position, (index, message))| match message {
+            Message::Assistant { usage, stop, .. }
+                if usage.reported
+                    && total(usage) > 0
+                    && !matches!(stop, StopReason::Error | StopReason::Aborted)
+                    && compaction.is_none_or(|compaction| *index > compaction) =>
+            {
+                Some((position, total(usage)))
+            }
+            _ => None,
+        });
+        let (used, rest) = match last {
+            Some((position, used)) => (used, &self.messages[position + 1..]),
+            None => (0, &self.messages[..]),
+        };
+        used + rest.iter().map(|(_, message)| estimate(message)).sum::<u64>()
+    }
 }
 
 fn total(usage: &dfh_provider::Usage) -> u64 {

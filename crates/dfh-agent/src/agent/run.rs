@@ -14,9 +14,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use super::compact::Compacted;
-use super::{Core, Prompt, append, lock};
+use super::{Active, Core, Prompt, append, lock};
 use crate::compaction::{budget, needs_compaction};
-use crate::context::{BuildOptions, CONTEXT_BUILDER_VERSION, build_request, context_tokens};
+use crate::context::{BuildOptions, CONTEXT_BUILDER_VERSION, Context};
 use crate::entries::{ModelRequestEntry, Purpose};
 use crate::error::{AgentError, Result};
 use crate::events::{DeltaKind, Event, RunOutcome};
@@ -130,7 +130,7 @@ impl Core {
         let mut compacted = false;
         let mut summarised = false;
         loop {
-            let tokens = context_tokens(&lock(&self.session).branch());
+            let (tokens, mut body) = self.next_request(&active, *replay).await?;
             if !compacted && needs_compaction(tokens, &budget(active.config.context_window)) {
                 compacted = true;
                 match self.compact(cancel).await? {
@@ -141,17 +141,10 @@ impl Core {
                         self.emit(Event::Warning { message: AgentError::Compaction(why).to_string() });
                     }
                 }
+                if summarised {
+                    body = self.next_request(&active, *replay).await?.1;
+                }
             }
-            let body = {
-                let session = lock(&self.session);
-                let options = BuildOptions {
-                    system_prompt: &self.system_prompt,
-                    profile: self.profile,
-                    model: &active.config,
-                    replay_thinking: *replay,
-                };
-                request_body(&active.config, &build_request(&session.branch(), &options))
-            };
             self.log_request(&body, Purpose::Turn, *replay).await?;
             if !started {
                 self.emit(Event::MessageStart { role: "assistant".into() });
@@ -202,6 +195,24 @@ impl Core {
             };
             return Ok(Some(received.into_error(&active.config.model, failed)));
         }
+    }
+
+    /// The tokens the context takes and the body of the request for it, from one reading of the branch on a
+    /// blocking thread.
+    async fn next_request(&self, active: &Arc<Active>, replay_thinking: bool) -> Result<(u64, Value)> {
+        let (session, size, active) = (self.session.clone(), self.context_size.clone(), active.clone());
+        let (system_prompt, profile) = (self.system_prompt.clone(), self.profile);
+        tokio::task::spawn_blocking(move || {
+            let session = lock(&session);
+            let context = Context::read(&session.branch());
+            let tokens = size.note(&session, context.tokens());
+            drop(session);
+            let options =
+                BuildOptions { system_prompt: &system_prompt, profile, model: &active.config, replay_thinking };
+            (tokens, request_body(&active.config, &context.into_request(&options)))
+        })
+        .await
+        .map_err(AgentError::Task)
     }
 
     pub(super) async fn log_request(&self, body: &Value, purpose: Purpose, thinking_replayed: bool) -> Result<()> {

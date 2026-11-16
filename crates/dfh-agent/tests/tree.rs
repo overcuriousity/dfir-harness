@@ -180,6 +180,22 @@ async fn a_branched_session_verifies_and_its_request_hashes_rebuild() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_state_counts_the_context_of_the_branch_the_leaf_is_on() {
+    let mut rig = Rig::new(vec![text("answer A")]).await;
+    rig.run("question A").await;
+    let context_tokens = |rig: &Rig| {
+        let handle = rig.handle().clone();
+        async move { handle.state().await.unwrap().context_tokens }
+    };
+    // The fake server reports 100 tokens in and 20 out.
+    assert_eq!((context_tokens(&rig).await, context_tokens(&rig).await), (120, 120));
+    rig.handle().branch(nth(&rig, EntryType::Message, 0)).await.unwrap();
+    assert_eq!(context_tokens(&rig).await, 3, "the question alone, estimated");
+    rig.handle().label(nth(&rig, EntryType::Session, 0), Some("start".into())).await.unwrap();
+    assert_eq!(context_tokens(&rig).await, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_label_written_during_a_run_is_kept_and_the_run_goes_on() {
     let slow = Reply::Slow(vec!["a".into(), "b".into()], std::time::Duration::from_millis(300));
     let mut rig = Rig::new(vec![slow, text("again")]).await;
