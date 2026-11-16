@@ -4,5 +4,10 @@
 // Until the run loop uses every part.
 #![allow(dead_code)]
 
+mod state;
 mod text;
 mod theme;
+mod transcript;
+
+#[cfg(test)]
+pub(crate) mod testing;
