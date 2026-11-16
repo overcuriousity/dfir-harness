@@ -140,6 +140,7 @@ impl App {
         &self.known
     }
 
+    #[cfg(test)]
     pub fn knows(&self, call: &str) -> bool {
         self.known.contains(call)
     }
@@ -158,11 +159,36 @@ impl App {
 
     /// Replaces the transcript with a branch as `AgentHandle::replay` gives it.
     pub fn load(&mut self, branch: Vec<Event>, now: Instant) {
+        self.clear();
+        self.load_onto(branch, now);
+    }
+
+    /// Adds a branch below what the transcript holds.
+    pub fn load_onto(&mut self, branch: Vec<Event>, now: Instant) {
+        branch.into_iter().for_each(|event| self.on_event(event, now));
+    }
+
+    /// Another session: nothing of the one before stays but the input and its history.
+    pub fn restart(&mut self, state: State, startup: Vec<Item>) {
+        self.clear();
+        self.state = state;
+        startup.into_iter().for_each(|item| self.push(item));
+    }
+
+    fn clear(&mut self) {
         self.items.clear();
         self.drawn.borrow_mut().clear();
         self.known.clear();
         self.unlogged = 0;
-        branch.into_iter().for_each(|event| self.on_event(event, now));
+        self.compacting = false;
+        self.scroll_top = None;
+        self.dialogs.clear();
+        self.picker = None;
+    }
+
+    /// A question that times out is open: its seconds are drawn as they pass.
+    pub fn counts_down(&self) -> bool {
+        self.dialogs.front().is_some_and(Dialog::times_out)
     }
 
     /// Shows a message the user has just sent, before the agent reports its entry.

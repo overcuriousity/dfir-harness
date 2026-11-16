@@ -32,6 +32,12 @@ pub struct Dialog {
     scroll: usize,
 }
 
+impl Dialog {
+    pub(super) fn times_out(&self) -> bool {
+        self.question.kind == QuestionKind::Connect
+    }
+}
+
 impl App {
     pub(super) fn asked(&mut self, question: Question, now: Instant) {
         let opened = self.dialogs.is_empty().then_some(now);

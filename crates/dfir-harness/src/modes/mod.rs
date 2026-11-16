@@ -1,9 +1,11 @@
+//! The terminal interface (no flag), in `tui`.
 //! Print mode (`-p`) and JSON mode (`--mode json`): one prompt, one run, then the session is closed and sealed.
 //! RPC mode (`--mode rpc`): commands on stdin until it closes.
 
 mod json;
 mod print;
 mod rpc;
+mod tui;
 
 use std::fs::{File, TryLockError};
 use std::io::{self, IsTerminal, Read};
@@ -28,11 +30,7 @@ pub fn run(context: &Context, args: &AgentArgs) -> Result<i32> {
         (Some(Mode::Json), _) => Shown::Json,
         (Some(Mode::Rpc), _) => Shown::Rpc,
         (None, true) => Shown::Print,
-        (None, false) => {
-            return Err(CliError::Usage(
-                "The terminal interface arrives in stage 5; use -p, --mode json or --mode rpc until then.".into(),
-            ));
-        }
+        (None, false) => return tui::run(context, args),
     };
     let prompt = match shown {
         Shown::Rpc if args.prompt.is_some() => {
@@ -83,7 +81,7 @@ fn source(context: &Context, args: &AgentArgs, workdir: &Path) -> Result<Session
     }
     match &args.resume {
         None => Ok(SessionSource::New { sessions_root }),
-        // Stage 5 replaces the list with a picker.
+        // Print and JSON mode; the terminal interface opens a picker instead.
         Some(None) => {
             print(&sessions::listing(&sessions_root, &canonical)?)?;
             Err(CliError::Message("Pass a session id to -r.".into()))

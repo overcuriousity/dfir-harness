@@ -265,11 +265,10 @@ fn a_usage_error_exits_2() {
 }
 
 #[test]
-fn later_stage_commands_say_when_they_arrive() {
+fn the_interface_is_the_mode_when_no_other_is_named() {
     let Some(env) = Env::new(false) else { return };
     let ran = env.run(&["hello"]);
-    let text = "The terminal interface arrives in stage 5; use -p, --mode json or --mode rpc until then.";
-    assert_eq!((ran.code, ran.stderr.trim_end()), (2, text));
+    assert_eq!((ran.code, ran.stderr.trim_end()), (1, "No terminal: use -p or --mode json|rpc."));
 }
 
 #[test]
@@ -281,10 +280,7 @@ fn run_flags_before_a_subcommand_select_it_and_apply_to_it() {
     assert!(ran.stdout.starts_with("[t1 ok]\nhello"), "{}", ran.stdout);
     assert!(ran.stderr.lines().any(|line| line == "sandbox: off"), "{}", ran.stderr);
     let ran = env.run(&["--sandbox", "off", "hello"]);
-    assert_eq!(
-        (ran.code, ran.stderr.trim_end()),
-        (2, "The terminal interface arrives in stage 5; use -p, --mode json or --mode rpc until then.")
-    );
+    assert_eq!((ran.code, ran.stderr.trim_end()), (1, "No terminal: use -p or --mode json|rpc."));
 }
 
 #[test]

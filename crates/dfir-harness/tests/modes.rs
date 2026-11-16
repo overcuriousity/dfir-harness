@@ -476,14 +476,11 @@ fn verify_reports_request_mismatch_for_a_log_whose_message_was_edited_and_reseal
 }
 
 #[test]
-fn without_p_or_mode_the_binary_says_the_tui_arrives_in_stage_5() {
+fn started_without_a_terminal_the_binary_explains_and_exits_1() {
     let env = Env::new(vec![]);
     for args in [&["hi"][..], &[]] {
         let ran = env.run(args, None);
-        assert_eq!(
-            (ran.code, ran.stderr.as_str()),
-            (2, "The terminal interface arrives in stage 5; use -p, --mode json or --mode rpc until then.\n")
-        );
+        assert_eq!((ran.code, ran.stderr.as_str()), (1, "No terminal: use -p or --mode json|rpc.\n"));
     }
     assert!(env.sessions().is_empty());
 }
