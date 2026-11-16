@@ -52,6 +52,8 @@ toml = "1.2.1"
 toml_edit = "0.25.19"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
+unicode-segmentation = "1.13.3"
+unicode-width = "0.2.2"
 uuid = { version = "1.29.2", features = ["v4"] }
 insta = "1.49.0"
 tempfile = "3.27.0"

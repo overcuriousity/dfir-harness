@@ -6,6 +6,7 @@ mod modes;
 mod paths;
 mod setup;
 mod term;
+mod tui;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
