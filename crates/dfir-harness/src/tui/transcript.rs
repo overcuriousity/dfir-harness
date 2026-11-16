@@ -43,6 +43,7 @@ impl App {
         let areas = self.areas(frame.area());
         self.draw_transcript(frame, areas.transcript);
         self.draw_input(frame, areas.input);
+        self.draw_list(frame, areas.transcript);
         self.draw_dialog(frame, areas.transcript);
         if areas.status.height > 0 {
             let line = status_line(&self.state, self.compacting, &self.theme, areas.status.width);

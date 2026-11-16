@@ -1,0 +1,16 @@
+---
+source: crates/dfir-harness/src/tui/commands.rs
+expression: "screen(&app, 60, 12)"
+---
+
+────────────────────────────────────────────────────────────
+Commands
+  /model    use another model
+  /compact  summarise the older conversation
+  /seal     seal the log now
+  /tree     continue from an earlier entry
+  /resume   open another session
+  /new      start a new session
+  /quit     close the session and leave
+› /
+○ ready · local · 31% of 65k · ● sandbox full · net public

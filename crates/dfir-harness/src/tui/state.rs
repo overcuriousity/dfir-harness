@@ -11,6 +11,7 @@ use serde_json::Value;
 use super::approval::Dialog;
 use super::input::Input;
 use super::keys::Action;
+use super::picker::Picker;
 use super::text::{one_line, sanitise};
 use super::theme::{Status, Theme};
 
@@ -71,6 +72,9 @@ pub struct App {
     /// The time of the newest event, key or tick, for what counts down.
     pub(super) clock: Instant,
     pub(super) workdir: String,
+    pub(super) picker: Option<Picker<Action>>,
+    /// The names of the configured models, for `/model`.
+    pub(super) models: Vec<String>,
 }
 
 impl App {
@@ -96,6 +100,8 @@ impl App {
             dialog_page: Cell::new((1, 0)),
             clock: Instant::now(),
             workdir: String::new(),
+            picker: None,
+            models: Vec::new(),
         };
         startup.into_iter().for_each(|item| app.push(item));
         app
@@ -104,6 +110,11 @@ impl App {
     /// The working directory, for the questions that name it.
     pub fn with_workdir(mut self, workdir: &str) -> App {
         workdir.clone_into(&mut self.workdir);
+        self
+    }
+
+    pub fn with_models(mut self, models: Vec<String>) -> App {
+        self.models = models;
         self
     }
 
@@ -353,19 +364,13 @@ impl App {
 
     /// The input has the keys: no dialog or picker is open.
     pub(super) fn typing(&self) -> bool {
-        self.dialogs.is_empty()
+        self.dialogs.is_empty() && self.picker.is_none()
     }
 
     /// A key for whatever lies over the input; `None` when nothing does.
     pub(super) fn overlay_key(&mut self, key: crossterm::event::KeyEvent, now: Instant) -> Option<Vec<Action>> {
-        self.dialog_key(key, now)
+        self.dialog_key(key, now).or_else(|| self.picker_key(key))
     }
-
-    pub(super) fn command(&mut self, _text: &str) -> Vec<Action> {
-        Vec::new()
-    }
-
-    pub(super) fn complete(&mut self) {}
 }
 
 /// The text blocks of a message, an image as a placeholder.

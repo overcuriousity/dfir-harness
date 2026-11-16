@@ -10,8 +10,10 @@ mod theme;
 mod transcript;
 
 mod approval;
+mod commands;
 mod input;
 mod keys;
+mod picker;
 mod status;
 #[cfg(test)]
 pub(crate) mod testing;
