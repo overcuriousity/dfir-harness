@@ -26,7 +26,7 @@ The spec leaves these open. They are decided here so the plans agree; each is th
 | D7 | A trailing fragment is the bytes after the last newline of `log.jsonl`. It is moved to `fragments/<sha256>`. A complete line that does not parse is a verification failure, not a recovery. | A crash can only leave an unterminated line. |
 | D8 | A session directory is locked with `File::try_lock` on `log.jsonl` while attached. A lock held elsewhere is retried every 10 ms for up to 1 s (`create` and `attach`); then a second attach fails with an actionable message (`Locked`). | Two writers would corrupt `seq`. The lock belongs to the open file description, which a process that spawns children shares with each child until its exec: a session dropped a moment ago can still read as locked. |
 | D9 | Working-directory key: last path component (non `[A-Za-z0-9._-]` replaced by `_`, at most 40 bytes), `-`, first 12 hex of SHA-256 of the canonical path. | Readable and collision-free. |
-| D10 | Tool-call ids are `t<N>`, N counting `tool_call` entries in the session from 1, across resumes and branches. Approval ids are `a<N>` likewise. | Unique within a session; short enough to cite. |
+| D10 | Tool-call ids are `t<N>`: N is one more than the highest number that a `tool_call` entry or the `call` of an `approval` entry of the session names (and at least the count of `tool_call` entries plus one), across resumes and branches; a number is skipped when a harness was killed between an approval and its `tool_call`. Approval ids `a<N>` likewise over `approval` entries. | Unique within a session; short enough to cite. |
 | D11 | The `tool_call` entry records the sandbox layers expected from the startup probe; the `tool_result` entry records the layers the worker reports as applied. A difference raises a warning event. | The call is logged before the worker runs. |
 | D12 | The worker enforces the wall-clock timeout. The harness kills the worker's process group on abort; the inner init sets `PR_SET_PDEATHSIG`. | One place for the timeout, testable in `dfh-sandbox` alone. |
 | D13 | The harness resolves `argv[0]` against the fixed `PATH` and passes the absolute path to the worker, which executes exactly that file. | Policy, the logged hash and the execution refer to the same file. |
@@ -182,8 +182,10 @@ impl Report { pub fn worst(&self) -> Level; pub fn exit_code(&self) -> i32;
                                                                   // before the RESULT line
 pub trait RequestRebuilder {
     fn builder_version(&self) -> u32;
-    /// SHA-256 of the body the request entry at `index` must have had; None when it cannot be rebuilt.
-    fn rebuild(&self, entries: &[Entry], index: usize) -> Option<Hash>;
+    /// SHA-256 of the body the `model_request` entry `request` must have had; `branch` is the entries from the
+    /// first one to the request's parent, root first. `verify` walks the branch; a request whose parent chain is
+    /// broken is `request_unrebuilt` without the rebuilder being asked. `parent: null` gives an empty branch.
+    fn rebuild(&self, branch: &[&Entry], request: &Entry) -> Option<Hash>;
 }
 #[derive(Default)]
 pub struct VerifyOptions<'a> { pub gpg: Option<&'a Gpg>, pub seal_dir: Option<&'a Path>,
@@ -258,6 +260,9 @@ a line. `key_unknown`, `key_untrusted`, `key_expired` and `signer` apply to the 
 | WARN | `no_seals`, `unsealed_entries`, `seal_unsigned`, `seal_signed_later`, `seal_copy_missing`, `trailing_fragment`, `key_expired`, `key_bundled`, `manifest_unsigned`, `request_unrebuilt` (a request of the rebuilder's own builder version for which `rebuild` returns `None`; `verify` only) |
 | NOTE | `request_unchecked`, `signer` |
 
+- Stage 5. `list_sessions` leaves out a session whose log cannot be read or parsed (no notice; `resolve_session`
+  still finds it by id).
+
 ## I3. Entry payloads
 
 Keys shown are all keys; `null` where not applicable. Owner is the crate with the typed struct and the pinned test.
@@ -300,6 +305,9 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
   exported, so a secret in it could not be taken out again. The client still sends to the configured URL.
 - `model_request.model` is the configured name of the model (`ModelConfig.name`); its identity is in the newest
   `session`, `resume` or `model_change` entry on the branch.
+
+- Stage 5. `compaction`: `tokens_before` is always written; a reader takes an entry without it as 0 (no request
+  depends on it). One struct reads the entry for turns and for the next compaction.
 
 ## I4. `dfh-sandbox`
 
@@ -447,6 +455,10 @@ Protocol of one worker process:
   private directory; then `env`; in a network call also `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their
   lowercase forms, `http://127.0.0.1:<port>`.
 
+- Stage 5. `hash_tree` listing: in every path and link target a `>` that follows ` -` is written `\x3e`, so no path
+  or target holds ` ->` and the first ` -> ` of a `link` line separates path and target. A listing without ` ->`
+  in a name is byte-identical to before.
+
 ## I5. `dfh-provider`
 
 ```rust
@@ -549,6 +561,9 @@ pub mod testkit { pub struct FakeServer; /* I5 testkit below */ }
   format the path implies (the first Chat Completions chunk carries `"role":"assistant"`); a GET to a path ending
   `/models` gets `{"data":[{"id":"fake"},{"id":"fake-model"}]}` ("fake" is the model its replies report, "fake-model"
   the one the tests of the crates above configure); anything else is a 404 that consumes nothing from the script.
+
+- Stage 5. Also key-replaced and then cut to 200 characters: an unknown finish reason (Chat Completions: "the
+  server ended the reply with `…`"), an unknown `stop_reason` and a refusal's `stop_details.category` (Anthropic).
 
 ## I6. `dfh-agent`: policy, permissions, proxy, tool runner (stage 2)
 
@@ -745,7 +760,7 @@ pub enum SessionSource { New { sessions_root: PathBuf }, Attach { dir: PathBuf }
 
 #[derive(Clone)] pub struct AgentHandle { /* command sender */ }
 impl AgentHandle {
-    pub fn prompt(&self, text: String, images: Vec<(String, String)>);      // starts a run; queued as follow-up if busy
+    pub fn prompt(&self, text: String, images: Vec<(String, String)>) -> Result<()>;   // starts a run; a follow-up if busy
     pub fn steer(&self, text: String) -> Result<()>;                         // Err only once the agent has stopped
     pub fn follow_up(&self, text: String) -> Result<()>;
     pub fn abort(&self) -> Result<()>;
@@ -792,7 +807,8 @@ pub enum Event {
 ```
 
 - `build_request` (builder version 1): a tool call without a `tool_result` on the branch gets the result
-  "Aborted before this call ran." (`is_error`); a call id repeated within one assistant message is sent as `<id>~2`,
+  "Aborted before this call ran." (`is_error`); a call id repeated within one assistant message is sent as `<id>~<n>` for its n-th use, or with the next higher
+  number whose name no call of the message has (a model may itself name a call `c1~2`): `<id>~2`,
   `<id>~3` … in the call and its result (the log keeps the model's id); for a model without image input an image
   becomes `[<mime>, <n> bytes: this model does not accept images]`, a line of the tool result's text or a Text
   block of a user message; after a compaction the context starts with "Summary of the earlier conversation:\n" and
@@ -856,6 +872,11 @@ pub enum Event {
   --ro path."), a listing that changed since the start, and a sandbox other than the probe's. `cancel_start`
   cancels the start hash (the worker is killed): its entry's `error` is "The read-only inputs could not be hashed:
   it was cancelled.", `start` still returns the agent, and the close is not hashed.
+
+- Stage 5. The output of a call reaches the modes in `ToolOutput` events of at most 8192 bytes of text each, cut
+  between characters; a rest smaller than that is sent every 50 ms and before `ToolEnd`. The texts of a call's
+  `ToolOutput` events concatenate to exactly its output (lossy UTF-8). The branch is parsed once per turn, on a
+  blocking thread, and its token count is kept per leaf.
 
 ## I8. Binary
 
@@ -937,6 +958,30 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
   stdin, not as an argument.", exit 2); stderr as in the other modes except that `Warning` events are not repeated
   there. End of stdin: `abort`, then close and seal, exit 0. A signal: 130. A closed stdout: 1.
 
+- Stage 5, the terminal interface (`tui/`, `modes/tui.rs`): the mode without `-p` or `--mode`. Without a terminal
+  on stdin and stdout: "No terminal: use -p or --mode json|rpc." (exit 1). A prompt argument is sent as the first
+  message. `-r` without an id starts a new session and opens the resume picker over it. Every refusal of the
+  configuration and of the start comes while the terminal is still the shell's; after the interface, stderr gets
+  `session: <dir>`; a signal (INT, TERM, HUP) closes and seals, exit 130. While the interface is up, diagnostics go
+  to `DFIR_HARNESS_LOG_FILE` or nowhere. `NO_COLOR` (not empty) removes every colour.
+  - `App` is a state machine: `on_event(Event, Instant)`, `on_key(KeyEvent, Instant) -> Vec<Action>`,
+    `on_paste`, `on_tick`, `render(&mut Frame)`; `load(Vec<Event>)` takes `AgentHandle::replay`. `Action`:
+    `Prompt | Steer | FollowUp | Abort | Answer | Compact | Seal | SetModel | Branch | Resume | NewSession |
+    OpenTree | OpenResume | Quit`. The loop (`tui::run`) draws at most once per 16 ms through `trait Screen`.
+  - Text from a model, a tool or a log is drawn with C0 controls as control pictures, DEL as `␡`, C1 and the
+    bidi and zero-width format characters as U+FFFD; a tab is four spaces; on one-line rows a newline is `␊`.
+  - The output shown under a finished call is the result text the model was given (bounded, the same after a
+    resume); while it runs, what has streamed so far.
+  - A question takes no key in its first 500 ms; `o d a n e`, Esc denies, Ctrl+C aborts the run.
+  - `/resume` and `/new` start the other session first and close and seal the one left once it runs.
+- Stage 5, other modes. `--mode rpc -r` without an id: "In RPC mode -r needs a session id; `dfir-harness sessions`
+  lists them." (exit 2, stdout empty). A resume that is refused because the session is open elsewhere is refused
+  before the probe and before the model server is asked (the lock is tried and released in `source`); stderr then
+  holds that one sentence only. `load` refuses a sampling value that is not finite: "config.toml:
+  models.<name>.sampling.<key> is nan, which no request can carry; set a finite number.". run-tool on a terminal:
+  lines typed before a question is shown are discarded; a question whose asker stopped waiting prints "This
+  question is no longer open." and frees the terminal; exec questions have no timeout (only connections do).
+
 ## I9. RPC (stage 4)
 
 One JSON object per line. Commands on stdin: `{"id":"…","type":"<command>", …}`. Responses on stdout:
@@ -972,3 +1017,7 @@ In RPC mode approvals are interactive: `approval_request` events are answered wi
 - The request for a summary clips each tool result's body to its first 2000 characters and names the result id.
 - Print mode escapes the answer with `term::block` when stdout is a terminal; a pipe gets it as it is.
 - `seal` data: `{"file","tree_size","root_hash","signed","copy","warning"}`.
+- Stage 5. A line that is not UTF-8: "The line is not a JSON object: it is not UTF-8." (`command: null`), and the
+  server goes on. `prompt`, `steer` and `follow_up` refuse a `message` that is empty or only whitespace: "`<command>`
+  needs a non-empty `message`.". `prompt` answers with the agent's sentence when the agent has stopped. A user
+  message is an event too (`message_end` with `role: user`, I7), and `compaction_end` has `entry` and `error`.
