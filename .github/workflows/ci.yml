@@ -130,8 +130,10 @@ jobs:
           sh scripts/smoke.sh "target/${{ matrix.target }}/release/$BIN"
       - if: matrix.target == 'aarch64-unknown-linux-musl'
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user-static
-          sh scripts/smoke.sh "target/${{ matrix.target }}/release/$BIN" qemu-aarch64-static
+          # Ubuntu 26.04 ships the static emulator as qemu-user; older releases as qemu-user-static.
+          sudo apt-get update && { sudo apt-get install -y qemu-user || sudo apt-get install -y qemu-user-static; }
+          runner=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+          sh scripts/smoke.sh "target/${{ matrix.target }}/release/$BIN" "$runner"
       - if: matrix.target == 'aarch64-unknown-linux-musl'
         name: Clippy for aarch64, where the x86-only tests drop out
         run: cargo-zigbuild clippy --target ${{ matrix.target }} --workspace --all-targets --all-features --locked -- -D warnings

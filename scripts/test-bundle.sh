@@ -1,6 +1,6 @@
 #!/bin/sh
 # Test of scripts/bundle.sh: builds the bundles of version 0.0.0-test from the host's binary and checks them.
-# BIN: the binary to put into both bundles (default target/debug/dfir-harness, or $CARGO_TARGET_DIR/debug/…).
+# HARNESS_BIN: the binary to put into both bundles (default target/debug/dfir-harness, or $CARGO_TARGET_DIR/debug/…).
 # DIST: where to build (default dist-test; it is removed first). BUNDLE_TEST_BUILD=1 also builds the vendored
 # source archive offline, which takes minutes.
 set -u
@@ -9,7 +9,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 2
 app=dfir-harness
 version=0.0.0-test
-bin=${BIN:-${CARGO_TARGET_DIR:-target}/debug/$app}
+bin=${HARNESS_BIN:-${CARGO_TARGET_DIR:-target}/debug/$app}
 dist=${DIST:-dist-test}
 [ -f "$bin" ] || { echo "Binary not found: $bin (run cargo build first)" >&2; exit 2; }
 
