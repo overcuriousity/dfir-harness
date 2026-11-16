@@ -137,7 +137,7 @@ fn attaching_appends_a_resume_entry_and_continues_the_sequence() {
     let (close, resume) = (&attached.entries()[3], &attached.entries()[4]);
     assert_eq!(resume.parent.as_deref(), Some(close.id.as_str()));
     assert_eq!(resume.seq, 4);
-    assert_eq!(resume.data, json!({"why": "again"}));
+    assert_eq!(resume.data, json!({"why": "again", "session_id": attached.id()}));
     assert_eq!(attached.head().size, 5);
     assert_eq!(read_entries(&dir).unwrap(), attached.entries());
 }
@@ -403,4 +403,17 @@ fn sessions_are_listed_newest_first_with_their_first_prompt() {
 
     let all = list_sessions(root.path(), None).unwrap();
     assert_eq!(all.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [third.id(), second.id(), first.id()]);
+}
+
+#[test]
+fn the_session_and_resume_entries_name_the_session() {
+    let root = tempfile::TempDir::new().unwrap();
+    let workdir = tempfile::TempDir::new().unwrap();
+    let session = Session::create(root.path(), workdir.path(), json!({"why": "first"})).unwrap();
+    let (id, dir) = (session.id().to_string(), session.dir().to_path_buf());
+    assert_eq!(session.entries()[0].data, json!({"why": "first", "session_id": id}));
+    session.close(None).unwrap();
+    let attached = Session::attach(&dir, json!({"why": "again", "session_id": null})).unwrap();
+    let resume = attached.entries().last().unwrap();
+    assert_eq!((resume.ty, &resume.data), (EntryType::Resume, &json!({"why": "again", "session_id": id})));
 }

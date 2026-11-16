@@ -254,8 +254,8 @@ a line. `key_unknown`, `key_untrusted`, `key_expired` and `signer` apply to the 
 
 | Level | Codes |
 |---|---|
-| FAIL | `log_missing`, `entry_malformed`, `entry_seq`, `entry_parent`, `entry_time`, `blob_missing`, `blob_altered`, `seal_malformed`, `seal_mismatch`, `seal_beyond_log`, `seal_removed`, `seal_copy_mismatch`, `signature_invalid`, `key_unknown`, `key_untrusted`, `gpg_missing`, `session_unknown`, `request_mismatch`, `manifest_mismatch`, `manifest_signature` |
-| WARN | `no_seals`, `unsealed_entries`, `seal_unsigned`, `seal_signed_later`, `seal_copy_missing`, `trailing_fragment`, `key_expired`, `key_bundled`, `manifest_unsigned` |
+| FAIL | `log_missing`, `entry_malformed`, `entry_seq`, `entry_parent`, `entry_time`, `blob_missing`, `blob_altered`, `entry_session`, `seal_malformed`, `seal_mismatch`, `seal_beyond_log`, `seal_removed`, `seal_copy_mismatch`, `signature_invalid`, `key_unknown`, `key_untrusted`, `gpg_missing`, `session_unknown`, `request_mismatch`, `manifest_mismatch`, `manifest_signature` |
+| WARN | `no_seals`, `unsealed_entries`, `seal_unsigned`, `seal_signed_later`, `seal_copy_missing`, `trailing_fragment`, `key_expired`, `key_bundled`, `manifest_unsigned`, `request_unrebuilt` (a request of the rebuilder's own builder version for which `rebuild` returns `None`; `verify` only) |
 | NOTE | `request_unchecked`, `signer` |
 
 ## I3. Entry payloads
@@ -264,7 +264,7 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 
 | Type | Owner, stage | `data` |
 |---|---|---|
-| `session`, `resume` | agent, 3 | `{"harness":{"version","binary_sha256"},"host","user","workdir","ro_paths":[…],"profile","sandbox":{"requested","available":Applied},"network","model":ModelIdentity,"system_prompt","builder":1}` |
+| `session`, `resume` | agent, 3 | `{"session_id","harness":{"version","binary_sha256"},"host","user","workdir","ro_paths":[…],"profile","sandbox":{"requested","available":Applied},"network","model":ModelIdentity,"system_prompt","builder":1}` |
 | `message` | provider, 3 | `Message` (I5) |
 | `model_request` | agent, 3 | `{"body_sha256","model","sampling":{…},"builder":1,"purpose":"turn"\|"compaction","thinking_replayed":bool}` |
 | `tool_call` | agent, 2 | `{"call":"t12","tool","arguments":{…},"provider_id","program":{"path","sha256"}\|null,"network":bool,"sandbox":Applied\|null,"limits":{"memory_mb","pids","timeout_s"},"policy":{"outcome":"allow"\|"deny","by","reason"}}` |
@@ -278,6 +278,10 @@ Keys shown are all keys; `null` where not applicable. Owner is the crate with th
 | `recovered` | session, 1 | `{"size","sha256"}`; written by `attach` right after its `resume`, whose clock it uses |
 | `close` | session, 1 | `{}` |
 
+- `session_id` is put into the `session` and `resume` payload by `Session::create` and `Session::attach` themselves
+  (whatever object the caller passes; a key of that name is overwritten). Both verifiers fail `entry_session` when
+  such an entry names another session than the directory name (or the trusted seal) does; an entry without the key
+  is not judged.
 - `policy.by`: `builtin`, `rule_always`, `rule_dir`, `approval_once`, `approval_directory`, `approval_always`,
   `default`, `profile`, `mode_off`, `denied`, `timeout`, `withdrawn`, `no_approver`, `unknown_tool`, `invalid`, `length`,
   `not_found`, `view_changed` (an input, masked path or a directory above one changed since the start; I6).

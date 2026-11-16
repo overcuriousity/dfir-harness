@@ -51,6 +51,7 @@ impl Session {
         lock(&file, &dir)?;
         File::open(&dir).and_then(|handle| handle.sync_all()).map_err(io(&dir))?;
         let mut session = Session::new(id, dir, file, Vec::new(), 0);
+        let data = naming(data, &session.id);
         session.append(EntryType::Session, data)?;
         Ok(session)
     }
@@ -84,6 +85,7 @@ impl Session {
         };
         let mut session = Session::new(id, session_dir.to_path_buf(), file, stored, complete as u64);
         // `resume` starts the new attachment's clock, so `recovered`, timed by that clock, must come after it
+        let data = naming(data, &session.id);
         session.append(EntryType::Resume, data)?;
         if let Some((size, sha256)) = fragment_info {
             session.append(EntryType::Recovered, json!({"size": size, "sha256": sha256}))?;
@@ -196,6 +198,15 @@ impl Session {
             None => Ok(None),
         }
     }
+}
+
+/// `data` of a `session` or `resume` entry with the session id in it (I3), so that a log moved into another
+/// session's folder does not pass as that session's.
+fn naming(mut data: Value, id: &str) -> Value {
+    if let Some(object) = data.as_object_mut() {
+        object.insert("session_id".into(), Value::String(id.to_string()));
+    }
+    data
 }
 
 fn new_id() -> String {

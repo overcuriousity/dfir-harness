@@ -196,6 +196,12 @@ pub fn cases() -> Vec<Case> {
             ..BASE
         },
         Case {
+            name: "a_session_entry_naming_another_session",
+            prepare: |entries| entries[0]["data"]["session_id"] = json!("6f1c2a3e-0000-4000-8000-0000000000aa"),
+            fails: &["entry_session"],
+            ..BASE
+        },
+        Case {
             name: "time_running_backwards",
             prepare: |entries| {
                 entries[2]["mono_ms"] = json!(500);
