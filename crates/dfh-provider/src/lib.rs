@@ -20,5 +20,5 @@ pub use overflow::{is_overflow, is_thinking_binding_error};
 pub use toolcall::{repair_json, validate};
 pub use types::{
     Api, Block, Message, ModelConfig, Request, StopReason, StreamEvent, ToolDef, Usage, estimate_tokens,
-    without_userinfo,
+    native_anthropic_https, without_userinfo,
 };

@@ -25,6 +25,19 @@ fn config(base_url: &str) -> ModelConfig {
     }
 }
 
+fn oauth_config(base_url: &str) -> ModelConfig {
+    let mut model = config(base_url);
+    model.api = Api::AnthropicOauth;
+    model.api_key = Some("sk-ant-oat01-secret".into());
+    model
+}
+
+fn oat_config(base_url: &str) -> ModelConfig {
+    let mut model = config(base_url);
+    model.api_key = Some("sk-ant-oat01-secret".into());
+    model
+}
+
 fn read_tool() -> ToolDef {
     ToolDef {
         name: "read".into(),
@@ -83,6 +96,53 @@ fn the_request_body_has_its_pinned_form() {
     let body = request_body(&config("http://x"), &request(vec![user("q")], vec![read_tool()]));
     let expected = r#"{"max_tokens":8192,"messages":[{"content":[{"text":"q","type":"text"}],"role":"user"}],"model":"m","stream":true,"system":"S","tools":[{"description":"Read a file.","input_schema":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"name":"read"}]}"#;
     assert_eq!(String::from_utf8(body_bytes(&body)).unwrap(), expected);
+}
+
+#[test]
+fn oauth_requests_have_the_claude_identity_and_canonical_tool_names() {
+    let model = oauth_config("https://api.anthropic.com/v1");
+    let body = request_body(
+        &model,
+        &request(vec![user("q"), assistant(vec![call("c1", json!({"path":"a"}))])], vec![read_tool()]),
+    );
+    assert_eq!(
+        body["system"],
+        json!([
+            {"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},
+            {"type":"text","text":"S"},
+        ])
+    );
+    assert_eq!(body["tools"][0]["name"], "Read");
+    assert_eq!(body["messages"][1]["content"][0]["name"], "Read");
+}
+
+#[test]
+fn oauth_tool_casing_covers_write_and_edit_and_leaves_exec_unchanged() {
+    let tool =
+        |name: &str| ToolDef { name: name.into(), description: "tool".into(), parameters: json!({"type":"object"}) };
+    let model = oauth_config("https://api.anthropic.com/v1");
+    let body = request_body(&model, &request(vec![user("q")], vec![tool("write"), tool("edit"), tool("exec")]));
+    let names: Vec<&str> = body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Write", "Edit", "exec"]);
+}
+
+#[test]
+fn oauth_request_shaping_does_not_depend_on_the_credential() {
+    let mut without_key = oauth_config("https://api.anthropic.com/v1");
+    without_key.api_key = None;
+    let request = request(vec![user("q"), assistant(vec![call("c1", json!({"path":"a"}))])], vec![read_tool()]);
+    let body = request_body(&without_key, &request);
+    assert!(body["system"].is_array());
+    assert_eq!(body["tools"][0]["name"], "Read");
+    assert_eq!(body, request_body(&oauth_config("https://api.anthropic.com/v1"), &request));
+}
+
+#[test]
+fn an_oat_credential_at_a_gateway_keeps_the_api_key_body_shape() {
+    let model = oat_config("https://gateway.test/v1");
+    let body = request_body(&model, &request(vec![user("q")], vec![read_tool()]));
+    assert_eq!(body["system"], "S");
+    assert_eq!(body["tools"][0]["name"], "read");
 }
 
 #[test]
@@ -275,6 +335,119 @@ async fn run_with(
     let mut events = Vec::new();
     let outcome = client.send(&body, &CancellationToken::new(), &mut |e| events.push(e)).await;
     (server, outcome, events)
+}
+
+async fn run_oauth(script: Vec<Reply>) -> (FakeServer, Result<Message, ProviderError>, Vec<StreamEvent>) {
+    let server = FakeServer::start(script).await;
+    let model = oauth_config(&server.url());
+    let client = Client::new(&model).unwrap();
+    let body = client.body(&request(vec![user("hi")], vec![read_tool()]));
+    let mut events = Vec::new();
+    let outcome = client.send(&body, &CancellationToken::new(), &mut |e| events.push(e)).await;
+    (server, outcome, events)
+}
+
+#[test]
+fn client_rejects_cleartext_native_oauth_for_either_api_representation() {
+    for api in [Api::Anthropic, Api::AnthropicOauth] {
+        let mut model = oat_config("http://api.anthropic.com/v1");
+        model.api = api;
+        let Err(error) = Client::new(&model) else { panic!("cleartext native OAuth was accepted") };
+        assert!(matches!(error, ProviderError::Config(_)), "{error}");
+        assert!(error.to_string().contains("HTTPS"), "{error}");
+        assert!(!error.to_string().contains("sk-ant-oat01-secret"), "{error}");
+    }
+}
+
+#[test]
+fn client_accepts_native_https_oauth_and_rejects_gateway_oauth() {
+    for base_url in ["https://api.anthropic.com/v1", "https://api.anthropic.com:8443/v1"] {
+        Client::new(&oauth_config(base_url)).unwrap();
+    }
+    for base_url in [
+        "https://gateway.test/v1",
+        "https://api.anthropic.com.evil.test/v1",
+        "https://sub.api.anthropic.com/v1",
+        "not a URL",
+    ] {
+        let Err(error) = Client::new(&oauth_config(base_url)) else { panic!("accepted {base_url}") };
+        assert!(matches!(error, ProviderError::Config(_)), "{error}");
+        assert!(error.to_string().contains("api.anthropic.com"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn oauth_requests_use_bearer_and_claude_identity_headers() {
+    let (server, outcome, _) = run_oauth(vec![Reply::Text("ok".into())]).await;
+    outcome.unwrap();
+    let raw = server.raw_requests();
+    assert_eq!(raw[0].header("authorization"), Some("Bearer sk-ant-oat01-secret"));
+    assert!(raw[0].header("x-api-key").is_none());
+    assert_eq!(raw[0].header("anthropic-version"), Some("2026-10-21"));
+    assert_eq!(raw[0].header("anthropic-beta"), Some("claude-code-20250219,oauth-2025-04-20"));
+    assert_eq!(raw[0].header("user-agent"), Some("claude-cli/2.1.322"));
+    assert_eq!(raw[0].header("x-app"), Some("cli"));
+    assert_eq!(server.requests()[0]["system"][0]["text"], "You are Claude Code, Anthropic's official CLI for Claude.");
+}
+
+#[tokio::test]
+async fn oauth_streams_normalize_canonical_lowercase_and_exec_tool_names() {
+    for (wire, internal) in [
+        ("Read", "read"),
+        ("read", "read"),
+        ("Write", "write"),
+        ("write", "write"),
+        ("Edit", "edit"),
+        ("edit", "edit"),
+        ("exec", "exec"),
+    ] {
+        let mut stream = vec![
+            start(json!({"input_tokens":1})),
+            block_start(0, json!({"type":"tool_use","id":"toolu_1","name":wire,"input":{}})),
+            block_delta(0, json!({"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\"}"})),
+            block_stop(0),
+        ];
+        stream.extend(end("tool_use", 3));
+        let (_, outcome, events) = run_oauth(vec![sse(&stream)]).await;
+        let message = outcome.unwrap();
+        let stored = Block::ToolCall {
+            id: "toolu_1".into(),
+            name: internal.into(),
+            arguments: json!({"path":"a.txt"}),
+            recovered: false,
+        };
+        assert_eq!(parts(&message).0, [stored], "wire name {wire}");
+        assert_eq!(events, [StreamEvent::ToolCallStarted { name: internal.into() }], "wire name {wire}");
+    }
+}
+
+#[tokio::test]
+async fn an_oat_credential_at_a_gateway_keeps_x_api_key_and_no_claude_headers() {
+    let model = oat_config("http://unused");
+    let (server, outcome, _) = run_with(model, vec![Reply::Text("ok".into())]).await;
+    outcome.unwrap();
+    let raw = server.raw_requests();
+    assert_eq!(raw[0].header("x-api-key"), Some("sk-ant-oat01-secret"));
+    assert!(raw[0].header("authorization").is_none());
+    assert!(raw[0].header("anthropic-beta").is_none());
+    assert!(raw[0].header("x-app").is_none());
+    assert_eq!(server.requests()[0]["system"], "S");
+}
+
+#[tokio::test]
+async fn server_info_uses_oauth_bearer_and_claude_identity_headers() {
+    let server = FakeServer::start(vec![]).await;
+    let mut model = oauth_config(&server.url());
+    model.model = "fake".into();
+    let client = Client::new(&model).unwrap();
+    assert_eq!(client.server_info().await, Some(json!({"id":"fake"})));
+    let raw = server.raw_requests();
+    assert_eq!(raw[0].method, "GET");
+    assert_eq!(raw[0].header("authorization"), Some("Bearer sk-ant-oat01-secret"));
+    assert!(raw[0].header("x-api-key").is_none());
+    assert_eq!(raw[0].header("anthropic-beta"), Some("claude-code-20250219,oauth-2025-04-20"));
+    assert_eq!(raw[0].header("user-agent"), Some("claude-cli/2.1.322"));
+    assert_eq!(raw[0].header("x-app"), Some("cli"));
 }
 
 async fn run(script: Vec<Reply>) -> (FakeServer, Result<Message, ProviderError>, Vec<StreamEvent>) {

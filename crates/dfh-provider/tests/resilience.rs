@@ -103,7 +103,7 @@ async fn closed_port() -> u16 {
 fn path(api: Api) -> &'static str {
     match api {
         Api::Openai => "chat/completions",
-        Api::Anthropic => "messages",
+        Api::Anthropic | Api::AnthropicOauth => "messages",
     }
 }
 
@@ -339,7 +339,9 @@ async fn a_stream_that_goes_quiet_before_its_stop_reason_times_out_after_the_pla
         let frames = vec![
             match api {
                 Api::Openai => r#"{"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#,
-                Api::Anthropic => r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#,
+                Api::Anthropic | Api::AnthropicOauth => {
+                    r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#
+                }
             }
             .to_string(),
         ];
@@ -610,7 +612,7 @@ fn stopped_frames(api: Api, text: &str) -> Vec<String> {
             ),
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#.to_string(),
         ],
-        Api::Anthropic => vec![
+        Api::Anthropic | Api::AnthropicOauth => vec![
             r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#.to_string(),
             format!(r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":{quoted}}}}}"#),
             r#"{"type":"content_block_stop","index":0}"#.to_string(),
@@ -624,7 +626,7 @@ fn complete_frames(api: Api, text: &str) -> Vec<String> {
     let mut frames = stopped_frames(api, text);
     frames.push(match api {
         Api::Openai => "[DONE]".to_string(),
-        Api::Anthropic => r#"{"type":"message_stop"}"#.to_string(),
+        Api::Anthropic | Api::AnthropicOauth => r#"{"type":"message_stop"}"#.to_string(),
     });
     frames
 }

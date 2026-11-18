@@ -19,6 +19,18 @@ proxy = ""                           # the model client ignores proxy environmen
 
 [models.local.sampling]              # passed through as given: temperature, top_p, seed, ...
 
+# Claude subscription OAuth: run `claude setup-token`, save the printed token in the file below
+# with user-only permissions, and uncomment this model. Third-party OAuth traffic may draw paid
+# extra usage rather than the subscription's included allowance.
+# [models.claude]
+# api = "anthropic"
+# base_url = "https://api.anthropic.com/v1"
+# name = "claude-sonnet-4-5"
+# context_window = 200000
+# max_tokens = 8192
+# images = true
+# api_key_file = "~/.config/dfir-harness/claude-oauth-token"
+
 [sandbox]
 level = "auto"                       # "auto" | "off"
 memory_mb = 4096

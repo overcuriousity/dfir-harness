@@ -45,6 +45,25 @@ name = "qwen3-coder"
 context_window = 65536
 ```
 
+### Claude subscription OAuth
+
+Run `claude setup-token`, save the printed token as `~/.config/dfir-harness/claude-oauth-token` with user-only permissions, and configure:
+
+```toml
+default_model = "claude"
+
+[models.claude]
+api = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+name = "claude-sonnet-4-5"
+context_window = 200000
+max_tokens = 8192
+images = true
+# api_key_file = "~/.config/dfir-harness/claude-oauth-token"
+```
+
+Uncomment `api_key_file` after creating the token file. API keys and Anthropic-compatible gateways keep their existing behavior. Anthropic may classify third-party OAuth traffic as paid extra usage rather than the subscription's included allowance; dfir-harness does not emulate Claude Code's private billing header or refresh the token.
+
 Then start it in a working directory, with the evidence read-only:
 
 ```sh

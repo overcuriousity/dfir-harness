@@ -91,10 +91,17 @@ pub enum StopReason {
 
 /// The wire format of an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Api {
     Openai,
     Anthropic,
+    AnthropicOauth,
+}
+
+/// Whether `base_url` is native Anthropic and, if so, whether it uses HTTPS.
+pub fn native_anthropic_https(base_url: &str) -> Option<bool> {
+    let url = reqwest::Url::parse(base_url).ok()?;
+    (url.host_str() == Some("api.anthropic.com")).then(|| url.scheme() == "https")
 }
 
 /// One configured model.
@@ -111,6 +118,10 @@ pub struct ModelConfig {
     pub idle_timeout_s: u64,
     pub proxy: Option<String>,
     pub sampling: serde_json::Map<String, Value>,
+}
+
+pub(crate) fn is_claude_oauth(model: &ModelConfig) -> bool {
+    model.api == Api::AnthropicOauth
 }
 
 impl fmt::Debug for ModelConfig {
@@ -351,5 +362,36 @@ mod tests {
         assert!(!shown.contains("user") && !shown.contains("squid"), "{shown}");
         assert!(shown.contains("\"http://127.0.0.1:8080/v1\""), "{shown}");
         assert!(shown.contains("\"http://10.0.0.1:3128\""), "{shown}");
+    }
+
+    #[test]
+    fn api_serialization_preserves_anthropic_and_records_the_oauth_discriminator() {
+        assert_eq!(serde_json::to_string(&Api::AnthropicOauth).unwrap(), "\"anthropic_oauth\"");
+        assert_eq!(serde_json::from_str::<Api>("\"anthropic_oauth\"").unwrap(), Api::AnthropicOauth);
+        assert_eq!(serde_json::from_str::<Api>("\"anthropic\"").unwrap(), Api::Anthropic);
+        assert_eq!(serde_json::to_string(&Api::Anthropic).unwrap(), "\"anthropic\"");
+    }
+
+    #[test]
+    fn native_anthropic_https_distinguishes_secure_insecure_and_gateway_urls() {
+        for base_url in [
+            "https://api.anthropic.com/v1",
+            "https://api.anthropic.com:8443/v1",
+            "https://user:pw@api.anthropic.com/v1",
+        ] {
+            assert_eq!(native_anthropic_https(base_url), Some(true), "{base_url}");
+        }
+        for base_url in ["http://api.anthropic.com/v1", "ftp://api.anthropic.com/v1"] {
+            assert_eq!(native_anthropic_https(base_url), Some(false), "{base_url}");
+        }
+        for base_url in [
+            "https://api.anthropic.com.evil.test/v1",
+            "https://sub.api.anthropic.com/v1",
+            "https://api.anthropic.com@evil.test/v1",
+            "https://gateway.test/anthropic",
+            "not a URL",
+        ] {
+            assert_eq!(native_anthropic_https(base_url), None, "{base_url}");
+        }
     }
 }

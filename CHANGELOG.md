@@ -4,6 +4,10 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+
+- Anthropic Claude subscription OAuth through a manually generated `claude setup-token`, with native-endpoint detection and Pi-compatible request shaping.
+
 ## [2026.11.0] - 2026-11-16
 
 First release.

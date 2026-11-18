@@ -3,7 +3,8 @@
 //! A request was built from the branch at the time it was logged: the path from the root to its `parent`, which
 //! `verify` hands over. The system prompt, profile and model come from the newest `session`, `resume` or `model_change` entry on
 //! that path, whether thinking was replayed from the entry itself (D24). The model's `ModelConfig` is filled from
-//! the logged identity alone: `request_body` reads neither the API key, the proxy nor the idle timeout.
+//! the logged identity alone: `request_body` reads neither the API key, the proxy nor the idle timeout. OAuth
+//! shaping comes from the logged `api` discriminator, not from a credential.
 
 use dfh_provider::{ModelConfig, body_bytes, request_body};
 use dfh_session::{Entry, EntryType, Hash, RequestRebuilder};
