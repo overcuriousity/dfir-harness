@@ -9,12 +9,41 @@ use crate::redact::server_text;
 use crate::sse::SseEvent;
 use crate::toolcall::repair_json;
 use crate::types::{
-    Block, Message, ModelConfig, Request, StopReason, StreamEvent, Usage, estimate_tokens, missing_stop,
+    Block, Message, ModelConfig, Request, StopReason, StreamEvent, Usage, estimate_tokens, is_claude_oauth,
+    missing_stop,
 };
+
+fn wire_tool_name(name: &str, oauth: bool) -> &str {
+    if !oauth {
+        return name;
+    }
+    match name {
+        "read" => "Read",
+        "write" => "Write",
+        "edit" => "Edit",
+        other => other,
+    }
+}
+
+fn internal_tool_name(name: &str, oauth: bool) -> &str {
+    if !oauth {
+        return name;
+    }
+    if name.eq_ignore_ascii_case("read") {
+        "read"
+    } else if name.eq_ignore_ascii_case("write") {
+        "write"
+    } else if name.eq_ignore_ascii_case("edit") {
+        "edit"
+    } else {
+        name
+    }
+}
 
 /// The request body. `sampling` is merged into the top level after `max_tokens` (so it can override it)
 /// and before `messages`, `model`, `stream`, `system` and `tools` (so it cannot).
 pub(crate) fn request_body(model: &ModelConfig, request: &Request) -> Value {
+    let oauth = is_claude_oauth(model);
     let mut body = Map::new();
     body.insert("max_tokens".into(), json!(model.max_tokens));
     for (key, value) in &model.sampling {
@@ -23,13 +52,20 @@ pub(crate) fn request_body(model: &ModelConfig, request: &Request) -> Value {
     body.insert("messages".into(), Value::Array(messages(model, request)));
     body.insert("model".into(), json!(model.model));
     body.insert("stream".into(), json!(true));
-    body.insert("system".into(), json!(request.system));
+    let system = if oauth {
+        json!([
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+            {"type": "text", "text": request.system},
+        ])
+    } else {
+        json!(request.system)
+    };
+    body.insert("system".into(), system);
     body.remove("tools");
     if !request.tools.is_empty() {
-        let tools = request
-            .tools
-            .iter()
-            .map(|tool| json!({"name": tool.name, "description": tool.description, "input_schema": tool.parameters}));
+        let tools = request.tools.iter().map(|tool| {
+            json!({"name": wire_tool_name(&tool.name, oauth), "description": tool.description, "input_schema": tool.parameters})
+        });
         body.insert("tools".into(), Value::Array(tools.collect()));
     }
     Value::Object(body)
@@ -50,6 +86,7 @@ fn content_blocks(blocks: &[Block]) -> Vec<Value> {
 }
 
 fn messages(model: &ModelConfig, request: &Request) -> Vec<Value> {
+    let oauth = is_claude_oauth(model);
     let mut out: Vec<Value> = Vec::new();
     // Whether the last message is a user message made of tool results: results and a following user
     // message share it, because the API wants the roles to alternate.
@@ -69,7 +106,7 @@ fn messages(model: &ModelConfig, request: &Request) -> Vec<Value> {
             }
             Message::Assistant { content, model: written_by, .. } => {
                 open_user = false;
-                let blocks = assistant_blocks(content, written_by == &model.model);
+                let blocks = assistant_blocks(content, written_by == &model.model, oauth);
                 if !blocks.is_empty() {
                     out.push(json!({"role": "assistant", "content": blocks}));
                 }
@@ -100,7 +137,7 @@ fn append(message: &mut Value, blocks: Vec<Value>) {
 
 /// The blocks of an assistant message. A thinking block is replayed when it carries a signature or a
 /// redacted payload and `same_model` (D24: the caller removed the ones that must not go back).
-fn assistant_blocks(content: &[Block], same_model: bool) -> Vec<Value> {
+fn assistant_blocks(content: &[Block], same_model: bool, oauth: bool) -> Vec<Value> {
     content
         .iter()
         .filter_map(|block| match block {
@@ -119,7 +156,7 @@ fn assistant_blocks(content: &[Block], same_model: bool) -> Vec<Value> {
                     other => other.clone(),
                 };
                 let input = if input.is_object() { input } else { json!({}) };
-                Some(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
+                Some(json!({"type": "tool_use", "id": id, "name": wire_tool_name(name, oauth), "input": input}))
             }
             _ => None,
         })
@@ -150,6 +187,7 @@ pub(crate) struct Stream {
     model: String,
     served: Option<String>,
     key: Option<String>,
+    oauth: bool,
     parts: Vec<Part>,
     /// The stream's block index of each entry of `parts`.
     indexes: Vec<u64>,
@@ -165,6 +203,7 @@ impl Stream {
             model: model.model.clone(),
             served: None,
             key: model.api_key.clone(),
+            oauth: is_claude_oauth(model),
             parts: Vec::new(),
             indexes: Vec::new(),
             stop: None,
@@ -261,7 +300,7 @@ impl Stream {
                 closed: false,
             },
             "tool_use" => {
-                let name = block["name"].as_str().unwrap_or("").to_string();
+                let name = internal_tool_name(block["name"].as_str().unwrap_or(""), self.oauth).to_string();
                 on_event(StreamEvent::ToolCallStarted { name: name.clone() });
                 Part::Call { id: block["id"].as_str().unwrap_or("").to_string(), name, json: String::new() }
             }

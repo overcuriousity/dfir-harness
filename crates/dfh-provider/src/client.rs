@@ -10,9 +10,12 @@ use crate::error::{ProviderError, Result};
 use crate::redact::server_text;
 use crate::retry::{self, Cause, Failure};
 use crate::sse::{SseEvent, SseParser};
-use crate::types::{Api, Message, ModelConfig, Request, StreamEvent, without_userinfo};
+use crate::types::{
+    Api, Message, ModelConfig, Request, StreamEvent, is_claude_oauth, native_anthropic_https, without_userinfo,
+};
 use crate::{anthropic, openai};
 
+#[cfg(not(feature = "testkit"))]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const INFO_TIMEOUT: Duration = Duration::from_secs(5);
 /// The slowest upload the wait for the response headers allows for: reqwest's `send` resolves only at the
@@ -20,6 +23,27 @@ const INFO_TIMEOUT: Duration = Duration::from_secs(5);
 const UPLOAD_BYTES_PER_S: usize = 32 * 1024;
 /// The API version of every Anthropic request (D23).
 const ANTHROPIC_VERSION: &str = "2026-10-21";
+const CLAUDE_OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
+const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.322";
+
+fn valid_oauth_endpoint(base_url: &str) -> bool {
+    if native_anthropic_https(base_url) == Some(true) {
+        return true;
+    }
+    #[cfg(feature = "testkit")]
+    {
+        reqwest::Url::parse(base_url).ok().is_some_and(|url| {
+            url.scheme() == "http"
+                && url.host_str().is_some_and(|host| {
+                    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
+                })
+        })
+    }
+    #[cfg(not(feature = "testkit"))]
+    {
+        false
+    }
+}
 
 /// How a stream read ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +66,7 @@ impl Wire {
     fn new(model: &ModelConfig) -> Wire {
         match model.api {
             Api::Openai => Wire::Openai(openai::Stream::new(model)),
-            Api::Anthropic => Wire::Anthropic(anthropic::Stream::new(model)),
+            Api::Anthropic | Api::AnthropicOauth => Wire::Anthropic(anthropic::Stream::new(model)),
         }
     }
 
@@ -81,12 +105,21 @@ impl Client {
     /// model names one; TLS goes through `rustls` with the `ring` provider (D22). It follows no redirect: a hop
     /// would take the key and the conversation to a host that was not configured, so a 3xx is a `Status` error.
     pub fn new(model: &ModelConfig) -> Result<Client> {
+        let insecure_native_oat = model.api_key.as_deref().is_some_and(|key| key.starts_with("sk-ant-oat"))
+            && native_anthropic_https(&model.base_url) == Some(false);
+        if (is_claude_oauth(model) && !valid_oauth_endpoint(&model.base_url)) || insecure_native_oat {
+            return Err(ProviderError::Config(format!(
+                "the OAuth endpoint of model `{}` must be an HTTPS URL at api.anthropic.com",
+                model.name
+            )));
+        }
         // An error means a provider is already installed, which is what is wanted.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT);
+        let mut builder = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none());
+        #[cfg(not(feature = "testkit"))]
+        {
+            builder = builder.connect_timeout(CONNECT_TIMEOUT);
+        }
         if let Some(proxy) = &model.proxy {
             let proxy = reqwest::Proxy::all(proxy)
                 .map_err(|e| ProviderError::Config(format!("the proxy of model `{}` is unusable: {e}", model.name)))?;
@@ -98,7 +131,7 @@ impl Client {
             None => None,
             Some(key) => {
                 let text = match model.api {
-                    Api::Openai => format!("Bearer {key}"),
+                    Api::Openai | Api::AnthropicOauth => format!("Bearer {key}"),
                     Api::Anthropic => key.clone(),
                 };
                 let mut value = HeaderValue::from_str(&text).map_err(|_| {
@@ -174,17 +207,23 @@ impl Client {
         }
     }
 
-    /// The key and, for Anthropic, the API version.
+    /// The key and, for Anthropic, the API version and any OAuth identity headers.
     fn authorize(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(auth) = &self.auth {
             let name = match self.model.api {
-                Api::Openai => AUTHORIZATION,
+                Api::Openai | Api::AnthropicOauth => AUTHORIZATION,
                 Api::Anthropic => HeaderName::from_static("x-api-key"),
             };
             request = request.header(name, auth.clone());
         }
-        if self.model.api == Api::Anthropic {
+        if matches!(self.model.api, Api::Anthropic | Api::AnthropicOauth) {
             request = request.header("anthropic-version", ANTHROPIC_VERSION);
+        }
+        if is_claude_oauth(&self.model) {
+            request = request
+                .header("anthropic-beta", CLAUDE_OAUTH_BETAS)
+                .header("user-agent", CLAUDE_CODE_USER_AGENT)
+                .header("x-app", "cli");
         }
         request
     }
@@ -193,7 +232,7 @@ impl Client {
     fn endpoint(&self) -> &'static str {
         match self.model.api {
             Api::Openai => "chat/completions",
-            Api::Anthropic => "messages",
+            Api::Anthropic | Api::AnthropicOauth => "messages",
         }
     }
 
@@ -347,7 +386,7 @@ impl Client {
 pub fn request_body(model: &ModelConfig, request: &Request) -> Value {
     match model.api {
         Api::Openai => openai::request_body(model, request),
-        Api::Anthropic => anthropic::request_body(model, request),
+        Api::Anthropic | Api::AnthropicOauth => anthropic::request_body(model, request),
     }
 }
 

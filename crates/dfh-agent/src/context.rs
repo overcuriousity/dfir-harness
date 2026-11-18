@@ -59,10 +59,10 @@ impl Context {
     }
 
     pub(crate) fn into_request(self, options: &BuildOptions) -> Request {
-        // D24: thinking goes back only to an Anthropic endpoint, to the model that wrote it, and only from replies
-        // after the newest entry that changed what came before them.
+        // D24: thinking goes back only over an Anthropic wire format, to the model that wrote it, and only from
+        // replies after the newest entry that changed what came before them.
         let fence = self.fence;
-        let replay = options.replay_thinking && options.model.api == Api::Anthropic;
+        let replay = options.replay_thinking && matches!(options.model.api, Api::Anthropic | Api::AnthropicOauth);
         let messages = self
             .messages
             .into_iter()
@@ -656,10 +656,12 @@ pub(crate) mod tests {
 
     #[test]
     fn thinking_is_removed_everywhere_when_replay_is_off() {
-        let request = build(&thinking_log(), &model(Api::Anthropic, true), false);
-        assert_eq!(request.messages, [user("q"), assistant(vec![text_block("A")])]);
-        let replayed = build(&thinking_log(), &model(Api::Anthropic, true), true);
-        assert_eq!(replayed.messages, [user("q"), assistant(vec![thinking("a"), text_block("A")])]);
+        for api in [Api::Anthropic, Api::AnthropicOauth] {
+            let request = build(&thinking_log(), &model(api, true), false);
+            assert_eq!(request.messages, [user("q"), assistant(vec![text_block("A")])]);
+            let replayed = build(&thinking_log(), &model(api, true), true);
+            assert_eq!(replayed.messages, [user("q"), assistant(vec![thinking("a"), text_block("A")])]);
+        }
     }
 
     #[test]

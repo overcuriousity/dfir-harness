@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use dfh_agent::{MAX_STORED_OUTPUT, Profile, RunnerConfig, SandboxSettings};
-use dfh_provider::{Api, ModelConfig, without_userinfo};
+use dfh_provider::{Api, ModelConfig, native_anthropic_https, without_userinfo};
 use dfh_sandbox::LevelRequest;
 use serde::Deserialize;
 
@@ -66,6 +66,12 @@ impl ModelSection {
             name: name.to_string(),
             api: match self.api {
                 ApiKind::Openai => Api::Openai,
+                ApiKind::Anthropic
+                    if self.api_key.as_deref().is_some_and(|key| key.starts_with("sk-ant-oat"))
+                        && native_anthropic_https(&self.base_url) == Some(true) =>
+                {
+                    Api::AnthropicOauth
+                }
                 ApiKind::Anthropic => Api::Anthropic,
             },
             base_url: self.base_url.clone(),
@@ -333,6 +339,14 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
                 ))
             })?;
             model.api_key = Some(text.trim_end_matches(['\n', '\r']).to_string());
+        }
+        if model.api == ApiKind::Anthropic
+            && model.api_key.as_deref().is_some_and(|key| key.starts_with("sk-ant-oat"))
+            && native_anthropic_https(&model.base_url) == Some(false)
+        {
+            return Err(bad(format!(
+                "models.{name}.base_url must use HTTPS for a Claude OAuth credential at api.anthropic.com."
+            )));
         }
     }
     Ok(config)
@@ -605,6 +619,53 @@ context_window = 65536
         let c = load(d.path(), &e).unwrap();
         assert_eq!(c.models["local"].api_key.as_deref(), Some("sk-secret"));
         assert!(!format!("{c:?}").contains("sk-secret"));
+    }
+
+    fn load_claude(base_url: &str, credential: &str) -> Result<Config> {
+        let toml = MINIMUM
+            .replace("api = \"openai\"", "api = \"anthropic\"")
+            .replace("base_url = \"http://127.0.0.1:8080/v1\"", &format!("base_url = \"{base_url}\""));
+        let d = dir_with(&toml);
+        let key = d.path().join("key");
+        std::fs::write(&key, credential).unwrap();
+        load(d.path(), &env(&[("DFIR_HARNESS__MODELS__LOCAL__API_KEY_FILE", key.to_str().unwrap())]))
+    }
+
+    #[test]
+    fn native_https_oat_credentials_select_the_oauth_api_discriminator() {
+        for base_url in ["https://api.anthropic.com/v1", "https://api.anthropic.com:8443/v1"] {
+            let config = load_claude(base_url, "sk-ant-oat01-secret").unwrap();
+            assert_eq!(config.models["local"].api, ApiKind::Anthropic);
+            assert_eq!(config.models["local"].model_config("local").api, Api::AnthropicOauth);
+        }
+    }
+
+    #[test]
+    fn native_http_oat_credentials_are_rejected_during_configuration_load() {
+        let error = load_claude("http://api.anthropic.com/v1", "sk-ant-oat01-secret").unwrap_err().to_string();
+        assert!(error.contains("models.local.base_url"), "{error}");
+        assert!(error.contains("HTTPS"), "{error}");
+        assert!(!error.contains("sk-ant-oat01-secret"), "{error}");
+    }
+
+    #[test]
+    fn gateway_oat_and_native_api_key_credentials_remain_ordinary_anthropic_models() {
+        for (base_url, credential) in [
+            ("https://gateway.test/v1", "sk-ant-oat01-secret"),
+            ("http://gateway.test/v1", "sk-ant-oat01-secret"),
+            ("https://api.anthropic.com/v1", "sk-ant-api03-secret"),
+        ] {
+            let config = load_claude(base_url, credential).unwrap();
+            assert_eq!(config.models["local"].model_config("local").api, Api::Anthropic, "{base_url}");
+        }
+    }
+
+    #[test]
+    fn the_oauth_api_discriminator_is_not_a_configuration_value() {
+        let toml = MINIMUM.replace("api = \"openai\"", "api = \"anthropic_oauth\"");
+        let error = load(dir_with(&toml).path(), &BTreeMap::new()).unwrap_err().to_string();
+        assert!(error.contains("unknown variant"), "{error}");
+        assert!(error.contains("anthropic"), "{error}");
     }
 
     #[test]

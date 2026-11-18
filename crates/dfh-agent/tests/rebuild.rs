@@ -130,6 +130,41 @@ async fn every_request_of_a_real_session_rebuilds_to_its_logged_hash() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn oauth_turn_tool_replay_and_compaction_hashes_rebuild_without_a_credential() {
+    let read = Reply::ToolCalls(vec![("Read".into(), r#"{"path":"note.txt"}"#.into())]);
+    let script = vec![
+        read,
+        Reply::Text("first answer".into()),
+        Reply::Text("second answer".into()),
+        Reply::Text("SUMMARY".into()),
+    ];
+    let mut rig = Rig::with(script, |config, _| {
+        let url = config.models["local"].base_url.clone();
+        let mut oauth = model(&url, Api::AnthropicOauth);
+        oauth.api_key = Some("sk-ant-oat01-test".into());
+        oauth.context_window = 4096;
+        config.models.insert("local".into(), oauth);
+    })
+    .await;
+    rig.run("read the note").await;
+    rig.run(&format!("second question {}", "abcdef ".repeat(650))).await;
+    rig.handle().compact().await.unwrap();
+
+    let entries = rig.entries();
+    let session = entries.iter().find(|entry| entry.ty == EntryType::Session).unwrap();
+    assert_eq!(session.data["model"]["api"], "anthropic_oauth");
+    let logged = requests(&entries);
+    let purposes: Vec<&str> =
+        logged.iter().map(|(index, _)| entries[*index].data["purpose"].as_str().unwrap()).collect();
+    assert_eq!(purposes, ["turn", "turn", "turn", "compaction"]);
+    let bodies = rig.server.requests();
+    assert_eq!(bodies.len(), 4);
+    assert!(bodies.iter().all(|body| body["system"].is_array()), "{bodies:?}");
+    assert_eq!(bodies[1]["messages"][1]["content"][0]["name"], "Read");
+    assert_all_rebuild(&entries, 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_changed_message_no_longer_rebuilds() {
     let mut rig = Rig::new(vec![exec_cat(), Reply::Text("it says hello".into())]).await;
     rig.run("what does note.txt say?").await;
