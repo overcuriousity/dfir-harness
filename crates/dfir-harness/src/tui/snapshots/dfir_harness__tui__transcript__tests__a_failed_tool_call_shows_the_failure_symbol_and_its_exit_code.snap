@@ -10,7 +10,7 @@ expression: "screen(&app, 80, 12)"
 ✖ t3 read gone.txt · error · 0.0s · truncated
   No such file.
 
-
-
+────────────────────────────────────────────────────────────────────────────────
 ›
 ○ ready · local · 31% of 65k · ● sandbox full · net public · ○ 12 unsealed
+session 0000 · 12 entries

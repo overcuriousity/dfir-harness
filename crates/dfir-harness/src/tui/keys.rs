@@ -440,9 +440,9 @@ mod tests {
         press(&mut app, [ctrl('o'), ctrl('t')]);
         assert!(app.expand_tools && app.expand_thinking);
         press(&mut app, [key(KeyCode::PageUp), with(KeyCode::Up, KeyModifiers::SHIFT)]);
-        assert!(screen(&app, 40, 10).contains("↓ 8 lines"), "{}", screen(&app, 40, 10));
+        assert!(screen(&app, 40, 10).contains("↓ 6 lines"), "{}", screen(&app, 40, 10));
         press(&mut app, [with(KeyCode::Down, KeyModifiers::SHIFT)]);
-        assert!(screen(&app, 40, 10).contains("↓ 7 lines"));
+        assert!(screen(&app, 40, 10).contains("↓ 5 lines"));
         press(&mut app, [key(KeyCode::End)]);
         assert!(!screen(&app, 40, 10).contains('↓'));
         press(&mut app, [key(KeyCode::PageUp), key(KeyCode::PageDown)]);

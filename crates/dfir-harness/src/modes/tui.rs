@@ -113,6 +113,7 @@ async fn drive(
     let no_color = context.env.get("NO_COLOR").is_some_and(|value| !value.is_empty());
     let mut app = App::new(state.clone(), Theme::from_env(no_color), startup(&state))
         .with_workdir(&workdir.to_string_lossy())
+        .with_place(&workdir.to_string_lossy(), context.env.get("HOME").map(String::as_str))
         .with_models(models);
     let sessions_root = context.config.sessions_root.clone();
     if pick {

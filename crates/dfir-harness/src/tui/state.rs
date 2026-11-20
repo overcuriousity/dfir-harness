@@ -84,6 +84,19 @@ pub struct App {
     pub(super) picker: Option<Picker<Action>>,
     /// The names of the configured models, for `/model`.
     pub(super) models: Vec<String>,
+    /// When what is going on now began: a run, a compaction, a model change, another session opening.
+    pub(super) since: Option<Instant>,
+    /// The working directory as the footer shows it, the home directory as `~`.
+    pub(super) place: String,
+}
+
+/// What the interface is busy with, for the status row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Doing {
+    pub words: &'static str,
+    /// Some tool's name while it runs.
+    pub tool: Option<String>,
+    pub elapsed: std::time::Duration,
 }
 
 impl App {
@@ -114,6 +127,8 @@ impl App {
             workdir: String::new(),
             picker: None,
             models: Vec::new(),
+            since: None,
+            place: String::new(),
         };
         startup.into_iter().for_each(|item| app.push(item));
         app
@@ -125,14 +140,71 @@ impl App {
         self
     }
 
+    /// The working directory for the footer, shortened by `home`.
+    pub fn with_place(mut self, workdir: &str, home: Option<&str>) -> App {
+        let home = home.map(|home| home.trim_end_matches('/')).filter(|home| !home.is_empty());
+        self.place = match home.and_then(|home| workdir.strip_prefix(home)) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+            _ => workdir.to_owned(),
+        };
+        self.place = one_line(&self.place);
+        self
+    }
+
     pub fn with_models(mut self, models: Vec<String>) -> App {
         self.models = models;
         self
     }
 
-    /// Time has passed: what counts down is drawn anew.
+    /// Time has passed: what counts down or turns is drawn anew.
     pub fn on_tick(&mut self, now: Instant) {
         self.clock = now;
+        self.track();
+    }
+
+    /// Something is going on, so the activity mark turns.
+    pub fn animates(&self) -> bool {
+        self.can_abort()
+    }
+
+    /// Starts or ends the time of what is going on.
+    fn track(&mut self) {
+        if !self.can_abort() {
+            self.since = None;
+        } else if self.since.is_none() {
+            self.since = Some(self.clock);
+        }
+    }
+
+    /// What is going on, if anything.
+    pub fn doing(&self) -> Option<Doing> {
+        let since = self.since?;
+        let elapsed = self.clock.saturating_duration_since(since);
+        let doing = |words| Some(Doing { words, tool: None, elapsed });
+        if self.opening {
+            return doing("opening");
+        }
+        if self.changing_model {
+            return doing("changing model");
+        }
+        if self.compacting {
+            return doing("compacting");
+        }
+        if !self.state.busy {
+            return None;
+        }
+        let running = self.items.iter().rev().find_map(|item| match item {
+            Item::Tool { tool, outcome: None, .. } => Some(tool.clone()),
+            _ => None,
+        });
+        if let Some(tool) = running {
+            return Some(Doing { words: "running", tool: Some(tool), elapsed });
+        }
+        match self.streaming().map(|at| &self.items[at]) {
+            Some(Item::Assistant { text, .. }) if !text.is_empty() => doing("writing"),
+            Some(Item::Assistant { thinking, .. }) if !thinking.is_empty() => doing("thinking"),
+            _ => doing("waiting for model"),
+        }
     }
 
     pub fn items(&self) -> &[Item] {
@@ -213,6 +285,7 @@ impl App {
 
     pub fn set_changing_model(&mut self, changing: bool) {
         self.changing_model = changing;
+        self.track();
     }
 
     /// What Esc and Ctrl+C stop: a run, a compaction, a model change, or the start of another session.
@@ -223,6 +296,7 @@ impl App {
     /// While another session starts, Esc and Ctrl+C give it up and only `/quit` is taken from the input.
     pub fn set_opening(&mut self, opening: bool) {
         self.opening = opening;
+        self.track();
     }
 
     pub fn notice(&mut self, status: Status, text: &str) {
@@ -371,6 +445,7 @@ impl App {
             }
             Event::Warning { message } => self.notice(Status::Attention, &message),
         }
+        self.track();
     }
 
     fn message(&mut self, message: Message) {

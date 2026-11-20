@@ -4,6 +4,10 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Changed
+
+- Terminal interface: model text is drawn as Markdown (headings, lists, quotes, code, tables, inline emphasis, links); the status row names what is going on, with a turning mark after 400 ms and the seconds it has taken; a footer shows the working directory, the session and its entries; approval questions are a framed box with labelled fields and the answer keys set apart; tool rows set their id, tool and outcome apart.
+
 ## [2026.11.0] - 2026-11-16
 
 First release.
