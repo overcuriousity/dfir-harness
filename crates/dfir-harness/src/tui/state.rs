@@ -176,7 +176,8 @@ impl App {
         }
     }
 
-    /// What is going on, if anything.
+    /// What is going on, if anything. No word shares a column with `ready`: a terminal is sent only the cells
+    /// that changed, and whatever reads its output for `ready` then finds the word whole.
     pub fn doing(&self) -> Option<Doing> {
         let since = self.since?;
         let elapsed = self.clock.saturating_duration_since(since);
@@ -185,7 +186,7 @@ impl App {
             return doing("opening");
         }
         if self.changing_model {
-            return doing("changing model");
+            return doing("switching model");
         }
         if self.compacting {
             return doing("compacting");
@@ -198,7 +199,7 @@ impl App {
             _ => None,
         });
         if let Some(tool) = running {
-            return Some(Doing { words: "running", tool: Some(tool), elapsed });
+            return Some(Doing { words: "calling", tool: Some(tool), elapsed });
         }
         match self.streaming().map(|at| &self.items[at]) {
             Some(Item::Assistant { text, .. }) if !text.is_empty() => doing("writing"),

@@ -277,11 +277,19 @@ mod tests {
     #[test]
     fn the_activity_names_the_tool_counts_seconds_and_turns_after_a_moment() {
         let at = |doing: Doing| status_line(&state(), Some(&doing), &Theme::from_env(false), 34).to_string();
-        let running = Doing { words: "running", tool: Some("exec".into()), elapsed: Duration::from_millis(300) };
-        assert_eq!(at(running.clone()), "● running exec · local");
-        assert_eq!(at(Doing { elapsed: Duration::from_millis(1250), ..running }), "⠹ running exec 1s · local");
+        let running = Doing { words: "calling", tool: Some("exec".into()), elapsed: Duration::from_millis(300) };
+        assert_eq!(at(running.clone()), "● calling exec · local");
+        assert_eq!(at(Doing { elapsed: Duration::from_millis(1250), ..running }), "⠹ calling exec 1s · local");
         assert_eq!(at(working(Duration::from_secs(125))), "⠋ working 2m 05s · local");
         assert_ne!(spinner(Duration::from_millis(400)), spinner(Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn no_activity_word_shares_a_column_with_ready() {
+        let words = ["opening", "switching model", "compacting", "calling", "writing", "thinking", "waiting for model"];
+        for word in words {
+            assert!(word.chars().zip("ready".chars()).all(|(a, b)| a != b), "{word}");
+        }
     }
 
     #[test]
