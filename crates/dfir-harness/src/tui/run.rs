@@ -28,6 +28,8 @@ const BATCH: usize = 512;
 pub enum UiInput {
     Key(KeyEvent),
     Paste(String),
+    /// The mouse wheel: rows to move the transcript, down when positive.
+    Scroll(i32),
     Resize,
 }
 
@@ -145,6 +147,10 @@ where
                     Some(UiInput::Key(key)) => driver.app.on_key(key, Instant::now()),
                     Some(UiInput::Paste(text)) => {
                         driver.app.on_paste(text);
+                        Vec::new()
+                    }
+                    Some(UiInput::Scroll(rows)) => {
+                        driver.app.scroll(rows);
                         Vec::new()
                     }
                     Some(UiInput::Resize) => Vec::new(),

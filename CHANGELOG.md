@@ -4,6 +4,10 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Fixed
+
+- Terminal interface: the mouse wheel scrolls the transcript. The interface asks for mouse button reports only (no motion), so text is selected with Shift held in most terminals.
+
 ### Changed
 
 - Terminal interface: model text is drawn as Markdown (headings, lists, quotes, code, tables, inline emphasis, links); the status row names what is going on, with a turning mark after 400 ms and the seconds it has taken; a footer shows the working directory, the session and its entries; approval questions are a framed box with labelled fields and the answer keys set apart; tool rows set their id, tool and outcome apart.
