@@ -5,7 +5,16 @@ all-features = true
 version = 2
 yanked = "deny"
 # Every ignore needs a written reachability argument next to it.
-ignore = []
+ignore = [
+    # RUSTSEC-2026-0543: chrono is unmaintained. An "unmaintained" notice,
+    # not a known vulnerability, and no release fixes it. Reachability:
+    # chrono only formats the current time as RFC 3339 for seals, parses
+    # those same strings back, and renders them in local time for the
+    # session list; it never parses untrusted calendar input beyond that.
+    # Revisit by moving to jiff (the advisory's recommendation); keep the
+    # seal timestamp format byte-identical when doing so.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no vulnerability; see comment" },
+]
 
 [licenses]
 version = 2
