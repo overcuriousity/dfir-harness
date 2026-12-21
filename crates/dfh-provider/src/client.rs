@@ -81,7 +81,9 @@ impl Client {
     /// model names one; TLS goes through `rustls` with the `ring` provider (D22). It follows no redirect: a hop
     /// would take the key and the conversation to a host that was not configured, so a 3xx is a `Status` error.
     pub fn new(model: &ModelConfig) -> Result<Client> {
-        // An error means a provider is already installed, which is what is wanted.
+        // An error means a provider is already installed, which is what is wanted. rustls deprecated the
+        // `ring` provider for lacking post-quantum key exchange; staying on it is D22's choice, not an oversight.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = reqwest::Client::builder()
             .no_proxy()
