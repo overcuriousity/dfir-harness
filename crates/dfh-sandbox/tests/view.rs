@@ -249,13 +249,17 @@ fn etc_shadow_is_empty_and_etc_ssh_is_empty() {
     let mut lines = out.lines();
     assert_eq!(lines.next(), Some("0"), "{out}");
     let rest: Vec<&str> = lines.collect();
-    let expected_ssh = if Path::new("/etc/ssh").exists() {
-        "/etc/ssh:"
-    } else {
-        "ls: cannot access '/etc/ssh': No such file or directory"
+    // Each directory is listed empty, or named missing where the host has none (Fedora has no /etc/ssl/private).
+    let expected = |dir: &str| {
+        if Path::new(dir).exists() {
+            format!("{dir}:")
+        } else {
+            format!("ls: cannot access '{dir}': No such file or directory")
+        }
     };
+    let expected = [expected("/etc/ssl/private"), expected("/etc/ssh")];
     for line in rest.iter().filter(|line| !line.is_empty()) {
-        assert!(["/etc/ssl/private:", expected_ssh].contains(line), "{out}");
+        assert!(expected.iter().any(|e| e == line), "{out}");
     }
     if Path::new("/etc/sudoers").exists() {
         let (out, _) = sh(&dirs, "wc -c < /etc/sudoers");

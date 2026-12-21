@@ -388,7 +388,7 @@ async fn an_error_object_inside_the_stream_is_a_status_error() {
     let server = FakeServer::start(vec![Reply::Sse(vec![r#"{"error":{"message":"boom"}}"#.into()]); 3]).await;
     let mut model = config(&server.url());
     model.idle_timeout_s = 0;
-    let client = Client::new(&model).unwrap();
+    let client = Client::for_paused_time(&model).unwrap();
     let body = client.body(&request(vec![user("hi")], vec![]));
     let outcome = client.send(&body, &CancellationToken::new(), &mut |_| {}).await;
     assert_eq!(server.requests().len(), 3);
@@ -506,7 +506,7 @@ async fn server_info_keeps_the_whole_element_of_the_configured_model_and_no_othe
 
 #[tokio::test(start_paused = true)]
 async fn an_unreachable_server_is_a_connect_error_naming_the_url() {
-    let client = Client::new(&config("http://127.0.0.1:1")).unwrap();
+    let client = Client::for_paused_time(&config("http://127.0.0.1:1")).unwrap();
     let body = client.body(&request(vec![user("hi")], vec![]));
     match client.send(&body, &CancellationToken::new(), &mut |_| {}).await {
         Err(ProviderError::Connect(message)) => {
@@ -626,7 +626,7 @@ async fn an_in_stream_error_with_a_text_code_is_a_429_for_a_rate_limit_and_a_500
         let server = FakeServer::start(vec![Reply::Sse(vec![error.into()]); 3]).await;
         let mut model = config(&server.url());
         model.idle_timeout_s = 0;
-        let client = Client::new(&model).unwrap();
+        let client = Client::for_paused_time(&model).unwrap();
         let body = client.body(&request(vec![user("hi")], vec![]));
         let mut events = Vec::new();
         let outcome = client.send(&body, &CancellationToken::new(), &mut |e| events.push(e)).await;

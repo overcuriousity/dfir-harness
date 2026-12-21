@@ -270,7 +270,8 @@ async fn run_with(
     let server = FakeServer::start(script).await;
     let mut model = model;
     model.base_url = server.url();
-    let client = Client::new(&model).unwrap();
+    // Some of these tests run under paused time: see `Client::for_paused_time`.
+    let client = Client::for_paused_time(&model).unwrap();
     let body = client.body(&request(vec![user("hi")], vec![read_tool()]));
     let mut events = Vec::new();
     let outcome = client.send(&body, &CancellationToken::new(), &mut |e| events.push(e)).await;

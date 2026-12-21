@@ -81,14 +81,27 @@ impl Client {
     /// model names one; TLS goes through `rustls` with the `ring` provider (D22). It follows no redirect: a hop
     /// would take the key and the conversation to a host that was not configured, so a 3xx is a `Status` error.
     pub fn new(model: &ModelConfig) -> Result<Client> {
+        Client::build(model, Some(CONNECT_TIMEOUT))
+    }
+
+    /// [`Client::new`] without the connect timeout, for tests under paused tokio time. A kernel may answer a
+    /// loopback connect with `EINPROGRESS`; the idle runtime then auto-advances the paused clock to the next
+    /// timer, which would be the connect timeout, before the connection's readiness is polled. With no timer
+    /// pending, the runtime parks on the I/O driver until the connection is made.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn for_paused_time(model: &ModelConfig) -> Result<Client> {
+        Client::build(model, None)
+    }
+
+    fn build(model: &ModelConfig, connect_timeout: Option<Duration>) -> Result<Client> {
         // An error means a provider is already installed, which is what is wanted. rustls deprecated the
         // `ring` provider for lacking post-quantum key exchange; staying on it is D22's choice, not an oversight.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT);
+        let mut builder = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none());
+        if let Some(timeout) = connect_timeout {
+            builder = builder.connect_timeout(timeout);
+        }
         if let Some(proxy) = &model.proxy {
             let proxy = reqwest::Proxy::all(proxy)
                 .map_err(|e| ProviderError::Config(format!("the proxy of model `{}` is unusable: {e}", model.name)))?;
