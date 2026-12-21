@@ -320,6 +320,20 @@ mod tests {
     }
 
     #[test]
+    fn the_wheel_moves_the_selection_of_an_open_picker_and_not_the_transcript() {
+        let mut app = app();
+        let sessions =
+            vec![session("b", "2026-11-16T09:31:05.000Z", 40, None), session("a", "2026-11-15T17:02:00.000Z", 7, None)];
+        feed(&mut app, [user(&"a long question\n".repeat(60))]);
+        app.open_picker(PickerKind::Resume(sessions));
+        screen(&app, 70, 10);
+        app.wheel(-3);
+        assert_eq!(app.scroll_top, None, "the transcript still follows the end");
+        app.wheel(3);
+        assert_eq!(press(&mut app, [key(KeyCode::Enter)]), [Action::Resume("/data/sessions/a".into())]);
+    }
+
+    #[test]
     fn the_picker_filters_moves_and_closes() {
         let mut picker =
             Picker::new("Pick", vec![("Alpha".to_owned(), 1), ("beta".into(), 2), ("alphabet".into(), 3)], 0);

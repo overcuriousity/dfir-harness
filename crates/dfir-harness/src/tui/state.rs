@@ -524,6 +524,20 @@ impl App {
     pub(super) fn overlay_key(&mut self, key: crossterm::event::KeyEvent, now: Instant) -> Option<Vec<Action>> {
         self.dialog_key(key, now).or_else(|| self.picker_key(key))
     }
+
+    /// The mouse wheel, `rows` down when positive: it moves what is in front, an open question's details or a
+    /// picker's selection, and only otherwise the transcript.
+    pub fn wheel(&mut self, rows: i32) {
+        if self.dialog_wheel(rows) {
+            return;
+        }
+        if let Some(picker) = &mut self.picker {
+            // One row a notch: the selection, not a view, moves.
+            picker.step(rows > 0);
+            return;
+        }
+        self.scroll(rows);
+    }
 }
 
 /// The text blocks of a message, an image as a placeholder.

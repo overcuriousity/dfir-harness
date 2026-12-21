@@ -150,7 +150,7 @@ where
                         Vec::new()
                     }
                     Some(UiInput::Scroll(rows)) => {
-                        driver.app.scroll(rows);
+                        driver.app.wheel(rows);
                         Vec::new()
                     }
                     Some(UiInput::Resize) => Vec::new(),

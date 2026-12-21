@@ -144,6 +144,17 @@ impl App {
         Some(vec![Action::Answer { id, answer }])
     }
 
+    /// The mouse wheel over an open question scrolls its details; `false` when none is open.
+    pub(super) fn dialog_wheel(&mut self, rows: i32) -> bool {
+        let (_, end) = self.dialog_page.get();
+        let Some(dialog) = self.dialogs.front_mut() else { return false };
+        let moved = usize::try_from(rows.unsigned_abs()).unwrap_or(usize::MAX);
+        dialog.scroll =
+            if rows < 0 { dialog.scroll.min(end).saturating_sub(moved) } else { dialog.scroll.saturating_add(moved) }
+                .min(end);
+        true
+    }
+
     /// Draws the question in a box over the lower rows of `area`: its title on the frame, its details as
     /// labelled fields (scrolling when they are many) and the choices, which are always in view.
     pub(super) fn draw_dialog(&self, frame: &mut Frame, area: Rect) {
@@ -442,6 +453,20 @@ mod tests {
         assert!(end.contains("argument-200") && end.contains(" o  once"), "{end}");
         press_at(&mut app, [key(KeyCode::PageUp), key(KeyCode::Up)], later);
         assert!(!screen(&app, 60, 16).contains("argument-200"));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_details_of_an_open_question_and_not_the_transcript() {
+        let arguments: Vec<String> = (1..=200).map(|n| format!("argument-{n}")).collect();
+        let mut argv = vec!["yara"];
+        argv.extend(arguments.iter().map(String::as_str));
+        let (mut app, _) = asked([user(&"a long question\n".repeat(60)), exec("a1", &argv)]);
+        let before = screen(&app, 60, 16);
+        app.wheel(3);
+        assert_ne!(screen(&app, 60, 16), before);
+        app.wheel(-3);
+        assert_eq!(screen(&app, 60, 16), before);
+        assert_eq!(app.scroll_top, None, "the transcript still follows the end");
     }
 
     #[test]
