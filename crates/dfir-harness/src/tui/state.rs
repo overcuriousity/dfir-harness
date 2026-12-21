@@ -1,7 +1,7 @@
 //! The transcript model: what the agent's events have said so far.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use dfh_agent::{DeltaKind, Event, RunOutcome, State};
@@ -84,6 +84,23 @@ pub struct App {
     pub(super) picker: Option<Picker<Action>>,
     /// The names of the configured models, for `/model`.
     pub(super) models: Vec<String>,
+    /// When what is going on now began: a run, a compaction, a model change, another session opening.
+    pub(super) since: Option<Instant>,
+    /// When each call of the run began: its row turns once the call itself, not the run, has taken a while.
+    pub(super) calls_started: HashMap<String, Instant>,
+    /// The working directory as the footer shows it, the home directory as `~`.
+    pub(super) place: String,
+    /// `false` only before the first session opens: the status row and the footer then show no session's state.
+    pub(super) session_open: bool,
+}
+
+/// What the interface is busy with, for the status row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Doing {
+    pub words: &'static str,
+    /// Some tool's name while it runs.
+    pub tool: Option<String>,
+    pub elapsed: std::time::Duration,
 }
 
 impl App {
@@ -114,9 +131,35 @@ impl App {
             workdir: String::new(),
             picker: None,
             models: Vec::new(),
+            since: None,
+            calls_started: HashMap::new(),
+            place: String::new(),
+            session_open: true,
         };
         startup.into_iter().for_each(|item| app.push(item));
         app
+    }
+
+    /// The interface before any session is open, while one is chosen: its state is blank and not shown.
+    pub fn without_session(theme: Theme) -> App {
+        let state = State {
+            session_id: String::new(),
+            session_dir: std::path::PathBuf::new(),
+            model: String::new(),
+            busy: false,
+            context_tokens: 0,
+            context_window: 0,
+            sandbox: String::new(),
+            layers: dfh_sandbox::Applied::default(),
+            network: dfh_agent::NetworkMode::Off,
+            profile: dfh_agent::Profile::Analysis,
+            steering: 0,
+            follow_ups: 0,
+            sealed_size: 0,
+            tree_size: 0,
+            seal_signed: None,
+        };
+        App { session_open: false, ..App::new(state, theme, Vec::new()) }
     }
 
     /// The working directory, for the questions that name it.
@@ -125,14 +168,72 @@ impl App {
         self
     }
 
+    /// The working directory for the footer, shortened by `home`.
+    pub fn with_place(mut self, workdir: &str, home: Option<&str>) -> App {
+        let home = home.map(|home| home.trim_end_matches('/')).filter(|home| !home.is_empty());
+        self.place = match home.and_then(|home| workdir.strip_prefix(home)) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+            _ => workdir.to_owned(),
+        };
+        self.place = one_line(&self.place);
+        self
+    }
+
     pub fn with_models(mut self, models: Vec<String>) -> App {
         self.models = models;
         self
     }
 
-    /// Time has passed: what counts down is drawn anew.
+    /// Time has passed: what counts down or turns is drawn anew.
     pub fn on_tick(&mut self, now: Instant) {
         self.clock = now;
+        self.track();
+    }
+
+    /// Something is going on, so the activity mark turns.
+    pub fn animates(&self) -> bool {
+        self.can_abort()
+    }
+
+    /// Starts or ends the time of what is going on.
+    fn track(&mut self) {
+        if !self.can_abort() {
+            self.since = None;
+        } else if self.since.is_none() {
+            self.since = Some(self.clock);
+        }
+    }
+
+    /// What is going on, if anything. No word shares a column with `ready`: a terminal is sent only the cells
+    /// that changed, and whatever reads its output for `ready` then finds the word whole.
+    pub fn doing(&self) -> Option<Doing> {
+        let since = self.since?;
+        let elapsed = self.clock.saturating_duration_since(since);
+        let doing = |words| Some(Doing { words, tool: None, elapsed });
+        if self.opening {
+            return doing("opening");
+        }
+        if self.changing_model {
+            return doing("switching model");
+        }
+        if self.compacting {
+            return doing("compacting");
+        }
+        if !self.state.busy {
+            return None;
+        }
+        let running = self.items.iter().rev().find_map(|item| match item {
+            Item::Tool { tool, outcome: None, .. } => Some(tool.clone()),
+            _ => None,
+        });
+        if let Some(tool) = running {
+            return Some(Doing { words: "calling", tool: Some(tool), elapsed });
+        }
+        match self.streaming().map(|at| &self.items[at]) {
+            Some(Item::Assistant { text, .. }) if !text.is_empty() => doing("writing"),
+            Some(Item::Assistant { thinking, .. }) if !thinking.is_empty() => doing("thinking"),
+            _ => doing("waiting for model"),
+        }
     }
 
     pub fn items(&self) -> &[Item] {
@@ -184,6 +285,7 @@ impl App {
     pub fn restart(&mut self, state: State, startup: Vec<Item>) {
         self.clear();
         self.state = state;
+        self.session_open = true;
         startup.into_iter().for_each(|item| self.push(item));
     }
 
@@ -213,6 +315,7 @@ impl App {
 
     pub fn set_changing_model(&mut self, changing: bool) {
         self.changing_model = changing;
+        self.track();
     }
 
     /// What Esc and Ctrl+C stop: a run, a compaction, a model change, or the start of another session.
@@ -223,6 +326,7 @@ impl App {
     /// While another session starts, Esc and Ctrl+C give it up and only `/quit` is taken from the input.
     pub fn set_opening(&mut self, opening: bool) {
         self.opening = opening;
+        self.track();
     }
 
     pub fn notice(&mut self, status: Status, text: &str) {
@@ -262,6 +366,7 @@ impl App {
         match event {
             Event::RunStart => self.state.busy = true,
             Event::RunEnd { outcome } => {
+                self.calls_started.clear();
                 self.state.busy = false;
                 // A reply whose end was never reported (the log could not be written) is over too.
                 while let Some(at) = self.streaming() {
@@ -302,6 +407,7 @@ impl App {
                 let summary = one_line(&summary(&tool, &arguments));
                 let call = one_line(&call);
                 self.known.insert(call.clone());
+                self.calls_started.insert(call.clone(), now);
                 self.push(Item::Tool {
                     call,
                     tool: sanitise(&tool),
@@ -371,6 +477,7 @@ impl App {
             }
             Event::Warning { message } => self.notice(Status::Attention, &message),
         }
+        self.track();
     }
 
     fn message(&mut self, message: Message) {
@@ -442,6 +549,20 @@ impl App {
     /// A key for whatever lies over the input; `None` when nothing does.
     pub(super) fn overlay_key(&mut self, key: crossterm::event::KeyEvent, now: Instant) -> Option<Vec<Action>> {
         self.dialog_key(key, now).or_else(|| self.picker_key(key))
+    }
+
+    /// The mouse wheel, `rows` down when positive: it moves what is in front, an open question's details or a
+    /// picker's selection, and only otherwise the transcript.
+    pub fn wheel(&mut self, rows: i32) {
+        if self.dialog_wheel(rows) {
+            return;
+        }
+        if let Some(picker) = &mut self.picker {
+            // One row a notch: the selection, not a view, moves.
+            picker.step(rows > 0);
+            return;
+        }
+        self.scroll(rows);
     }
 }
 

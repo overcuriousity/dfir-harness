@@ -4,6 +4,20 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Fixed
+
+- Terminal interface: the mouse wheel scrolls the transcript. The interface asks for mouse button reports only (no motion), so text is selected with Shift held in most terminals.
+- Terminal interface: with a question or a picker open, the wheel scrolls the question's details or moves the picker's selection, not the transcript behind it.
+- Terminal interface: `-r` without an id shows the directory's sessions before any session is made and opens the one chosen, so no empty session is left behind; Esc starts a new session, Ctrl+C quits.
+- Terminal interface: model text whose emphasis marks, code ticks or link brackets never close no longer takes quadratic time to draw; `***text***` is bold italic, a combining mark after styled text stays visible, and list indents follow display width.
+- Terminal interface: a private address in a connection question carries its mark before it, so a narrow terminal cannot cut the mark off.
+- Terminal interface: a running tool row turns only once the call itself, not the run, has taken 400 ms.
+- Terminal interface: SIGQUIT closes and seals the session and gives the terminal back, as SIGTERM does.
+
+### Changed
+
+- Terminal interface: model text is drawn as Markdown (headings, lists, quotes, code, tables, inline emphasis, links); the status row names what is going on, with a turning mark after 400 ms and the seconds it has taken; a footer shows the working directory, the session and its entries; approval questions are a framed box with labelled fields and the answer keys set apart; tool rows set their id, tool and outcome apart.
+
 ## [2026.11.0] - 2026-11-16
 
 First release.

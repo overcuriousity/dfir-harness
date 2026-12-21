@@ -111,7 +111,13 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.picker = None,
-            KeyCode::Char('c') if ctrl => self.picker = None,
+            KeyCode::Char('c') if ctrl => {
+                self.picker = None;
+                // Before any session the picker is all there is: Ctrl+C leaves, where Esc opens a new session.
+                if !self.session_open {
+                    return Some(vec![Action::Quit]);
+                }
+            }
             KeyCode::Enter => {
                 let unchoosable = picker.visible().get(picker.selected).is_some_and(|(_, value)| value.is_none());
                 if unchoosable {
@@ -359,6 +365,20 @@ mod tests {
         assert!(shown.contains(&format!("Resume a session  filter:\n{first}\n{second}\n")), "{shown}");
         let chosen = press(&mut app, [key(KeyCode::Down), key(KeyCode::Enter)]);
         assert_eq!(chosen, [Action::Resume("/data/sessions/a".into())]);
+    }
+
+    #[test]
+    fn the_wheel_moves_the_selection_of_an_open_picker_and_not_the_transcript() {
+        let mut app = app();
+        let sessions =
+            vec![session("b", "2026-11-16T09:31:05.000Z", 40, None), session("a", "2026-11-15T17:02:00.000Z", 7, None)];
+        feed(&mut app, [user(&"a long question\n".repeat(60))]);
+        app.open_picker(PickerKind::Resume(sessions));
+        screen(&app, 70, 10);
+        app.wheel(-3);
+        assert_eq!(app.scroll_top, None, "the transcript still follows the end");
+        app.wheel(3);
+        assert_eq!(press(&mut app, [key(KeyCode::Enter)]), [Action::Resume("/data/sessions/a".into())]);
     }
 
     #[test]
