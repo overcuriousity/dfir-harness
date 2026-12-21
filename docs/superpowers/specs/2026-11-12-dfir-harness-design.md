@@ -147,7 +147,9 @@ hosts = []
 
 - A program rule is a bare name (matched when the name resolves through the sandbox's fixed `PATH`) or an absolute
   path (used for anything in the tools directory).
-- A host rule is an exact name, or a suffix written with a leading dot (`.lab.internal`).
+- A host rule is an exact name, or a suffix written with a leading dot (`.lab.internal`), optionally followed by
+  `:port` (`git.lab.internal:2222`, `[fd00::5]:22` for an IPv6 address). Without a port it covers `CONNECT` to 443
+  and plain HTTP to any port; a port that is not a number from 1 to 65535 makes the rule match nothing.
 - A `[dir."..."]` table applies when the harness's working directory, made canonical, equals that path.
   Subdirectories do not inherit it.
 - The file is rewritten with formatting and comments preserved, atomically.
@@ -229,9 +231,13 @@ neither. No process holds both. `read`, `write` and `edit` are always analysis c
   port. Programs that ignore them cannot connect.
 - The harness end is an HTTP proxy: `CONNECT` and plain HTTP forwarding, no TLS interception, no DNS inside the
   sandbox.
-- Per connection: a listed host passes. Otherwise the proxy resolves the name; if any address is private, loopback,
-  link-local, carrier-grade NAT, unique-local or a metadata address, it asks. Otherwise the host is public: `public`
-  mode passes, `ask` mode asks. The proxy connects to the address it checked.
+- Per connection: the proxy resolves the name once (an address literal is not resolved); if any address is private,
+  loopback, link-local, carrier-grade NAT, unique-local or a metadata address, it asks, even when the name is listed
+  (a listed name can be pointed at a private address later). A listed address literal passes. Otherwise a listed
+  host passes, and an unlisted public host passes in `public` mode and asks in `ask` mode. The proxy connects to the
+  address it checked and does not resolve again.
+- `CONNECT` goes to port 443 only, unless a rule names the host with that port; another port asks, in `public` mode
+  too. Allowing such a connection "in this directory" or "always" writes `host:port`.
 - `mode = "off"` denies network calls before they start.
 - A waiting question times out after 60 seconds as a denial.
 - Each connection is logged: tool call, host, port, address, decision, bytes each way, duration.
@@ -257,15 +263,17 @@ Anything not explicitly allowed asks. Answers: **allow once**, **allow in this d
 |---|---|
 | `read` | allow |
 | `write`, `edit` in the working directory | allow |
-| `exec` of a program on the built-in list | allow |
+| `exec` of a program on the built-in list, without the network | allow |
 | `exec` of a program with a matching rule in `allow.toml` | allow |
-| `exec` of anything else | ask |
+| `exec` of anything else, including a built-in with the network | ask |
 | Network call with `mode = "off"` | deny |
-| Connection to a listed host | allow |
+| Connection to a listed host whose addresses are all public, or to a listed address literal | allow |
 | Connection to a public host | allow in `public`, ask in `ask` |
-| Connection to an unlisted private host | ask |
+| Connection to a private address, listed name or not | ask |
+| `CONNECT` to a port other than 443 without a rule naming that port | ask |
 
-- Built-in list (read-only utilities that never ask): `ls`, `cat`, `head`, `tail`, `wc`, `stat`, `file`, `strings`,
+- Built-in list (read-only utilities that do not ask unless the call requests the network; a built-in can start
+  other programs, `find -exec`, so with the network it asks like any program, unless a rule lists it): `ls`, `cat`, `head`, `tail`, `wc`, `stat`, `file`, `strings`,
   `xxd`, `hexdump`, `od`, `grep`, `rg`, `find`, `sort`, `uniq`, `cut`, `tr`, `diff`, `cmp`, `du`, `jq`, `basename`,
   `dirname`, `realpath`, `sha256sum`, `sha1sum`, `md5sum`.
 - The rule that gets remembered is the program, not its arguments. The question shows the full argument list.
