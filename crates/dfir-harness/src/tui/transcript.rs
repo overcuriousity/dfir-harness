@@ -61,10 +61,11 @@ impl App {
         }
         if areas.status.height > 0 {
             let doing = self.doing();
-            let line = status_line(&self.state, doing.as_ref(), &self.theme, areas.status.width);
+            let state = self.session_open.then_some(&self.state);
+            let line = status_line(state, doing.as_ref(), &self.theme, areas.status.width);
             frame.buffer_mut().set_line(areas.status.x, areas.status.y, &line, areas.status.width);
         }
-        if areas.footer.height > 0 {
+        if areas.footer.height > 0 && self.session_open {
             let line = footer_line(&self.place, &self.state, &self.theme, areas.footer.width);
             frame.buffer_mut().set_line(areas.footer.x, areas.footer.y, &line, areas.footer.width);
         }

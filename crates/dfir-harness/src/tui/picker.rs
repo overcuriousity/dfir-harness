@@ -99,7 +99,13 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.picker = None,
-            KeyCode::Char('c') if ctrl => self.picker = None,
+            KeyCode::Char('c') if ctrl => {
+                self.picker = None;
+                // Before any session the picker is all there is: Ctrl+C leaves, where Esc opens a new session.
+                if !self.session_open {
+                    return Some(vec![Action::Quit]);
+                }
+            }
             KeyCode::Enter => {
                 let chosen = picker.chosen().cloned();
                 self.picker = None;

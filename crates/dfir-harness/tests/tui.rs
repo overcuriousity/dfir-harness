@@ -139,3 +139,18 @@ fn sigquit_closes_the_session_and_gives_the_terminal_back() {
     let log = common::entries(&env.sessions()[0]);
     assert_eq!(log.last().unwrap()["type"], "close");
 }
+
+#[test]
+fn resume_without_an_id_on_a_real_terminal_opens_the_chosen_session_and_makes_none() {
+    let env = Env::new(vec![]);
+    let Some((shown, code)) = on_a_terminal(&env, "", &[("ready", Type(b"/quit\r"))]) else { return };
+    assert_eq!(code, Some(0), "{shown:?}");
+    let earlier = env.sessions();
+    assert_eq!(earlier.len(), 1);
+    let steps = [("Resume a session", Type(b"\r")), ("ready", Type(b"/quit\r"))];
+    let Some((shown, code)) = on_a_terminal(&env, "-r", &steps) else { return };
+    assert_eq!(code, Some(0), "{shown:?}");
+    assert_eq!(env.sessions(), earlier, "no session was made for the choice");
+    let kinds = common::types(&common::entries(&earlier[0]));
+    assert!(kinds.contains(&"resume".to_owned()), "{kinds:?}");
+}

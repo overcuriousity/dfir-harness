@@ -18,8 +18,7 @@ mod terminal;
 #[cfg(test)]
 pub(crate) mod testing;
 
-pub use picker::PickerKind;
-pub use run::{Places, Started, run};
+pub use run::{First, Places, Started, run};
 pub use state::{App, Item};
 pub use status::startup_items;
 pub use terminal::{Tty, inputs};

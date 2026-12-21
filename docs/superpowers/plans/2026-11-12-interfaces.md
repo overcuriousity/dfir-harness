@@ -962,9 +962,11 @@ pub fn load(config_dir: &Path, env: &BTreeMap<String, String>) -> Result<Config>
 
 - Stage 5, the terminal interface (`tui/`, `modes/tui.rs`): the mode without `-p` or `--mode`. Without a terminal
   on stdin and stdout: "No terminal: use -p or --mode json|rpc." (exit 1). A prompt argument is sent as the first
-  message. `-r` without an id starts a new session and opens the resume picker over it. Every refusal of the
-  configuration and of the start comes while the terminal is still the shell's; after the interface, stderr gets
-  `session: <dir>`; a signal (INT, TERM, HUP) closes and seals, exit 130. While the interface is up, diagnostics go
+  message. `-r` without an id shows the resume picker of the directory's sessions before any session is made and
+  opens the one chosen; Esc opens a new session, Ctrl+C quits; without earlier sessions a new one starts with a
+  notice. Every refusal of the configuration and of the start comes while the terminal is still the shell's; after
+  the interface, stderr gets `session: <dir>` when a session was open; a signal (INT, TERM, HUP, QUIT) closes and
+  seals, exit 130. While the interface is up, diagnostics go
   to `DFIR_HARNESS_LOG_FILE` or nowhere. `NO_COLOR` (not empty) removes every colour.
   - `App` is a state machine: `on_event(Event, Instant)`, `on_key(KeyEvent, Instant) -> Vec<Action>`,
     `on_paste`, `on_tick`, `render(&mut Frame)`; `load(Vec<Event>)` takes `AgentHandle::replay`. `Action`:

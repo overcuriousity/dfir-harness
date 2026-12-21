@@ -90,6 +90,8 @@ pub struct App {
     pub(super) calls_started: HashMap<String, Instant>,
     /// The working directory as the footer shows it, the home directory as `~`.
     pub(super) place: String,
+    /// `false` only before the first session opens: the status row and the footer then show no session's state.
+    pub(super) session_open: bool,
 }
 
 /// What the interface is busy with, for the status row.
@@ -132,9 +134,32 @@ impl App {
             since: None,
             calls_started: HashMap::new(),
             place: String::new(),
+            session_open: true,
         };
         startup.into_iter().for_each(|item| app.push(item));
         app
+    }
+
+    /// The interface before any session is open, while one is chosen: its state is blank and not shown.
+    pub fn without_session(theme: Theme) -> App {
+        let state = State {
+            session_id: String::new(),
+            session_dir: std::path::PathBuf::new(),
+            model: String::new(),
+            busy: false,
+            context_tokens: 0,
+            context_window: 0,
+            sandbox: String::new(),
+            layers: dfh_sandbox::Applied::default(),
+            network: dfh_agent::NetworkMode::Off,
+            profile: dfh_agent::Profile::Analysis,
+            steering: 0,
+            follow_ups: 0,
+            sealed_size: 0,
+            tree_size: 0,
+            seal_signed: None,
+        };
+        App { session_open: false, ..App::new(state, theme, Vec::new()) }
     }
 
     /// The working directory, for the questions that name it.
@@ -260,6 +285,7 @@ impl App {
     pub fn restart(&mut self, state: State, startup: Vec<Item>) {
         self.clear();
         self.state = state;
+        self.session_open = true;
         startup.into_iter().for_each(|item| self.push(item));
     }
 

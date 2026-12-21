@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use dfh_agent::{AgentHandle, Event, SessionSource, State};
+use dfh_session::SessionInfo;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +37,17 @@ pub enum UiInput {
 /// Where the loop draws: the terminal, or a recorder in tests.
 pub trait Screen {
     fn draw(&mut self, app: &App) -> std::io::Result<()>;
+}
+
+/// What the loop begins with.
+pub enum First {
+    Running(Started),
+    /// No session yet: the resume picker of these sessions comes first, so that choosing one leaves no empty
+    /// session behind. Esc in it opens a new session instead, Ctrl+C quits. The prompt goes to the session opened.
+    Pick {
+        sessions: Vec<SessionInfo>,
+        prompt: Option<String>,
+    },
 }
 
 /// A running agent.
@@ -91,7 +103,10 @@ enum Step {
 
 struct Driver<'a, S> {
     app: App,
-    session: Started,
+    /// `None` until the first session opens, when the loop began with a choice of sessions.
+    session: Option<Started>,
+    /// A prompt for the first session opened.
+    prompt: Option<String>,
     start: S,
     places: &'a Places,
     /// Tagged with the session they belong to, so that an answer for a session left behind is dropped.
@@ -105,23 +120,31 @@ struct Driver<'a, S> {
 
 /// Runs the interface until the user quits, a signal arrives on `stops` or the input ends; the session is then
 /// closed and sealed, unless a second signal or Ctrl+C gives that up. Returns the directory of the session that
-/// was open last.
+/// was open last, `None` when none was ever opened.
 /// `start` gets the token that gives a start up; a start given up still returns its agent, which is then closed.
 pub async fn run<S, F>(
-    app: App,
+    mut app: App,
     screen: &mut (dyn Screen + Send),
     inputs: &mut UnboundedReceiver<UiInput>,
-    session: Started,
+    first: First,
     start: S,
     places: &Places,
     stops: &mut UnboundedReceiver<()>,
-) -> Result<PathBuf>
+) -> Result<Option<PathBuf>>
 where
     S: Fn(SessionSource, CancellationToken) -> F,
     F: Future<Output = Result<Started>> + Send,
 {
     let (back, mut answers) = unbounded_channel();
-    let mut driver = Driver { app, session, start, places, back, generation: 0, opening: None, closing: Vec::new() };
+    let (session, prompt) = match first {
+        First::Running(session) => (Some(session), None),
+        First::Pick { sessions, prompt } => {
+            app.open_picker(PickerKind::Resume(sessions));
+            (None, prompt)
+        }
+    };
+    let mut driver =
+        Driver { app, session, prompt, start, places, back, generation: 0, opening: None, closing: Vec::new() };
     let mut opening: Option<Pin<Box<dyn Future<Output = Opened> + Send + '_>>> = None;
     let mut dirty = true;
     let mut drawn: Option<Instant> = None;
@@ -157,21 +180,27 @@ where
                 };
                 dirty = true;
                 let mut quit = false;
+                let mut source = None;
                 for action in actions {
                     match driver.perform(action) {
                         Step::Continue => {}
                         Step::Quit => quit = true,
-                        Step::Open(source) => {
-                            let cancel = CancellationToken::new();
-                            opening = Some(Box::pin(open((driver.start)(source, cancel.clone()))));
-                            driver.opening = Some(cancel);
-                            driver.app.set_opening(true);
-                            driver.app.notice(Status::Neutral, "Opening the session; Esc gives it up.");
-                        }
+                        Step::Open(chosen) => source = Some(chosen),
                     }
                 }
                 if quit {
                     break Ok(());
+                }
+                // The first choice was closed without one: a new session, as `-r` gave before it asked first.
+                if driver.session.is_none() && opening.is_none() && source.is_none() && driver.app.picker.is_none() {
+                    source = Some(SessionSource::New { sessions_root: places.sessions_root.clone() });
+                }
+                if let Some(source) = source {
+                    let cancel = CancellationToken::new();
+                    opening = Some(Box::pin(open((driver.start)(source, cancel.clone()))));
+                    driver.opening = Some(cancel);
+                    driver.app.set_opening(true);
+                    driver.app.notice(Status::Neutral, "Opening the session; Esc gives it up.");
                 }
             }
             opened = async {
@@ -181,19 +210,21 @@ where
                 }
             }, if opening.is_some() => {
                 opening = None;
-                driver.opened(opened);
                 dirty = true;
+                if let Some(ended) = driver.opened(opened) {
+                    break ended;
+                }
             }
-            event = driver.session.events.recv() => {
+            event = next_event(driver.session.as_mut()) => {
                 let Some(event) = event else {
                     break Err(CliError::Message("The agent stopped while the interface was open.".into()));
                 };
                 driver.on_event(event);
                 // What has piled up is taken before the next draw, or a fast producer would outrun the screen.
                 for _ in 0..BATCH {
-                    match driver.session.events.try_recv() {
-                        Ok(event) => driver.on_event(event),
-                        Err(_) => break,
+                    match driver.session.as_mut().map(|session| session.events.try_recv()) {
+                        Some(Ok(event)) => driver.on_event(event),
+                        _ => break,
                     }
                 }
                 dirty = true;
@@ -215,16 +246,22 @@ where
             }
         }
     };
-    let dir = driver.app.state().session_dir.clone();
+    let dir = driver.session.as_ref().map(|_| driver.app.state().session_dir.clone());
     // Closing can take as long as hashing the inputs does: it is announced, and it can be given up.
-    driver.app.notice(Status::Neutral, "Closing the session.");
-    let _ = screen.draw(&driver.app);
+    if dir.is_some() {
+        driver.app.notice(Status::Neutral, "Closing the session.");
+        let _ = screen.draw(&driver.app);
+    }
     if let Some(cancel) = &driver.opening {
         cancel.cancel();
     }
-    let (current, left) = (driver.session.handle.clone(), std::mem::take(&mut driver.closing));
+    let current = driver.session.as_ref().map(|session| session.handle.clone());
+    let left = std::mem::take(&mut driver.closing);
     let closing = async move {
-        let closed = current.shutdown().await;
+        let closed = match current {
+            Some(current) => current.shutdown().await,
+            None => Ok(()),
+        };
         // A session that was being opened is closed too, and so is every one left behind.
         if let Some(starting) = opening
             && let Opened::Ready { next, .. } | Opened::Failed { next: Some(next), .. } = starting.await
@@ -241,13 +278,13 @@ where
         tokio::select! {
             biased;
             closed = &mut closing => break closed.map_err(CliError::from),
-            () = signalled(stops) => break Err(CliError::Message(crate::modes::not_closed(Some(&dir)))),
+            () = signalled(stops) => break Err(CliError::Message(crate::modes::not_closed(dir.as_deref()))),
             input = inputs.recv() => {
                 let interrupt = |key: &KeyEvent| {
                     key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
                 };
                 if !matches!(&input, Some(UiInput::Key(key)) if !interrupt(key)) && !matches!(input, Some(UiInput::Paste(_) | UiInput::Resize)) {
-                    break Err(CliError::Message(crate::modes::not_closed(Some(&dir))));
+                    break Err(CliError::Message(crate::modes::not_closed(dir.as_deref())));
                 }
             }
         }
@@ -255,6 +292,14 @@ where
     ended?;
     closed?;
     Ok(dir)
+}
+
+/// The next event of the session; without one, none ever comes.
+async fn next_event(session: Option<&mut Started>) -> Option<Event> {
+    match session {
+        Some(session) => session.events.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// The next signal; a channel nobody sends on any more never signals.
@@ -319,8 +364,9 @@ where
         T: FnOnce(AgentHandle) -> A,
         A: Future<Output = Option<Back>> + Send + 'static,
     {
+        let Some(session) = &self.session else { return };
         let (back, generation) = (self.back.clone(), self.generation);
-        let asked = ask(self.session.handle.clone());
+        let asked = ask(session.handle.clone());
         tokio::spawn(async move {
             if let Some(answer) = asked.await {
                 let _ = back.send((generation, answer));
@@ -344,30 +390,42 @@ where
                     self.app.notice(Status::Neutral, "Giving up the other session; it is closed once it has started.");
                 }
                 // A question of this session is still answered.
-                Action::Answer { id, answer } => self.session.handle.answer(id, answer),
+                Action::Answer { id, answer } => {
+                    if let Some(session) = &self.session {
+                        session.handle.answer(id, answer);
+                    }
+                }
                 _ => self.app.notice(Status::Attention, OPENING),
             }
             return Step::Continue;
         }
+        let Some(handle) = self.session.as_ref().map(|session| session.handle.clone()) else {
+            // Before the first session only the choice of one counts.
+            return match action {
+                Action::Quit => Step::Quit,
+                Action::Resume(dir) => Step::Open(SessionSource::Attach { dir }),
+                _ => Step::Continue,
+            };
+        };
         match action {
             Action::Quit => return Step::Quit,
             Action::Prompt(text) => {
-                let sent = self.session.handle.prompt(text, Vec::new());
+                let sent = handle.prompt(text, Vec::new());
                 self.refused(sent);
             }
             Action::Steer(text) => {
-                let sent = self.session.handle.steer(text);
+                let sent = handle.steer(text);
                 self.refused(sent);
             }
             Action::FollowUp(text) => {
-                let sent = self.session.handle.follow_up(text);
+                let sent = handle.follow_up(text);
                 self.refused(sent);
             }
             Action::Abort => {
-                let sent = self.session.handle.abort();
+                let sent = handle.abort();
                 self.refused(sent);
             }
-            Action::Answer { id, answer } => self.session.handle.answer(id, answer),
+            Action::Answer { id, answer } => handle.answer(id, answer),
             Action::Compact => self.later(move |handle| async move { handle.compact().await.err().and_then(failed) }),
             Action::Seal => self.later(move |handle| async move {
                 match handle.seal().await {
@@ -434,28 +492,43 @@ where
     }
 
     /// The other session runs: it takes this one's place, which is closed beside the loop. A start that failed or
-    /// was given up leaves this session as it is.
-    fn opened(&mut self, opened: Opened) {
+    /// was given up leaves this session as it is; without one the loop ends, with what it returns.
+    fn opened(&mut self, opened: Opened) -> Option<Result<()>> {
         let given_up = self.opening.take().is_some_and(|cancel| cancel.is_cancelled());
         self.app.set_opening(false);
         match opened {
             Opened::Ready { next, state, branch } if !given_up => {
-                let left = std::mem::replace(&mut self.session, next);
+                let handle = next.handle.clone();
+                if let Some(left) = self.session.replace(next) {
+                    self.close_beside(left);
+                }
                 self.generation += 1;
-                self.close_beside(left);
                 let startup = (self.places.startup)(&state);
                 self.app.restart(*state, startup);
                 self.app.load_onto(branch, Instant::now());
+                if let Some(prompt) = self.prompt.take() {
+                    self.app.show_sent(&prompt, None);
+                    self.refused(handle.prompt(prompt, Vec::new()));
+                }
+                None
             }
             Opened::Ready { next, .. } => {
                 self.close_beside(next);
+                if self.session.is_none() {
+                    return Some(Ok(()));
+                }
                 self.app.notice(Status::Neutral, "The other session was given up; this one goes on.");
+                None
             }
             Opened::Failed { next, error } => {
                 if let Some(next) = next {
                     self.close_beside(next);
                 }
+                if self.session.is_none() {
+                    return Some(Err(CliError::Message(error)));
+                }
                 self.app.notice(Status::Failure, &error);
+                None
             }
         }
     }
@@ -575,7 +648,7 @@ mod tests {
         /// While set, a start waits for its cancel, as one that hashes large inputs would.
         hold: Arc<std::sync::atomic::AtomicBool>,
         frames: Arc<Mutex<Vec<String>>>,
-        task: Option<JoinHandle<Result<PathBuf>>>,
+        task: Option<JoinHandle<Result<Option<PathBuf>>>>,
         stop: UnboundedSender<()>,
         sessions: PathBuf,
         _server: FakeServer,
@@ -584,6 +657,16 @@ mod tests {
 
     impl Ui {
         async fn start(script: Vec<Reply>) -> Ui {
+            Ui::begin(script, None).await
+        }
+
+        /// The interface as `-r` alone starts it: `earlier` sessions of the directory, made and closed first, to
+        /// choose from before any other session is made.
+        async fn picking(script: Vec<Reply>, earlier: usize) -> Ui {
+            Ui::begin(script, Some(earlier)).await
+        }
+
+        async fn begin(script: Vec<Reply>, earlier: Option<usize>) -> Ui {
             let tmp = build_dir().parent().unwrap().join("tmp");
             std::fs::create_dir_all(&tmp).unwrap();
             let root = tempfile::Builder::new().prefix("tui-").tempdir_in(tmp).unwrap();
@@ -606,12 +689,24 @@ mod tests {
                     Ok(Started { handle, events })
                 }
             };
-            let first =
-                start(SessionSource::New { sessions_root: sessions.clone() }, CancellationToken::new()).await.unwrap();
-            let state = first.handle.state().await.unwrap();
-            let app = App::new(state, Theme::from_env(false), Vec::new())
-                .with_workdir(&base.join("work").to_string_lossy())
-                .with_models(vec!["local".into()]);
+            let new = || SessionSource::New { sessions_root: sessions.clone() };
+            let (app, first) = match earlier {
+                None => {
+                    let first = start(new(), CancellationToken::new()).await.unwrap();
+                    let state = first.handle.state().await.unwrap();
+                    (App::new(state, Theme::from_env(false), Vec::new()), First::Running(first))
+                }
+                Some(count) => {
+                    for _ in 0..count {
+                        let made = start(new(), CancellationToken::new()).await.unwrap();
+                        made.handle.shutdown().await.unwrap();
+                    }
+                    let sessions = dfh_session::list_sessions(&sessions, Some(&base.join("work"))).unwrap();
+                    assert_eq!(sessions.len(), count);
+                    (App::without_session(Theme::from_env(false)), First::Pick { sessions, prompt: None })
+                }
+            };
+            let app = app.with_workdir(&base.join("work").to_string_lossy()).with_models(vec!["local".into()]);
             let frames = Arc::new(Mutex::new(Vec::new()));
             let (keys, mut inputs) = unbounded_channel();
             let (stop, mut stopped) = unbounded_channel::<()>();
@@ -669,7 +764,7 @@ mod tests {
 
         /// The loop's result once it has ended; the directories stay until the `Ui` goes.
         async fn ended(&mut self) -> PathBuf {
-            self.task.take().unwrap().await.unwrap().unwrap()
+            self.task.take().unwrap().await.unwrap().unwrap().expect("a session was open")
         }
 
         async fn quit(&mut self) -> PathBuf {
@@ -810,6 +905,40 @@ mod tests {
         ui.until(|frame| frame.contains("second answer") && frame.contains("○ ready")).await;
         assert_eq!(ui.quit().await, dirs[0]);
         assert!(types(&dirs[0]).contains(&"resume".to_owned()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_without_an_id_asks_first_and_choosing_makes_no_new_session() {
+        let mut ui = Ui::picking(vec![text("an answer")], 2).await;
+        let picker = ui.shows("Resume a session").await;
+        assert!(picker.contains("○ no session open"), "{picker}");
+        assert_eq!(ui.session_dirs().len(), 2, "nothing is made while the examiner chooses");
+        let chosen = ui.session_dirs()[0].clone();
+        ui.key(KeyCode::Down);
+        ui.key(KeyCode::Enter);
+        ui.until(|frame| frame.contains("○ ready") && !frame.contains("Resume a")).await;
+        ui.line("a question");
+        ui.shows("an answer").await;
+        assert_eq!(ui.quit().await, chosen);
+        assert_eq!(ui.session_dirs().len(), 2, "no empty session was left behind");
+        assert!(types(&chosen).contains(&"resume".to_owned()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn esc_in_the_first_choice_opens_a_new_session_and_ctrl_c_leaves_without_one() {
+        let mut ui = Ui::picking(vec![], 1).await;
+        ui.shows("Resume a session").await;
+        ui.key(KeyCode::Esc);
+        ui.until(|frame| frame.contains("○ ready") && !frame.contains("Resume a")).await;
+        let dirs = ui.session_dirs();
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        assert_eq!(ui.quit().await, dirs[1]);
+
+        let mut ui = Ui::picking(vec![], 1).await;
+        ui.shows("Resume a session").await;
+        ui.keys.send(UiInput::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))).unwrap();
+        assert_eq!(ui.task.take().unwrap().await.unwrap().unwrap(), None);
+        assert_eq!(ui.session_dirs().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

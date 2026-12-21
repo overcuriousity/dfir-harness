@@ -49,8 +49,9 @@ impl Segment {
     }
 }
 
-/// The status row at `columns`: segments that do not fit are left out, from the right.
-pub fn status_line(state: &State, doing: Option<&Doing>, theme: &Theme, columns: u16) -> Line<'static> {
+/// The status row at `columns`: segments that do not fit are left out, from the right. Without a session's
+/// state, only what is going on.
+pub fn status_line(state: Option<&State>, doing: Option<&Doing>, theme: &Theme, columns: u16) -> Line<'static> {
     let columns = usize::from(columns);
     let mut spans = Vec::new();
     let mut used = 0;
@@ -77,7 +78,7 @@ pub fn status_line(state: &State, doing: Option<&Doing>, theme: &Theme, columns:
     Line::from(spans)
 }
 
-fn segments(state: &State, doing: Option<&Doing>) -> Vec<Segment> {
+fn segments(state: Option<&State>, doing: Option<&Doing>) -> Vec<Segment> {
     let activity = match doing {
         Some(doing) => {
             let mut words = doing.words.to_owned();
@@ -93,8 +94,10 @@ fn segments(state: &State, doing: Option<&Doing>) -> Vec<Segment> {
             }
             Segment { accent: true, mark: Some(spinner(doing.elapsed)), ..Segment::with(Status::Good, words) }
         }
+        None if state.is_none() => Segment::with(Status::Neutral, "no session open"),
         None => Segment::with(Status::Neutral, "ready"),
     };
+    let Some(state) = state else { return vec![activity] };
     let mut segments = vec![activity, Segment::plain(state.model.clone())];
     if let Some(percent) = state.context_tokens.saturating_mul(100).checked_div(state.context_window) {
         let words = format!("{percent}% of {}", short(state.context_window));
@@ -207,7 +210,7 @@ mod tests {
 
     fn row(state: &State, width: u16) -> String {
         let doing = state.busy.then(|| working(Duration::ZERO));
-        status_line(state, doing.as_ref(), &Theme::from_env(false), width).to_string()
+        status_line(Some(state), doing.as_ref(), &Theme::from_env(false), width).to_string()
     }
 
     fn working(elapsed: Duration) -> Doing {
@@ -269,13 +272,13 @@ mod tests {
     #[test]
     fn a_compaction_shows_as_the_activity() {
         let doing = Doing { words: "compacting", tool: None, elapsed: Duration::ZERO };
-        let line = status_line(&state(), Some(&doing), &Theme::from_env(false), 22).to_string();
+        let line = status_line(Some(&state()), Some(&doing), &Theme::from_env(false), 22).to_string();
         assert_eq!(line, "● compacting · local");
     }
 
     #[test]
     fn the_activity_names_the_tool_counts_seconds_and_turns_after_a_moment() {
-        let at = |doing: Doing| status_line(&state(), Some(&doing), &Theme::from_env(false), 34).to_string();
+        let at = |doing: Doing| status_line(Some(&state()), Some(&doing), &Theme::from_env(false), 34).to_string();
         let running = Doing { words: "calling", tool: Some("exec".into()), elapsed: Duration::from_millis(300) };
         assert_eq!(at(running.clone()), "● calling exec · local");
         assert_eq!(at(Doing { elapsed: Duration::from_millis(1250), ..running }), "⠹ calling exec 1s · local");
@@ -285,7 +288,16 @@ mod tests {
 
     #[test]
     fn no_activity_word_shares_a_column_with_ready() {
-        let words = ["opening", "switching model", "compacting", "calling", "writing", "thinking", "waiting for model"];
+        let words = [
+            "opening",
+            "switching model",
+            "compacting",
+            "calling",
+            "writing",
+            "thinking",
+            "waiting for model",
+            "no session open",
+        ];
         for word in words {
             assert!(word.chars().zip("ready".chars()).all(|(a, b)| a != b), "{word}");
         }
