@@ -49,7 +49,8 @@ async fn send_with(
     model: ModelConfig,
     cancel: &CancellationToken,
 ) -> (Result<Message, ProviderError>, Vec<StreamEvent>) {
-    let client = Client::new(&model).unwrap();
+    // Some of these tests run under paused time: see `Client::for_paused_time`.
+    let client = Client::for_paused_time(&model).unwrap();
     let body = client.body(&request());
     let mut events = Vec::new();
     let outcome = client.send(&body, cancel, &mut |e| events.push(e)).await;

@@ -2,6 +2,7 @@
 # Agent working files are never committed.
 .superpowers/
 .claude/
+.worktrees/
 docs/superpowers/
 /dist/
 /dist-test/
