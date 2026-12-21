@@ -197,13 +197,22 @@ impl App {
                 let addresses = detail["addresses"].as_array().map(Vec::as_slice).unwrap_or_default();
                 for (at, address) in addresses.iter().enumerate() {
                     let address = address.as_str().unwrap_or("?");
-                    let mut row = vec![label(if at == 0 { "address" } else { "" }, theme)];
-                    row.push(Span::styled(one_line(address), theme.plain));
-                    if address.parse().is_ok_and(is_private) {
-                        row.push(Span::styled(format!("  {} ", Status::Attention.symbol()), theme.attention));
-                        row.push(Span::styled("private", theme.attention));
+                    // The mark goes first so that no width of terminal cuts it off.
+                    let mark = address
+                        .parse()
+                        .is_ok_and(is_private)
+                        .then(|| format!("{} private  ", Status::Attention.symbol()));
+                    let lead = mark.as_deref().map_or(0, width);
+                    let columns = u16::try_from(inner.saturating_sub(LABEL + lead)).unwrap_or(u16::MAX);
+                    for (row_at, row) in wrap(&one_line(address), columns).into_iter().enumerate() {
+                        let mut spans = vec![label(if at == 0 && row_at == 0 { "address" } else { "" }, theme)];
+                        match (&mark, row_at) {
+                            (Some(mark), 0) => spans.push(Span::styled(mark.clone(), theme.attention)),
+                            _ => spans.push(Span::raw(" ".repeat(lead))),
+                        }
+                        spans.push(Span::styled(row, theme.plain));
+                        details.push(Line::from(spans));
                     }
-                    details.push(Line::from(row));
                 }
                 let left = CONNECT_TIMEOUT.saturating_sub(self.clock.duration_since(dialog.received)).as_secs();
                 let style = if left <= 10 { theme.attention } else { theme.plain };
@@ -441,6 +450,24 @@ mod tests {
         assert_snapshot!("connect", screen(&app, 90, 14));
         app.on_tick(later - Duration::from_millis(600) + Duration::from_secs(20));
         assert!(screen(&app, 90, 14).contains("answer   within 40 s"), "{}", screen(&app, 90, 14));
+    }
+
+    #[test]
+    fn a_private_address_keeps_its_mark_in_a_narrow_terminal() {
+        let detail = json!({"addresses": ["fd00:1234:5678:9abc:def0:1234:5678:9abc"]});
+        let question = Question {
+            id: "a5".into(),
+            kind: QuestionKind::Connect,
+            call: "t14".into(),
+            subject: "nas".into(),
+            detail,
+        };
+        let (app, _) = asked([Event::ApprovalRequest { question }]);
+        for columns in [30, 50, 62] {
+            let shown = screen(&app, columns, 24);
+            assert!(shown.contains("▲ private"), "{shown}");
+            assert!(unboxed(&shown).contains("fd00:1234:5678:9abc:def0:1234:5678:9abc"), "{shown}");
+        }
     }
 
     #[test]

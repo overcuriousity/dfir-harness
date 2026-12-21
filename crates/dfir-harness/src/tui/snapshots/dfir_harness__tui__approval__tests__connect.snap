@@ -6,8 +6,8 @@ expression: "screen(&app, 90, 14)"
 ╭─ ▲ Allow a connection? ───────────────────────────────────────────────────── a4 · t13 ─╮
 │ host     files.lab.internal:8443                                                       │
 │ address  93.184.216.34                                                                 │
-│          10.0.0.5  ▲ private                                                           │
-│          fd00::1  ▲ private                                                            │
+│          ▲ private  10.0.0.5                                                           │
+│          ▲ private  fd00::1                                                            │
 │ answer   within 60 s                                                                   │
 ├────────────────────────────────────────────────────────────────────────────────────────┤
 │  o  once    d  always in this directory    a  always    n  deny    e  deny with note   │
