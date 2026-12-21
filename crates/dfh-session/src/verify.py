@@ -14,7 +14,8 @@ Exit code 0: no failure (warnings are possible). 1: at least one FAIL line. 2: t
 """
 # Format (version 1), to check this script against a log by eye:
 # log.jsonl  one entry per "\n"-terminated line, canonical JSON (keys sorted, no spaces, non-ASCII unescaped) of
-#            {"v":1,"seq":<line index>,"id","parent":<an earlier id; null first>,"t","mono_ms","type","data"}
+#            {"v":1,"seq":<line index>,"id":<unique>,"parent":<an earlier id; null first>,"t","mono_ms","type","data"};
+#            the first entry has the type "session"
 # mono_ms    never decreases within an attachment; a "session" or "resume" entry starts a new one
 # leaves     SHA-256(0x00 || line bytes without "\n"); RFC 9162 2.1.1 tree: SHA-256(0x01||l||r), empty SHA-256("")
 # blobs/     every {"blob":<64 hex>,"size":<n>} object anywhere in data names blobs/<hex>, of that size and SHA-256
@@ -512,8 +513,9 @@ class Report(object):
 
 
 def check_entries(lines, report):
-    """Checks 1 and 2: each line parses, seq is its index, parent points back, mono_ms never decreases within one
-    attachment. Returns the parsed entries with their line indexes."""
+    """Checks 1 and 2: each line parses, v is the format version, the first entry is the session entry, seq is its
+    index, ids are unique, parent points back, mono_ms never decreases within one attachment. Returns the parsed
+    entries with their line indexes."""
     entries = []
     ids = set()
     clock = None
@@ -529,8 +531,14 @@ def check_entries(lines, report):
         except Problem as e:
             report.add("FAIL", "entry_malformed", "line %d is not an entry: %s" % (number, str(e)[:120]))
             continue
+        if entry["v"] != FORMAT:
+            report.add("FAIL", "entry_version", "line %d has format version %d, not %d" % (number, entry["v"], FORMAT))
+        if index == 0 and entry["type"] != "session":
+            report.add("FAIL", "entry_first", "line 1 is not the session entry")
         if entry["seq"] != index:
             report.add("FAIL", "entry_seq", "line %d has seq %d" % (number, entry["seq"]))
+        if entry["id"] in ids:
+            report.add("FAIL", "entry_id", "line %d has id %s, which an earlier entry has" % (number, entry["id"]))
         parent = entry["parent"]
         if not ((parent is None and index == 0) or (parent is not None and index > 0 and parent in ids)):
             report.add("FAIL", "entry_parent", "line %d has parent %s, which is not an earlier entry"

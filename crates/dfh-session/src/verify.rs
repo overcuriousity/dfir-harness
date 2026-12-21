@@ -262,8 +262,9 @@ fn size_in_name(name: &str) -> u64 {
     name.split('_').next().and_then(|size| size.parse().ok()).unwrap_or(u64::MAX)
 }
 
-/// Checks 1 and 2: each line parses, `seq` is its index, `parent` points back, `mono_ms` never decreases within one
-/// attachment. Returns the parsed entries with their line indexes.
+/// Checks 1 and 2: each line parses, `v` is the format version, the first entry is the `session` entry, `seq` is
+/// its index, ids are unique, `parent` points back, `mono_ms` never decreases within one attachment. Returns the
+/// parsed entries with their line indexes.
 fn check_entries(lines: &[&[u8]], report: &mut Report) -> Vec<(usize, Entry)> {
     let mut entries = Vec::new();
     let mut ids: HashSet<String> = HashSet::new();
@@ -285,8 +286,27 @@ fn check_entries(lines: &[&[u8]], report: &mut Report) -> Vec<(usize, Entry)> {
                 continue;
             }
         };
+        if entry.v != FORMAT {
+            report.at_line(
+                Level::Fail,
+                "entry_version",
+                index,
+                format!("line {number} has format version {}, not {FORMAT}", entry.v),
+            );
+        }
+        if index == 0 && entry.ty != EntryType::Session {
+            report.at_line(Level::Fail, "entry_first", index, "line 1 is not the session entry".into());
+        }
         if entry.seq != index as u64 {
             report.at_line(Level::Fail, "entry_seq", index, format!("line {number} has seq {}", entry.seq));
+        }
+        if ids.contains(&entry.id) {
+            report.at_line(
+                Level::Fail,
+                "entry_id",
+                index,
+                format!("line {number} has id {}, which an earlier entry has", entry.id),
+            );
         }
         let parent_ok = match (&entry.parent, index) {
             (None, 0) => true,
