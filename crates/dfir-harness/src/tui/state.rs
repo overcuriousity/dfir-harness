@@ -1,7 +1,7 @@
 //! The transcript model: what the agent's events have said so far.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use dfh_agent::{DeltaKind, Event, RunOutcome, State};
@@ -86,6 +86,8 @@ pub struct App {
     pub(super) models: Vec<String>,
     /// When what is going on now began: a run, a compaction, a model change, another session opening.
     pub(super) since: Option<Instant>,
+    /// When each call of the run began: its row turns once the call itself, not the run, has taken a while.
+    pub(super) calls_started: HashMap<String, Instant>,
     /// The working directory as the footer shows it, the home directory as `~`.
     pub(super) place: String,
 }
@@ -128,6 +130,7 @@ impl App {
             picker: None,
             models: Vec::new(),
             since: None,
+            calls_started: HashMap::new(),
             place: String::new(),
         };
         startup.into_iter().for_each(|item| app.push(item));
@@ -337,6 +340,7 @@ impl App {
         match event {
             Event::RunStart => self.state.busy = true,
             Event::RunEnd { outcome } => {
+                self.calls_started.clear();
                 self.state.busy = false;
                 // A reply whose end was never reported (the log could not be written) is over too.
                 while let Some(at) = self.streaming() {
@@ -377,6 +381,7 @@ impl App {
                 let summary = one_line(&summary(&tool, &arguments));
                 let call = one_line(&call);
                 self.known.insert(call.clone());
+                self.calls_started.insert(call.clone(), now);
                 self.push(Item::Tool {
                     call,
                     tool: sanitise(&tool),

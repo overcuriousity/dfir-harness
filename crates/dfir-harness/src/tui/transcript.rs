@@ -1,6 +1,7 @@
 //! Drawing: the transcript, and the frame around it.
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -119,34 +120,42 @@ impl App {
                 *slot = Some(Drawn { key, lines: lines(item, &self.theme, self.known(), key) });
             }
         }
-        // A blank row between items; the first row of a call still running is marked, for its turning symbol.
-        let running: Vec<bool> =
-            self.items().iter().map(|item| matches!(item, Item::Tool { outcome: None, .. })).collect();
-        let rows: Vec<(Option<&Line>, bool)> = drawn
+        // A blank row between items; the first row of a call still running carries the call's start, for its
+        // turning symbol.
+        let running: Vec<Option<Instant>> = self
+            .items()
+            .iter()
+            .map(|item| match item {
+                Item::Tool { call, outcome: None, .. } => self.calls_started.get(call).copied(),
+                _ => None,
+            })
+            .collect();
+        let rows: Vec<(Option<&Line>, Option<Instant>)> = drawn
             .iter()
             .zip(running)
             .filter_map(|(drawn, running)| drawn.as_ref().map(|drawn| (drawn, running)))
             .enumerate()
             .flat_map(|(at, (drawn, running))| {
-                let gap = (at > 0).then_some((None, false));
-                gap.into_iter()
-                    .chain(drawn.lines.iter().enumerate().map(move |(row, line)| (Some(line), running && row == 0)))
+                let gap = (at > 0).then_some((None, None));
+                gap.into_iter().chain(
+                    drawn.lines.iter().enumerate().map(move |(row, line)| (Some(line), running.filter(|_| row == 0))),
+                )
             })
             .collect();
-        let turning = self.since.map(|since| spinner(self.clock.saturating_duration_since(since)));
         let height = usize::from(area.height);
         let end = rows.len().saturating_sub(height);
         let top = self.scroll_top.unwrap_or(end).min(end);
         self.view.set((rows.len(), height));
-        for (y, (row, running)) in (area.y..area.y + area.height).zip(&rows[top..]) {
+        for (y, (row, started)) in (area.y..area.y + area.height).zip(&rows[top..]) {
             if let Some(line) = row {
                 frame.buffer_mut().set_line(area.x, y, line, area.width);
             }
             // Only while the run goes on: a call left without an end by an abort does not turn.
-            if *running
+            if let Some(started) = started
                 && self.state.busy
                 && area.width > 0
-                && let Some(mark) = turning.filter(|mark| *mark != Status::Good.symbol())
+                && let mark = spinner(self.clock.saturating_duration_since(*started))
+                && mark != Status::Good.symbol()
             {
                 frame.buffer_mut().set_stringn(area.x, y, mark, 1, self.theme.accent);
             }
@@ -316,6 +325,8 @@ pub(crate) fn screen(app: &App, columns: u16, rows: u16) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::time::Duration;
+
     use dfh_agent::{Event, RunOutcome};
     use dfh_provider::Block;
     use insta::assert_snapshot;
@@ -344,6 +355,25 @@ mod tests {
     fn numbered(app: &mut App, call: &str, count: usize) {
         let body: String = (1..=count).map(|n| format!("line {n}\n")).collect();
         feed(app, [exec_start(call, &["seq", &count.to_string()]), tool_end(call, 0, &body)]);
+    }
+
+    #[test]
+    fn a_call_made_late_in_a_run_turns_only_400_ms_after_it_started() {
+        let mut app = app();
+        let run = Instant::now();
+        app.on_event(Event::RunStart, run);
+        let called = run + Duration::from_secs(5);
+        app.on_event(exec_start("t1", &["sleep", "9"]), called);
+        let mark = |app: &App| {
+            let shown = screen(app, 60, 12);
+            let row = shown.lines().find(|row| row.contains("t1 exec")).unwrap().to_owned();
+            row.chars().next().unwrap()
+        };
+        let turning = |c: char| "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(c);
+        app.on_tick(called + Duration::from_millis(100));
+        assert!(!turning(mark(&app)), "{}", screen(&app, 60, 12));
+        app.on_tick(called + Duration::from_millis(600));
+        assert!(turning(mark(&app)), "{}", screen(&app, 60, 12));
     }
 
     #[test]
