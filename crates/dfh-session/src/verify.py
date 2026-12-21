@@ -14,14 +14,16 @@ Exit code 0: no failure (warnings are possible). 1: at least one FAIL line. 2: t
 """
 # Format (version 1), to check this script against a log by eye:
 # log.jsonl  one entry per "\n"-terminated line, canonical JSON (keys sorted, no spaces, non-ASCII unescaped) of
-#            {"v":1,"seq":<line index>,"id","parent":<an earlier id; null first>,"t","mono_ms","type","data"}
+#            {"v":1,"seq":<line index>,"id":<unique>,"parent":<an earlier id; null first>,"t","mono_ms","type","data"};
+#            the first entry has the type "session"
 # mono_ms    never decreases within an attachment; a "session" or "resume" entry starts a new one
 # leaves     SHA-256(0x00 || line bytes without "\n"); RFC 9162 2.1.1 tree: SHA-256(0x01||l||r), empty SHA-256("")
 # blobs/     every {"blob":<64 hex>,"size":<n>} object anywhere in data names blobs/<hex>, of that size and SHA-256
 # seals/     <size>_<utc>.asc: gpg clearsigned canonical JSON
 #            {"created_utc","format":1,"reason","root_hash","session_id","tree_size"}; .json: unsigned, + "\n"
 # seal-dir   <DIR>/<session id>/ holds byte-identical copies; the folder is named <compact utc>_<session id (a UUID)>
-# export     session/, keys/<fingerprint>.asc, verify.py, MANIFEST.sha256 (sha256sum format, sorted), its .asc
+# export     session/, keys/<fingerprint>.asc, verify.py, MANIFEST.sha256 (sha256sum format, sorted), its .asc;
+#            an export whose seal of reason "export" is signed had its .asc written too
 # output     "<FAIL|WARN|NOTE> <code>: <message>" lines, then "RESULT <OK|WARN|FAIL> entries=<n> seals=<n>"; in
 #            messages and "OK seal" names, a backslash and control characters are escaped: \\ \n \r \t \x<2 hex>
 
@@ -512,8 +514,9 @@ class Report(object):
 
 
 def check_entries(lines, report):
-    """Checks 1 and 2: each line parses, seq is its index, parent points back, mono_ms never decreases within one
-    attachment. Returns the parsed entries with their line indexes."""
+    """Checks 1 and 2: each line parses, v is the format version, the first entry is the session entry, seq is its
+    index, ids are unique, parent points back, mono_ms never decreases within one attachment. Returns the parsed
+    entries with their line indexes."""
     entries = []
     ids = set()
     clock = None
@@ -529,8 +532,14 @@ def check_entries(lines, report):
         except Problem as e:
             report.add("FAIL", "entry_malformed", "line %d is not an entry: %s" % (number, str(e)[:120]))
             continue
+        if entry["v"] != FORMAT:
+            report.add("FAIL", "entry_version", "line %d has format version %d, not %d" % (number, entry["v"], FORMAT))
+        if index == 0 and entry["type"] != "session":
+            report.add("FAIL", "entry_first", "line 1 is not the session entry")
         if entry["seq"] != index:
             report.add("FAIL", "entry_seq", "line %d has seq %d" % (number, entry["seq"]))
+        if entry["id"] in ids:
+            report.add("FAIL", "entry_id", "line %d has id %s, which an earlier entry has" % (number, entry["id"]))
         parent = entry["parent"]
         if not ((parent is None and index == 0) or (parent is not None and index > 0 and parent in ids)):
             report.add("FAIL", "entry_parent", "line %d has parent %s, which is not an earlier entry"
@@ -842,8 +851,10 @@ def export_files(target):
     return files
 
 
-def check_manifest(target, gpg, bundled, report):
-    """Check 9, for an export folder: the manifest lists exactly its files with their SHA-256, and is signed."""
+def check_manifest(target, seals, gpg, bundled, report):
+    """Check 9, for an export folder: the manifest lists exactly its files with their SHA-256, and is signed. A
+    missing signature fails when a seal of the export is a signed export seal: the key that signed it signed the
+    manifest a moment later, so the signature was removed."""
     manifest = read_bytes(os.path.join(target, MANIFEST))
     if isinstance(manifest, OSError):
         report.add("FAIL", "manifest_mismatch", "%s cannot be read: %s" % (MANIFEST, manifest))
@@ -890,7 +901,14 @@ def check_manifest(target, gpg, bundled, report):
 
     signature = read_bytes(os.path.join(target, MANIFEST_SIGNATURE))
     if isinstance(signature, FileNotFoundError):
-        report.add("WARN", "manifest_unsigned", "%s is not signed" % MANIFEST)
+        export_seal = next((seal for seal in seals if isinstance(seal, Seal) and seal.signed
+                            and seal.reason == "export"), None)
+        if export_seal is not None:
+            report.add("FAIL", "manifest_signature_missing", "%s is not signed, but the export seal %s is: the "
+                       "signature was removed, or the session was exported again without the key"
+                       % (MANIFEST, export_seal.name))
+        else:
+            report.add("WARN", "manifest_unsigned", "%s is not signed" % MANIFEST)
         return
     if not isinstance(signature, OSError):
         try:
@@ -984,7 +1002,7 @@ def verify(target, gpg, seal_dir, bundled):
 
     # Check 8 needs the context builder of dfir-harness: verify.py leaves model_request hashes unchecked, silently.
     if is_export:
-        check_manifest(target, gpg, bundled, report)
+        check_manifest(target, seals, gpg, bundled, report)
     # not a check of verify.rs, which always uses the caller's keyring (D20)
     if bundled and report.signers:
         report.add("WARN", "key_bundled", "the signatures were checked with the keys in keys/, which cannot vouch "

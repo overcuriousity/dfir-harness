@@ -190,6 +190,44 @@ fn sessions_lists_this_directory_newest_first() {
     assert!(second[3].starts_with("look at\\tthe very very") && second[3].ends_with('…'), "{}", second[3]);
 }
 
+/// Makes the log of `dir` unparseable from its second line on.
+fn break_log(dir: &Path) {
+    let log = dir.join("log.jsonl");
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes.extend_from_slice(b"{\"not\": \"an entry\"}\n");
+    std::fs::write(&log, bytes).unwrap();
+}
+
+#[test]
+fn sessions_lists_a_session_whose_log_cannot_be_read_as_unreadable_with_the_reason() {
+    let env = Env::new(vec![text("ok"), text("fine")]);
+    let readable = first_session(&env, "still fine");
+    let broken = first_session(&env, "broken later");
+    break_log(&broken);
+    let mut command = env.command(&["sessions"]);
+    command.env("TZ", "UTC");
+    let ran = env.output(command, None);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", ran.stdout);
+    assert!(lines[1].starts_with(&id_of(&broken)[..8]), "{}", ran.stdout);
+    let shown = lines[1].split("  ").filter(|part| !part.is_empty()).map(str::trim).collect::<Vec<_>>();
+    assert_eq!(shown[2], "?");
+    assert!(shown[3].starts_with("unreadable: log.jsonl line 6: unknown field `not`"), "{}", shown[3]);
+    assert!(lines[2].starts_with(&id_of(&readable)[..8]) && lines[2].ends_with("still fine"), "{}", ran.stdout);
+}
+
+#[test]
+fn c_passes_over_a_newest_session_whose_log_cannot_be_read() {
+    let env = Env::new(vec![text("ok"), text("fine"), text("again")]);
+    let readable = first_session(&env, "the readable one");
+    let broken = first_session(&env, "the broken one");
+    break_log(&broken);
+    let ran = env.run(&["-c", "-p", "go on"], None);
+    assert_eq!((ran.code, ran.stdout.as_str()), (0, "again\n"), "{}", ran.stderr);
+    assert_eq!(ran.session_dir(), readable);
+}
+
 #[test]
 fn the_resumed_session_still_verifies() {
     let env = Env::new(vec![read_note(), text("it says hello"), read_note(), text("still hello")]);

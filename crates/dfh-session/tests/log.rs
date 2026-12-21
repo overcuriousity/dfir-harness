@@ -406,7 +406,7 @@ fn sessions_are_listed_newest_first_with_their_first_prompt() {
 }
 
 #[test]
-fn a_session_whose_log_cannot_be_read_is_left_out_of_the_list_and_the_others_stay() {
+fn a_session_whose_log_cannot_be_read_is_listed_as_unreadable_and_the_others_stay() {
     let (root, work) = dirs();
     let first = Session::create(root.path(), work.path(), json!({})).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -420,7 +420,19 @@ fn a_session_whose_log_cannot_be_read_is_left_out_of_the_list_and_the_others_sta
     assert!(read_entries(broken.dir()).is_err());
 
     let listed = list_sessions(root.path(), Some(work.path())).unwrap();
-    assert_eq!(listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [third.id(), first.id()]);
+    assert_eq!(listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [third.id(), broken.id(), first.id()]);
+    assert_eq!((listed[0].unreadable.as_deref(), listed[2].unreadable.as_deref()), (None, None));
+    let unreadable = &listed[1];
+    assert_eq!(unreadable.dir, broken.dir());
+    let why = unreadable.unreadable.as_deref().unwrap();
+    assert!(why.starts_with("log.jsonl line 2: unknown field `not`"), "{why}");
+    assert_eq!((unreadable.entries, unreadable.first_prompt.as_deref()), (0, None));
+    // when the session was made, as its directory name says, to the millisecond
+    let name = broken.dir().file_name().unwrap().to_str().unwrap();
+    let t = &name[..19];
+    let made =
+        format!("{}-{}-{}T{}:{}:{}.{}Z", &t[..4], &t[4..6], &t[6..8], &t[9..11], &t[11..13], &t[13..15], &t[15..18]);
+    assert_eq!(unreadable.created_utc, made);
     // By its id the session is still found, for `verify` to say what is wrong with it.
     assert_eq!(dfh_session::resolve_session(root.path(), broken.id()).unwrap(), broken.dir());
 }
