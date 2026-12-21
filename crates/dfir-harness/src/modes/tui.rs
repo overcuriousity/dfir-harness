@@ -55,8 +55,13 @@ async fn drive(
     pick: bool,
 ) -> Result<i32> {
     let mut signals = Signals::install()?;
-    let mut hangup = signal(SignalKind::hangup())
-        .map_err(|error| CliError::Message(format!("The signal handlers could not be set: {error}.")))?;
+    let install = |kind: SignalKind| {
+        signal(kind).map_err(|error| CliError::Message(format!("The signal handlers could not be set: {error}.")))
+    };
+    let mut hangup = install(SignalKind::hangup())?;
+    // In raw mode Ctrl+\ is a key, so SIGQUIT comes only from kill(1); left to its default it would end the
+    // process with the terminal still raw and reporting the mouse to the shell.
+    let mut quit = install(SignalKind::quit())?;
     let config = |cancel: Option<&tokio_util::sync::CancellationToken>| {
         let mut config = setup::agent_config(&context.config, args, exe.clone(), workdir.clone())?;
         config.interactive_approvals = true;
@@ -152,6 +157,7 @@ async fn drive(
             tokio::select! {
                 () = signals.any() => {}
                 _ = hangup.recv() => {}
+                _ = quit.recv() => {}
             }
             seen.store(true, Ordering::Relaxed);
             if signal_sender.send(()).is_err() {
