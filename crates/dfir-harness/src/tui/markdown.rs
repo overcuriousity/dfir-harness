@@ -4,6 +4,7 @@
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::text::{MISSING, rows, width};
 use super::theme::Theme;
@@ -55,7 +56,7 @@ pub fn render(text: &str, theme: &Theme, columns: u16) -> Vec<Line<'static>> {
 /// One line outside code and tables.
 fn block(line: &str, theme: &Theme, columns: usize) -> Vec<Line<'static>> {
     let trimmed = line.trim_start();
-    let indent = line.len() - trimmed.len();
+    let indent = width(&line[..line.len() - trimmed.len()]);
     if is_rule(trimmed) {
         return vec![Line::styled("─".repeat(columns.min(80)), theme.dim)];
     }
@@ -185,20 +186,35 @@ pub(super) fn hanging(lead: &[Run], margin: usize, runs: Vec<Run>, columns: usiz
         .collect()
 }
 
-/// Styled text on rows of `columns`, broken where `text::wrap` would break it unstyled.
+/// Styled text on rows of `columns`, broken where `text::wrap` would break it unstyled. A run ends on a
+/// grapheme boundary of the whole text, so a combining mark after a styled run joins that run's last letter:
+/// a span that starts with a mark that takes no room is dropped by the terminal library.
 fn wrap_runs(runs: &[Run], columns: usize) -> Vec<Vec<Run>> {
     let joined: String = runs.iter().map(|(text, _)| text.as_str()).collect();
+    let breaks: Vec<usize> = joined.grapheme_indices(true).map(|(at, _)| at).chain([joined.len()]).collect();
     let mut bounds = Vec::with_capacity(runs.len());
-    let mut at = 0;
+    let (mut start, mut at, mut next) = (0, 0, 0);
     for (text, style) in runs {
-        bounds.push((at..at + text.len(), *style));
         at += text.len();
+        while next + 1 < breaks.len() && breaks[next] < at {
+            next += 1;
+        }
+        let end = breaks[next].max(start);
+        if end > start {
+            bounds.push((start..end, *style));
+            start = end;
+        }
     }
+    let mut first = 0;
     rows(&joined, columns)
         .into_iter()
         .map(|row| {
-            bounds
+            while bounds.get(first).is_some_and(|(range, _)| range.end <= row.start) {
+                first += 1;
+            }
+            bounds[first.min(bounds.len())..]
                 .iter()
+                .take_while(|(range, _)| range.start < row.end)
                 .filter_map(|(range, style)| {
                     let (start, end) = (range.start.max(row.start), range.end.min(row.end));
                     (start < end).then(|| (joined[start..end].to_owned(), *style))
@@ -206,6 +222,24 @@ fn wrap_runs(runs: &[Run], columns: usize) -> Vec<Vec<Run>> {
                 .collect()
         })
         .collect()
+}
+
+/// Where the search for a closing mark found none: an opening mark further on cannot close either, so the
+/// line is not read again for it. Without this a line of marks that never close takes quadratic time, and
+/// model text is drawn on every frame.
+#[derive(Default)]
+struct Unclosed<'a>(Vec<(&'a str, usize)>);
+
+impl<'a> Unclosed<'a> {
+    fn after(&self, mark: &str, at: usize) -> bool {
+        self.0.iter().any(|(known, from)| *known == mark && *from <= at)
+    }
+
+    fn mark(&mut self, mark: &'a str, at: usize) {
+        if !self.after(mark, at) {
+            self.0.push((mark, at));
+        }
+    }
 }
 
 /// The runs of one line of text in `base`, its inline marks applied and removed.
@@ -217,8 +251,11 @@ fn inline(text: &str, base: Style, theme: &Theme) -> Vec<Run> {
             runs.push((std::mem::take(plain), base));
         }
     };
+    let mut unclosed = Unclosed::default();
+    let mut target_end = TargetEnd::default();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
+        let at = text.len() - rest.len();
         let previous = plain.chars().next_back().or_else(|| runs.last().and_then(|(text, _)| text.chars().next_back()));
         let after_word = previous.is_some_and(char::is_alphanumeric);
         match c {
@@ -231,26 +268,47 @@ fn inline(text: &str, base: Style, theme: &Theme) -> Vec<Run> {
             '`' => {
                 let ticks = rest.bytes().take_while(|byte| *byte == b'`').count();
                 let mark = &rest[..ticks];
-                if let Some(end) = rest[ticks..].find(mark) {
-                    flush(&mut plain, &mut runs);
-                    let code = rest[ticks..ticks + end].trim();
-                    runs.push((code.to_owned(), theme.code));
-                    rest = &rest[ticks + end + ticks..];
-                    continue;
+                if !unclosed.after(mark, at) {
+                    if let Some(end) = rest[ticks..].find(mark) {
+                        flush(&mut plain, &mut runs);
+                        let code = rest[ticks..ticks + end].trim();
+                        runs.push((code.to_owned(), theme.code));
+                        rest = &rest[ticks + end + ticks..];
+                        continue;
+                    }
+                    unclosed.mark(mark, at);
                 }
             }
             '*' | '_' | '~' => {
-                let double = rest.get(..2).filter(|two| two.chars().all(|d| d == c));
-                let mark = double.unwrap_or(&rest[..1]);
-                if (c != '_' || !after_word)
-                    && !(c == '~' && double.is_none())
-                    && let Some((inner, used)) = enclosed(rest, mark)
-                {
+                let run = rest.bytes().take_while(|byte| char::from(*byte) == c).count();
+                let lengths: &[usize] = match (c, run) {
+                    ('~', 2..) => &[2],
+                    ('~', _) => &[],
+                    (_, 3..) => &[3, 2],
+                    (_, 2) => &[2],
+                    _ => &[1],
+                };
+                let mut found = None;
+                for mark in lengths.iter().map(|length| &rest[..*length]) {
+                    if (c == '_' && after_word) || unclosed.after(mark, at) {
+                        continue;
+                    }
+                    match enclosed(rest, mark) {
+                        Closing::At(inner, used) => {
+                            found = Some((mark.len(), inner, used));
+                            break;
+                        }
+                        Closing::None => unclosed.mark(mark, at),
+                        Closing::NotOpening => {}
+                    }
+                }
+                if let Some((length, inner, used)) = found {
                     flush(&mut plain, &mut runs);
-                    let style = match (c, double.is_some()) {
+                    let style = match (c, length) {
                         ('~', _) => base.patch(theme.dim).add_modifier(Modifier::CROSSED_OUT),
-                        (_, true) => base.patch(theme.strong),
-                        (_, false) => base.patch(theme.emphasis),
+                        (_, 3) => base.patch(theme.strong).patch(theme.emphasis),
+                        (_, 2) => base.patch(theme.strong),
+                        _ => base.patch(theme.emphasis),
                     };
                     runs.extend(inline(inner, style, theme));
                     rest = &rest[used..];
@@ -258,7 +316,7 @@ fn inline(text: &str, base: Style, theme: &Theme) -> Vec<Run> {
                 }
             }
             '[' => {
-                if let Some((label, target, used)) = link(rest) {
+                if let Some((label, target, used)) = link(text, at, &mut target_end) {
                     flush(&mut plain, &mut runs);
                     runs.extend(inline(label, base.patch(theme.link), theme));
                     if target != label {
@@ -283,39 +341,72 @@ fn inline(text: &str, base: Style, theme: &Theme) -> Vec<Run> {
     runs
 }
 
-/// The text between `mark` at the start of `text` and its closing `mark`, and the bytes both take. The
-/// opening mark is followed by text, and the closing one follows text and is not inside a word.
-fn enclosed<'a>(text: &'a str, mark: &str) -> Option<(&'a str, usize)> {
-    let body = &text[mark.len()..];
-    if body.starts_with(char::is_whitespace) || body.is_empty() {
-        return None;
-    }
-    let mut from = 0;
-    while let Some(found) = body[from..].find(mark).map(|at| from + at) {
-        let inner = &body[..found];
-        let after = body[found + mark.len()..].chars().next();
-        let closes = !inner.is_empty()
-            && !inner.ends_with(char::is_whitespace)
-            && !(mark.starts_with('_') && after.is_some_and(char::is_alphanumeric))
-            && !body[found + mark.len()..].starts_with(&mark[..1]);
-        if closes {
-            return Some((inner, mark.len() * 2 + inner.len()));
-        }
-        from = found + mark.len();
-    }
-    None
+/// What follows an emphasis mark.
+enum Closing<'a> {
+    /// The text up to the closing mark, and the bytes both marks and the text take.
+    At(&'a str, usize),
+    /// No closing mark on the rest of the line.
+    None,
+    /// The mark is followed by a space or by nothing, so it opens nothing.
+    NotOpening,
 }
 
-/// `[label](target)` at the start of `text`: its label, its target and the bytes it takes.
-fn link(text: &str) -> Option<(&str, &str, usize)> {
-    let close = text.find("](")?;
-    let label = &text[1..close];
-    if label.is_empty() || label.contains(['[', ']']) {
+/// The text between `mark` at the start of `text` and its closing `mark`. The opening mark is followed by
+/// text, and the closing one follows text and is not inside a word. Whether a mark closes depends only on
+/// what is around it, never on where the opening mark is, which is what lets `Unclosed` remember a miss.
+fn enclosed<'a>(text: &'a str, mark: &str) -> Closing<'a> {
+    let body = &text[mark.len()..];
+    if body.starts_with(char::is_whitespace) || body.is_empty() {
+        return Closing::NotOpening;
+    }
+    let mut from = body.chars().next().map_or(1, char::len_utf8);
+    while let Some(found) = body.get(from..).and_then(|rest| rest.find(mark)).map(|at| from + at) {
+        let inner = &body[..found];
+        let after = &body[found + mark.len()..];
+        let closes = !inner.ends_with(char::is_whitespace)
+            && !(mark.starts_with('_') && after.starts_with(char::is_alphanumeric))
+            && !after.starts_with(&mark[..1]);
+        if closes {
+            return Closing::At(inner, mark.len() * 2 + inner.len());
+        }
+        from = found + 1;
+    }
+    Closing::None
+}
+
+/// The end of the target a link at some offset would have: the first `)` or space from there. Links on one
+/// line share it, so the line is read once however many `[` it has.
+struct TargetEnd {
+    from: usize,
+    at: Option<usize>,
+}
+
+impl Default for TargetEnd {
+    fn default() -> Self {
+        Self { from: usize::MAX, at: None }
+    }
+}
+
+impl TargetEnd {
+    fn find(&mut self, text: &str, from: usize) -> Option<usize> {
+        let known = self.from <= from && self.at.is_none_or(|at| from <= at);
+        if !known {
+            self.from = from;
+            self.at = text[from..].find(|c: char| c == ')' || c.is_whitespace()).map(|at| from + at);
+        }
+        self.at
+    }
+}
+
+/// `[label](target)` at offset `at` of `text`: its label, its target and the bytes it takes.
+fn link<'a>(text: &'a str, at: usize, target_end: &mut TargetEnd) -> Option<(&'a str, &'a str, usize)> {
+    let close = text[at + 1..].find(['[', ']']).map(|end| at + 1 + end)?;
+    if close == at + 1 || !text[close..].starts_with("](") {
         return None;
     }
-    let end = text[close + 2..].find(')')? + close + 2;
-    let target = &text[close + 2..end];
-    (!target.is_empty() && !target.contains(char::is_whitespace)).then_some((label, target, end + 1))
+    let end = target_end.find(text, close + 2)?;
+    (end > close + 2 && text[end..].starts_with(')'))
+        .then(|| (&text[at + 1..close], &text[close + 2..end], end + 1 - at))
 }
 
 /// A citation at the start of `text`, `[t12]` or a marked `[t12✖]`, and whether it is marked.
@@ -422,6 +513,44 @@ mod tests {
         let rows: Vec<String> = lines.iter().map(ToString::to_string).collect();
         assert_eq!(rows, ["aaa bbb", "ccc ddd"]);
         assert!(lines[1].spans[0].style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn a_long_line_of_marks_that_never_close_renders_in_linear_time() {
+        // Model text is untrusted and is drawn on every frame while it streams.
+        for unit in ["*a ", "_a ", "**a ", "__a ", "~~a ", "***a ", "``a ` ", "[a ", "[a](b", "[a](b "] {
+            let line = unit.repeat(100_000 / unit.len());
+            let started = std::time::Instant::now();
+            let lines = render(&line, &theme(), 80);
+            assert!(!lines.is_empty());
+            let took = started.elapsed();
+            assert!(took < std::time::Duration::from_secs(3), "{unit:?} took {took:?}");
+        }
+    }
+
+    #[test]
+    fn a_combining_mark_after_an_emphasis_run_stays_on_screen() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::widgets::Widget;
+
+        let lines = render("**e**\u{301}x", &theme(), 80);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
+        lines[0].clone().render(buffer.area, &mut buffer);
+        assert_eq!(buffer[(0, 0)].symbol(), "e\u{301}");
+        assert_eq!(buffer[(1, 0)].symbol(), "x");
+    }
+
+    #[test]
+    fn three_marks_make_bold_italic_text() {
+        assert_eq!(shown("a ***both*** b", 80), ["a both b"]);
+        let both = theme().plain.patch(theme().strong).patch(theme().emphasis);
+        assert_eq!(in_style("a ***both*** b", both), ["both"]);
+    }
+
+    #[test]
+    fn a_list_is_indented_by_the_display_width_of_its_leading_space() {
+        assert_eq!(shown("\u{a0}\u{a0}- item", 80), ["  • item"]);
     }
 
     #[test]
