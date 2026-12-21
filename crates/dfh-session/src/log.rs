@@ -232,6 +232,14 @@ fn lock(file: &File, dir: &Path) -> Result<()> {
     }
 }
 
+/// Takes the lock a `Session` holds on its log, for as long as the returned file is kept.
+pub(crate) fn hold_lock(session_dir: &Path) -> Result<File> {
+    let path = session_dir.join(LOG);
+    let file = File::open(&path).map_err(io(&path))?;
+    lock(&file, session_dir)?;
+    Ok(file)
+}
+
 fn make_private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(io(dir))

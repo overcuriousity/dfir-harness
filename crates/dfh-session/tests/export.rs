@@ -348,6 +348,26 @@ fn exporting_into_a_directory_that_holds_files_is_refused() {
 }
 
 #[test]
+fn exporting_a_session_open_in_another_process_is_refused_and_writes_nothing() {
+    let root = TempDir::new().unwrap();
+    let session = sample_session(&root.path().join("sessions"), root.path(), 3);
+    let session_dir = session.dir().to_path_buf();
+    let out = root.path().join("out");
+    let none = Signing { gpg: None, key: None, seal_dir: None };
+    let expected = format!("The session {} is open in another process; close it there and export again.", session.id());
+    match export(&session_dir, &out, &none) {
+        Err(error @ SessionError::Refused(_)) => assert_eq!(error.to_string(), expected),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(!out.exists());
+    assert_eq!(std::fs::read_dir(session_dir.join("seals")).unwrap().count(), 0, "nothing was sealed");
+
+    session.close(None).unwrap();
+    export(&session_dir, &out, &none).unwrap();
+    attach_once_released(&session_dir).close(None).unwrap();
+}
+
+#[test]
 fn exporting_into_the_session_directory_is_refused() {
     let root = TempDir::new().unwrap();
     let session = sample_session(&root.path().join("sessions"), root.path(), 3);
