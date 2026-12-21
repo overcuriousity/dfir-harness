@@ -37,7 +37,7 @@ hex = "0.4.3"
 httparse = "1.10.1"
 landlock = "0.4.7"
 libc = "0.2"
-nix = { version = "0.31", features = ["sched", "mount", "user", "process", "signal", "socket", "resource", "fs", "hostname", "net", "poll"] }
+nix = { version = "0.32", features = ["sched", "mount", "user", "process", "signal", "socket", "resource", "fs", "hostname", "net", "poll"] }
 ratatui = "0.30.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
