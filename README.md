@@ -65,7 +65,8 @@ Each tool call runs in its own worker process. At the full level (unprivileged u
 | Home, configuration, session logs | absent | absent |
 
 - A call has either the evidence or the network, never both. Network calls reach only a proxy inside the harness,
-  which asks before any private address (and, with `--network ask`, before any address).
+  which asks before any private address, even one behind a listed name, and before `CONNECT` to a port other than
+  443 (with `--network ask`, before any address).
 - seccomp, Landlock, no capabilities, `no_new_privs`, memory and process limits, and a timeout that kills the whole
   process tree.
 - Without user namespaces the level is `degraded`: Landlock and seccomp carry the rules. `--sandbox off` runs calls
@@ -76,9 +77,13 @@ Each tool call runs in its own worker process. At the full level (unprivileged u
 ## Approvals
 
 `read`, and `write` and `edit` inside the working directory, run unasked; so do read-only utilities such as `ls`,
-`grep`, `strings` and `sha256sum`. Every other program asks: allow once, in this directory, always, or deny with a
-note for the model. "In this directory" and "always" are written to `~/.config/dfir-harness/allow.toml`, which you can
-edit by hand.
+`grep`, `strings` and `sha256sum` when the call does not ask for the network. Every other program asks: allow once,
+in this directory, always, or deny with a note for the model. "In this directory" and "always" are written to
+`~/.config/dfir-harness/allow.toml`, which you can edit by hand.
+
+A host listed there passes only while it resolves to public addresses; a private, loopback or link-local address
+asks unless the rule names that address itself. `CONNECT` goes to port 443; another port asks unless the rule names
+it, as in `hosts = ["git.lab.internal:2222", "[fd00::5]:22"]`.
 
 The rule is the program, not its arguments, and a listed program can start others (`find -exec`, an interpreter, a
 shell if you list one). The sandbox is the boundary; the list steers.

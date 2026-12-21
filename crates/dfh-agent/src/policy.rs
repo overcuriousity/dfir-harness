@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -60,13 +61,15 @@ pub struct Rules {
     pub dir: RuleSet,
 }
 
+/// In `Connect`, `tunnel` is a CONNECT (else a forwarded http:// request) and `private` says the address literal, or
+/// any address the name resolved to, is private (netclass).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyRequest<'a> {
     Read,
     Write { inside_workdir: bool },
     Edit { inside_workdir: bool },
     Exec { name: &'a str, resolved: &'a Path, in_tools_dir: bool, network: bool },
-    Connect { host: &'a str, private: bool },
+    Connect { host: &'a str, port: u16, tunnel: bool, private: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +84,37 @@ pub fn host_matches(rule: &str, host: &str) -> bool {
     let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     let rule = rule.to_ascii_lowercase();
     if rule.starts_with('.') { host.len() > rule.len() && host.ends_with(&rule) } else { host == rule }
+}
+
+/// The port CONNECT may reach under a host rule that names none.
+pub const TUNNEL_PORT: u16 = 443;
+
+/// A host rule with an optional port: `host`, `.suffix`, `host:port`, `[v6]:port`, or a bare IPv6 address. A rule
+/// without a port covers CONNECT to 443 and forwarded http:// requests to any port. A port that is not a number from
+/// 1 to 65535 makes the rule match nothing.
+pub fn rule_matches(rule: &str, host: &str, port: u16, tunnel: bool) -> bool {
+    let Some((pattern, rule_port)) = split_port(rule) else { return false };
+    let port_ok = match rule_port {
+        Some(rule_port) => rule_port == port,
+        None => !tunnel || port == TUNNEL_PORT,
+    };
+    port_ok && host_matches(pattern, host)
+}
+
+fn split_port(rule: &str) -> Option<(&str, Option<u16>)> {
+    let port = |text: &str| text.parse::<u16>().ok().filter(|&port| port != 0);
+    if let Some(rest) = rule.strip_prefix('[') {
+        let (address, after) = rest.split_once(']')?;
+        return match after {
+            "" => Some((address, None)),
+            _ => Some((address, Some(port(after.strip_prefix(':')?)?))),
+        };
+    }
+    match rule.split_once(':') {
+        None => Some((rule, None)),
+        Some((host, text)) if !text.contains(':') => Some((host, Some(port(text)?))),
+        Some(_) => Some((rule, None)), // a bare IPv6 address
+    }
 }
 
 fn program_matches(rule: &str, name: &str, resolved: &Path, in_tools_dir: bool) -> bool {
@@ -115,7 +149,8 @@ pub fn decide(profile: Profile, mode: NetworkMode, rules: &Rules, request: &Poli
             if network && mode == NetworkMode::Off {
                 return deny("mode_off", "Network access is switched off in the configuration.");
             }
-            if builtin {
+            // A built-in can start other programs (`find -exec`), so with the network it is no longer read-only (R28).
+            if builtin && !network {
                 return Decision::Allow { by: "builtin" };
             }
             let listed =
@@ -128,19 +163,22 @@ pub fn decide(profile: Profile, mode: NetworkMode, rules: &Rules, request: &Poli
                 Decision::Ask
             }
         }
-        PolicyRequest::Connect { host, private } => {
+        PolicyRequest::Connect { host, port, tunnel, private } => {
             if profile == Profile::Triage {
                 return deny("profile", "The triage profile allows no network connections.");
             }
             if mode == NetworkMode::Off {
                 return deny("mode_off", "Network access is switched off in the configuration.");
             }
-            let listed = |set: &RuleSet| set.hosts.iter().any(|rule| host_matches(rule, host));
-            if listed(&rules.always) {
+            // A listed name can later resolve to a private address (DNS rebinding), so it passes only while every
+            // address is public. A listed address literal is never resolved and names exactly what was allowed.
+            let rule_applies = !private || host.parse::<IpAddr>().is_ok();
+            let listed = |set: &RuleSet| set.hosts.iter().any(|rule| rule_matches(rule, host, port, tunnel));
+            if rule_applies && listed(&rules.always) {
                 Decision::Allow { by: "rule_always" }
-            } else if listed(&rules.dir) {
+            } else if rule_applies && listed(&rules.dir) {
                 Decision::Allow { by: "rule_dir" }
-            } else if !private && mode == NetworkMode::Public {
+            } else if !private && mode == NetworkMode::Public && (!tunnel || port == TUNNEL_PORT) {
                 Decision::Allow { by: "default" }
             } else {
                 Decision::Ask
@@ -165,8 +203,12 @@ mod tests {
         PolicyRequest::Exec { name, resolved: Path::new(resolved), in_tools_dir, network }
     }
 
-    fn connect(host: &'static str, private: bool) -> PolicyRequest<'static> {
-        PolicyRequest::Connect { host, private }
+    fn tunnel(host: &'static str, port: u16, private: bool) -> PolicyRequest<'static> {
+        PolicyRequest::Connect { host, port, tunnel: true, private }
+    }
+
+    fn forward(host: &'static str, port: u16, private: bool) -> PolicyRequest<'static> {
+        PolicyRequest::Connect { host, port, tunnel: false, private }
     }
 
     fn render(decision: &Decision) -> String {
@@ -185,8 +227,8 @@ mod tests {
         use NetworkMode::*;
         use Profile::*;
         let rules = Rules {
-            always: set(&["yara"], &["gitlab.lab.internal"]),
-            dir: set(&["dotnet", "/t/vol"], &[".corp.example"]),
+            always: set(&["yara", "find"], &["gitlab.lab.internal", "10.0.0.7", "[fd00::5]:22", "fd00::6"]),
+            dir: set(&["dotnet", "/t/vol"], &[".corp.example", "git.corp.example:2222"]),
         };
         let rows: Vec<(Profile, NetworkMode, PolicyRequest, &str)> = vec![
             (Analysis, Public, PolicyRequest::Read, "allow:default"),
@@ -200,19 +242,35 @@ mod tests {
             (Analysis, Public, exec("strings", "/t/strings", true, false), "ask"), // a tool named like a built-in
             (Analysis, Public, exec("python3", "/usr/bin/python3", false, false), "ask"),
             (Analysis, Public, exec("curl", "/usr/bin/curl", false, true), "ask"),
+            (Analysis, Public, exec("grep", "/usr/bin/grep", false, true), "ask"), // a built-in asking for the network
+            (Analysis, Public, exec("find", "/usr/bin/find", false, true), "allow:rule_always"),
             (Analysis, Off, exec("yara", "/usr/bin/yara", false, true), "deny:mode_off"),
-            (Analysis, Public, connect("gitlab.lab.internal", true), "allow:rule_always"),
-            (Analysis, Public, connect("a.corp.example", true), "allow:rule_dir"),
-            (Analysis, Public, connect("corp.example", false), "allow:default"), // public, suffix rule not needed
-            (Analysis, Public, connect("example.org", false), "allow:default"),
-            (Analysis, Ask, connect("example.org", false), "ask"),
-            (Analysis, Public, connect("10.0.0.5", true), "ask"),
+            (Analysis, Ask, tunnel("gitlab.lab.internal", 443, false), "allow:rule_always"),
+            (Analysis, Ask, tunnel("a.corp.example", 443, false), "allow:rule_dir"),
+            (Analysis, Public, tunnel("gitlab.lab.internal", 443, true), "ask"), // a listed name with a private address
+            (Analysis, Public, tunnel("a.corp.example", 443, true), "ask"),
+            (Analysis, Public, tunnel("10.0.0.7", 443, true), "allow:rule_always"), // a listed address is not resolved
+            (Analysis, Public, tunnel("fd00::6", 443, true), "allow:rule_always"),
+            (Analysis, Public, tunnel("corp.example", 443, false), "allow:default"), // public, suffix rule not needed
+            (Analysis, Public, tunnel("example.org", 443, false), "allow:default"),
+            (Analysis, Public, forward("example.org", 8080, false), "allow:default"),
+            (Analysis, Ask, tunnel("example.org", 443, false), "ask"),
+            (Analysis, Public, tunnel("10.0.0.5", 443, true), "ask"),
+            (Analysis, Public, tunnel("example.org", 22, false), "ask"), // CONNECT goes to 443 unless a rule names the port
+            (Analysis, Ask, tunnel("gitlab.lab.internal", 8443, false), "ask"),
+            (Analysis, Ask, forward("gitlab.lab.internal", 8080, false), "allow:rule_always"),
+            (Analysis, Ask, tunnel("git.corp.example", 2222, false), "allow:rule_dir"),
+            (Analysis, Ask, tunnel("other.corp.example", 2222, false), "ask"),
+            (Analysis, Ask, tunnel("git.corp.example", 2223, false), "ask"),
+            (Analysis, Public, tunnel("fd00::5", 22, true), "allow:rule_always"),
+            (Analysis, Public, tunnel("fd00::5", 443, true), "ask"),
             (Triage, Public, PolicyRequest::Read, "allow:default"),
             (Triage, Public, PolicyRequest::Write { inside_workdir: true }, "deny:profile"),
             (Triage, Public, exec("strings", "/usr/bin/strings", false, false), "allow:builtin"),
             (Triage, Public, exec("yara", "/usr/bin/yara", false, false), "deny:profile"), // a rule does not widen triage
             (Triage, Public, exec("grep", "/usr/bin/grep", false, true), "deny:profile"),
-            (Triage, Public, connect("example.org", false), "deny:profile"),
+            (Triage, Public, tunnel("example.org", 443, false), "deny:profile"),
+            (Analysis, Off, tunnel("gitlab.lab.internal", 443, false), "deny:mode_off"),
         ];
         for (profile, mode, request, expected) in rows {
             assert_eq!(render(&decide(profile, mode, &rules, &request)), expected, "{request:?}");
@@ -262,5 +320,24 @@ mod tests {
         assert!(host_matches(".lab.internal", "a.b.lab.internal"));
         assert!(!host_matches(".lab.internal", "lab.internal"));
         assert!(!host_matches(".lab.internal", "evillab.internal"));
+    }
+
+    #[test]
+    fn a_host_rule_may_name_a_port_and_without_one_covers_connect_to_443_only() {
+        assert!(rule_matches("gitlab.lab.internal", "gitlab.lab.internal", 443, true));
+        assert!(!rule_matches("gitlab.lab.internal", "gitlab.lab.internal", 22, true));
+        assert!(rule_matches("gitlab.lab.internal", "gitlab.lab.internal", 8080, false));
+        assert!(rule_matches("gitlab.lab.internal:22", "gitlab.lab.internal", 22, true));
+        assert!(!rule_matches("gitlab.lab.internal:22", "gitlab.lab.internal", 443, true));
+        assert!(!rule_matches("gitlab.lab.internal:22", "gitlab.lab.internal", 80, false));
+        assert!(rule_matches(".lab.internal:8443", "a.lab.internal", 8443, true));
+        assert!(rule_matches("[::1]:8443", "::1", 8443, true));
+        assert!(rule_matches("::1", "::1", 443, true));
+        assert!(rule_matches("[::1]", "::1", 443, true));
+        assert!(!rule_matches("::1", "::1", 8443, true));
+        for broken in ["gitlab.lab.internal:", "gitlab.lab.internal:ssh", "gitlab.lab.internal:0", "[::1]x", "[::1"] {
+            assert!(!rule_matches(broken, "gitlab.lab.internal", 443, true), "{broken}");
+            assert!(!rule_matches(broken, "::1", 443, true), "{broken}");
+        }
     }
 }
