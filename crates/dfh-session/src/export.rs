@@ -2,7 +2,7 @@
 
 use crate::log::writable_session_id;
 use crate::seal::read_seals;
-use crate::verify::file_digest;
+use crate::verify::{file_digest, is_signed_export_seal};
 use crate::{Result, SealReason, SessionError, Signing, seal};
 use std::path::{Path, PathBuf};
 
@@ -103,9 +103,20 @@ pub fn export(session_dir: &Path, out_dir: &Path, signing: &Signing) -> Result<E
         },
         _ => None,
     };
-    if let Some(signature) = &signature {
-        let path = out_dir.join(MANIFEST_SIGNATURE);
-        std::fs::write(&path, signature).map_err(io(&path))?;
+    match &signature {
+        Some(signature) => {
+            let path = out_dir.join(MANIFEST_SIGNATURE);
+            std::fs::write(&path, signature).map_err(io(&path))?;
+        }
+        None => {
+            if read_seals(&session_copy.join("seals")).iter().flatten().any(is_signed_export_seal) {
+                warnings.push(
+                    "The session was exported signed before, so verify fails this export's unsigned manifest; \
+                     export again with the key."
+                        .into(),
+                );
+            }
+        }
     }
     Ok(ExportOutcome {
         out_dir: out_dir.to_path_buf(),

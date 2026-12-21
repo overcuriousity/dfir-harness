@@ -22,7 +22,8 @@ Exit code 0: no failure (warnings are possible). 1: at least one FAIL line. 2: t
 # seals/     <size>_<utc>.asc: gpg clearsigned canonical JSON
 #            {"created_utc","format":1,"reason","root_hash","session_id","tree_size"}; .json: unsigned, + "\n"
 # seal-dir   <DIR>/<session id>/ holds byte-identical copies; the folder is named <compact utc>_<session id (a UUID)>
-# export     session/, keys/<fingerprint>.asc, verify.py, MANIFEST.sha256 (sha256sum format, sorted), its .asc
+# export     session/, keys/<fingerprint>.asc, verify.py, MANIFEST.sha256 (sha256sum format, sorted), its .asc;
+#            an export whose seal of reason "export" is signed had its .asc written too
 # output     "<FAIL|WARN|NOTE> <code>: <message>" lines, then "RESULT <OK|WARN|FAIL> entries=<n> seals=<n>"; in
 #            messages and "OK seal" names, a backslash and control characters are escaped: \\ \n \r \t \x<2 hex>
 
@@ -850,8 +851,10 @@ def export_files(target):
     return files
 
 
-def check_manifest(target, gpg, bundled, report):
-    """Check 9, for an export folder: the manifest lists exactly its files with their SHA-256, and is signed."""
+def check_manifest(target, seals, gpg, bundled, report):
+    """Check 9, for an export folder: the manifest lists exactly its files with their SHA-256, and is signed. A
+    missing signature fails when a seal of the export is a signed export seal: the key that signed it signed the
+    manifest a moment later, so the signature was removed."""
     manifest = read_bytes(os.path.join(target, MANIFEST))
     if isinstance(manifest, OSError):
         report.add("FAIL", "manifest_mismatch", "%s cannot be read: %s" % (MANIFEST, manifest))
@@ -898,7 +901,14 @@ def check_manifest(target, gpg, bundled, report):
 
     signature = read_bytes(os.path.join(target, MANIFEST_SIGNATURE))
     if isinstance(signature, FileNotFoundError):
-        report.add("WARN", "manifest_unsigned", "%s is not signed" % MANIFEST)
+        export_seal = next((seal for seal in seals if isinstance(seal, Seal) and seal.signed
+                            and seal.reason == "export"), None)
+        if export_seal is not None:
+            report.add("FAIL", "manifest_signature_missing", "%s is not signed, but the export seal %s is: the "
+                       "signature was removed, or the session was exported again without the key"
+                       % (MANIFEST, export_seal.name))
+        else:
+            report.add("WARN", "manifest_unsigned", "%s is not signed" % MANIFEST)
         return
     if not isinstance(signature, OSError):
         try:
@@ -992,7 +1002,7 @@ def verify(target, gpg, seal_dir, bundled):
 
     # Check 8 needs the context builder of dfir-harness: verify.py leaves model_request hashes unchecked, silently.
     if is_export:
-        check_manifest(target, gpg, bundled, report)
+        check_manifest(target, seals, gpg, bundled, report)
     # not a check of verify.rs, which always uses the caller's keyring (D20)
     if bundled and report.signers:
         report.add("WARN", "key_bundled", "the signatures were checked with the keys in keys/, which cannot vouch "

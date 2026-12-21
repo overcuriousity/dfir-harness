@@ -5,7 +5,7 @@ use crate::export::{MANIFEST, MANIFEST_SIGNATURE, export_files};
 use crate::log::{session_id, split_log};
 use crate::merkle::{self, MerkleAccumulator};
 use crate::seal::{SealFile, read_seals, seal_names};
-use crate::{Entry, EntryType, FORMAT, Gpg, Hash, Result, SessionError, SignatureCheck};
+use crate::{Entry, EntryType, FORMAT, Gpg, Hash, Result, SealReason, SessionError, SignatureCheck};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -224,7 +224,7 @@ pub fn verify(target: &Path, options: &VerifyOptions) -> Result<Report> {
 
     check_requests(&entries, options.rebuilder, &mut report);
     if is_export {
-        check_manifest(target, options.gpg, &mut report);
+        check_manifest(target, &seals, options.gpg, &mut report);
     }
     // `OK seal`: a signed seal whose signature was checked and that no FAIL finding names, copy findings included;
     // so never an unsigned seal, nor any seal when gpg is missing
@@ -699,7 +699,10 @@ fn walk<'a>(entries: &[&'a Entry], leaf: Option<&str>) -> Option<Vec<&'a Entry>>
 }
 
 /// Check 9, for an export folder: `MANIFEST.sha256` lists exactly the folder's files with their SHA-256, and is signed.
-fn check_manifest(target: &Path, gpg: Option<&Gpg>, report: &mut Report) {
+/// A missing signature fails when a seal of the export is a signed export seal: the key that signed it signed the
+/// manifest a moment later, so the signature was removed. Only that seal shows it: the manifest and `keys/` can be
+/// rewritten along with the signature, but a signed seal cannot be made, and one removed is missed by its copy.
+fn check_manifest(target: &Path, seals: &[SealRead], gpg: Option<&Gpg>, report: &mut Report) {
     let manifest = match std::fs::read(target.join(MANIFEST)) {
         Ok(bytes) => {
             check_listing(target, &bytes, report);
@@ -714,7 +717,18 @@ fn check_manifest(target: &Path, gpg: Option<&Gpg>, report: &mut Report) {
     let signature = match std::fs::read_to_string(target.join(MANIFEST_SIGNATURE)) {
         Ok(signature) => signature,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            report.add(Level::Warn, "manifest_unsigned", format!("{MANIFEST} is not signed"));
+            match seals.iter().filter_map(|seal| seal.as_ref().ok()).find(|seal| is_signed_export_seal(seal)) {
+                Some(seal) => report.add(
+                    Level::Fail,
+                    "manifest_signature_missing",
+                    format!(
+                        "{MANIFEST} is not signed, but the export seal {} is: the signature was removed, or the \
+                         session was exported again without the key",
+                        seal.name
+                    ),
+                ),
+                None => report.add(Level::Warn, "manifest_unsigned", format!("{MANIFEST} is not signed")),
+            };
             return;
         }
         Err(error) => {
@@ -767,6 +781,10 @@ fn check_manifest(target: &Path, gpg: Option<&Gpg>, report: &mut Report) {
         report.add(Level::Note, "signer", format!("{fingerprint} {user}"));
         report.signers.push(fingerprint);
     }
+}
+
+pub(crate) fn is_signed_export_seal(seal: &SealFile) -> bool {
+    seal.signed && seal.reason == SealReason::Export.as_str()
 }
 
 /// Every line of the manifest is `<sha256>  <path>` of a file that has that SHA-256, and every file has a line.
