@@ -115,7 +115,8 @@ pub fn decide(profile: Profile, mode: NetworkMode, rules: &Rules, request: &Poli
             if network && mode == NetworkMode::Off {
                 return deny("mode_off", "Network access is switched off in the configuration.");
             }
-            if builtin {
+            // A built-in can start other programs (`find -exec`), so with the network it is no longer read-only (R28).
+            if builtin && !network {
                 return Decision::Allow { by: "builtin" };
             }
             let listed =
@@ -185,7 +186,7 @@ mod tests {
         use NetworkMode::*;
         use Profile::*;
         let rules = Rules {
-            always: set(&["yara"], &["gitlab.lab.internal"]),
+            always: set(&["yara", "find"], &["gitlab.lab.internal"]),
             dir: set(&["dotnet", "/t/vol"], &[".corp.example"]),
         };
         let rows: Vec<(Profile, NetworkMode, PolicyRequest, &str)> = vec![
@@ -200,6 +201,8 @@ mod tests {
             (Analysis, Public, exec("strings", "/t/strings", true, false), "ask"), // a tool named like a built-in
             (Analysis, Public, exec("python3", "/usr/bin/python3", false, false), "ask"),
             (Analysis, Public, exec("curl", "/usr/bin/curl", false, true), "ask"),
+            (Analysis, Public, exec("grep", "/usr/bin/grep", false, true), "ask"), // a built-in asking for the network
+            (Analysis, Public, exec("find", "/usr/bin/find", false, true), "allow:rule_always"),
             (Analysis, Off, exec("yara", "/usr/bin/yara", false, true), "deny:mode_off"),
             (Analysis, Public, connect("gitlab.lab.internal", true), "allow:rule_always"),
             (Analysis, Public, connect("a.corp.example", true), "allow:rule_dir"),

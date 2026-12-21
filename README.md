@@ -76,8 +76,8 @@ Each tool call runs in its own worker process. At the full level (unprivileged u
 ## Approvals
 
 `read`, and `write` and `edit` inside the working directory, run unasked; so do read-only utilities such as `ls`,
-`grep`, `strings` and `sha256sum`. Every other program asks: allow once, in this directory, always, or deny with a
-note for the model. "In this directory" and "always" are written to `~/.config/dfir-harness/allow.toml`, which you can
+`grep`, `strings` and `sha256sum`, unless the call asks for the network. Every other program, and any call with the
+network, asks: allow once, in this directory, always, or deny with a note for the model. "In this directory" and "always" are written to `~/.config/dfir-harness/allow.toml`, which you can
 edit by hand.
 
 The rule is the program, not its arguments, and a listed program can start others (`find -exec`, an interpreter, a
