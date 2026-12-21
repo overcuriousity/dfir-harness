@@ -587,7 +587,7 @@ pub enum Rule { Program(String), Host(String) }
 pub enum PolicyRequest<'a> {
     Read, Write { inside_workdir: bool }, Edit { inside_workdir: bool },
     Exec { name: &'a str, resolved: &'a Path, in_tools_dir: bool, network: bool },
-    Connect { host: &'a str, private: bool },
+    Connect { host: &'a str, port: u16, tunnel: bool, private: bool }, // tunnel: CONNECT, which needs 443 or a host:port rule
 }
 pub enum Decision { Allow { by: &'static str }, Ask, Deny { by: &'static str, reason: String } }
 pub fn decide(profile: Profile, mode: NetworkMode, rules: &Rules, request: &PolicyRequest) -> Decision;
