@@ -521,6 +521,25 @@ async fn a_network_call_is_denied_when_the_mode_is_off() {
     assert_eq!((call["policy"]["by"].as_str(), call["network"].as_bool()), (Some("mode_off"), Some(true)));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_built_in_program_that_asks_for_the_network_asks_unless_a_rule_lists_it() {
+    let approver = Answering::new(Answer::Deny { note: None });
+    let case = case(approver.clone()).await;
+    let call = ToolCall::Exec { argv: vec!["cat".into(), "note.txt".into()], network: true, timeout: None };
+    let outcome = case.run(call.clone()).await;
+    assert!(outcome.text.starts_with("[t1 denied]\n"), "{}", outcome.text);
+    assert_eq!(approver.asked(), 1);
+    assert_eq!(case.only(EntryType::Approval)["subject"], "cat");
+
+    fs::create_dir_all(case.base.join("config")).unwrap();
+    fs::write(case.base.join("config/allow.toml"), "[always]\nprograms = [\"cat\"]\n").unwrap();
+    let outcome = case.run(call).await;
+    assert!(outcome.text.ends_with("hello\n"), "{}", outcome.text);
+    assert_eq!(approver.asked(), 1);
+    let calls = case.entries(EntryType::ToolCall);
+    assert_eq!(calls[1]["policy"], json!({"outcome": "allow", "by": "rule_always", "reason": null}));
+}
+
 /// A TCP server on 127.0.0.1 that answers every request with a small HTTP response.
 async fn origin() -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

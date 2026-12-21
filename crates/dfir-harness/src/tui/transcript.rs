@@ -1,20 +1,21 @@
 //! Drawing: the transcript, and the frame around it.
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
+use super::markdown;
 use super::state::{App, Item, Queued, ToolEnd};
-use super::status::status_line;
-use super::text::{citations, cut, width, wrap};
+use super::status::{footer_line, spinner, status_line};
+use super::text::{MISSING, citations, cut, width, wrap};
 use super::theme::{Status, Theme};
 
 /// The output rows a finished or running call shows unless expanded.
 const TAIL: usize = 6;
-const MISSING: char = '✖';
 
 /// The rows of one item as last drawn, and what they were drawn for.
 pub struct Drawn {
@@ -34,8 +35,11 @@ struct Key {
 /// The rows of the frame, top to bottom.
 pub(super) struct Areas {
     pub transcript: Rect,
+    /// A rule above the input, when there is room for it.
+    pub rule: Rect,
     pub input: Rect,
     pub status: Rect,
+    pub footer: Rect,
 }
 
 impl App {
@@ -45,19 +49,45 @@ impl App {
         self.draw_input(frame, areas.input);
         self.draw_list(frame, areas.transcript);
         self.draw_dialog(frame, areas.transcript);
+        if areas.rule.height > 0 {
+            let rule = "─".repeat(usize::from(areas.rule.width));
+            frame.buffer_mut().set_stringn(
+                areas.rule.x,
+                areas.rule.y,
+                rule,
+                usize::from(areas.rule.width),
+                self.theme.dim,
+            );
+        }
         if areas.status.height > 0 {
-            let line = status_line(&self.state, self.compacting, &self.theme, areas.status.width);
+            let doing = self.doing();
+            let state = self.session_open.then_some(&self.state);
+            let line = status_line(state, doing.as_ref(), &self.theme, areas.status.width);
             frame.buffer_mut().set_line(areas.status.x, areas.status.y, &line, areas.status.width);
+        }
+        if areas.footer.height > 0 && self.session_open {
+            let line = footer_line(&self.place, &self.state, &self.theme, areas.footer.width);
+            frame.buffer_mut().set_line(areas.footer.x, areas.footer.y, &line, areas.footer.width);
         }
     }
 
-    /// The input keeps a row whatever the height; the status row goes first, then the transcript shrinks.
+    /// The input keeps a row whatever the height; the rule goes first, then the footer, then the status row,
+    /// then the transcript shrinks.
     pub(super) fn areas(&self, area: Rect) -> Areas {
         let status = u16::from(area.height >= 2);
-        let input = self.input_rows(area.width).min(area.height.saturating_sub(status + 1).max(1)).min(area.height);
-        let transcript = area.height - input - status;
+        let footer = u16::from(area.height >= 4);
+        let rule = u16::from(area.height >= 8);
+        let chrome = status + footer + rule;
+        let input = self.input_rows(area.width).min(area.height.saturating_sub(chrome + 1).max(1)).min(area.height);
+        let transcript = area.height.saturating_sub(input + chrome);
         let row = |y: u16, height: u16| Rect { x: area.x, y: area.y + y, width: area.width, height };
-        Areas { transcript: row(0, transcript), input: row(transcript, input), status: row(transcript + input, status) }
+        Areas {
+            transcript: row(0, transcript),
+            rule: row(transcript, rule),
+            input: row(transcript + rule, input),
+            status: row(transcript + rule + input, status),
+            footer: row(transcript + rule + input + status, footer),
+        }
     }
 
     /// Moves the view by `lines` rows, down when positive; at the end it follows new output again.
@@ -91,20 +121,44 @@ impl App {
                 *slot = Some(Drawn { key, lines: lines(item, &self.theme, self.known(), key) });
             }
         }
-        // A blank row between items.
-        let rows: Vec<Option<&Line>> = drawn
+        // A blank row between items; the first row of a call still running carries the call's start, for its
+        // turning symbol.
+        let running: Vec<Option<Instant>> = self
+            .items()
             .iter()
-            .flatten()
+            .map(|item| match item {
+                Item::Tool { call, outcome: None, .. } => self.calls_started.get(call).copied(),
+                _ => None,
+            })
+            .collect();
+        let rows: Vec<(Option<&Line>, Option<Instant>)> = drawn
+            .iter()
+            .zip(running)
+            .filter_map(|(drawn, running)| drawn.as_ref().map(|drawn| (drawn, running)))
             .enumerate()
-            .flat_map(|(at, drawn)| (at > 0).then_some(None).into_iter().chain(drawn.lines.iter().map(Some)))
+            .flat_map(|(at, (drawn, running))| {
+                let gap = (at > 0).then_some((None, None));
+                gap.into_iter().chain(
+                    drawn.lines.iter().enumerate().map(move |(row, line)| (Some(line), running.filter(|_| row == 0))),
+                )
+            })
             .collect();
         let height = usize::from(area.height);
         let end = rows.len().saturating_sub(height);
         let top = self.scroll_top.unwrap_or(end).min(end);
         self.view.set((rows.len(), height));
-        for (y, row) in (area.y..area.y + area.height).zip(&rows[top..]) {
+        for (y, (row, started)) in (area.y..area.y + area.height).zip(&rows[top..]) {
             if let Some(line) = row {
                 frame.buffer_mut().set_line(area.x, y, line, area.width);
+            }
+            // Only while the run goes on: a call left without an end by an abort does not turn.
+            if let Some(started) = started
+                && self.state.busy
+                && area.width > 0
+                && let mark = spinner(self.clock.saturating_duration_since(*started))
+                && mark != Status::Good.symbol()
+            {
+                frame.buffer_mut().set_stringn(area.x, y, mark, 1, self.theme.accent);
             }
         }
         let below = rows.len().saturating_sub(top + height);
@@ -145,8 +199,7 @@ fn lines(item: &Item, theme: &Theme, known: &HashSet<String>, key: Key) -> Vec<L
                 }
             }
             if !text.is_empty() || *streaming {
-                let mut said: Vec<Line> =
-                    wrap(&marked(text, known), columns).iter().map(|row| cited(row, theme)).collect();
+                let mut said = markdown::render(&marked(text, known), theme, columns);
                 if *streaming && let Some(last) = said.last_mut() {
                     last.spans.push(Span::styled("▍", theme.accent));
                 }
@@ -163,7 +216,7 @@ fn lines(item: &Item, theme: &Theme, known: &HashSet<String>, key: Key) -> Vec<L
                 Some(ToolEnd { is_error: true, .. }) => Status::Failure,
                 Some(_) => Status::Good,
             };
-            let mut head = format!("{call} {tool} {summary}");
+            let mut head = String::new();
             if *network {
                 head.push_str(" · net");
             }
@@ -178,7 +231,15 @@ fn lines(item: &Item, theme: &Theme, known: &HashSet<String>, key: Key) -> Vec<L
                     head.push_str(" · truncated");
                 }
             }
-            let mut rows = noticed(status, &head, theme, columns);
+            let lead = [(format!("{} ", status.symbol()), status.style(theme))];
+            let failed = if matches!(status, Status::Failure) { theme.failure } else { theme.dim };
+            let runs = vec![
+                (format!("{call} "), theme.dim),
+                (tool.clone(), theme.strong.patch(theme.accent)),
+                (format!(" {summary}"), theme.plain),
+                (head, failed),
+            ];
+            let mut rows = markdown::hanging(&lead, 2, runs, usize::from(columns));
             let shown: Vec<&str> = output.trim_end_matches('\n').split('\n').filter(|_| !output.is_empty()).collect();
             let inner = columns.saturating_sub(2);
             let indented = |row: String| Line::styled(format!("  {row}"), theme.dim);
@@ -229,21 +290,6 @@ fn marked(text: &str, known: &HashSet<String>) -> String {
     out
 }
 
-/// One row of model text, its marked citations in the failure style.
-fn cited(row: &str, theme: &Theme) -> Line<'static> {
-    let mut spans = Vec::new();
-    let mut rest = row;
-    let close = format!("{MISSING}]");
-    while let Some(end) = rest.find(&close).map(|at| at + close.len()) {
-        let start = rest[..end].rfind("[t").unwrap_or(end);
-        spans.push(Span::styled(rest[..start].to_owned(), theme.plain));
-        spans.push(Span::styled(rest[start..end].to_owned(), theme.failure));
-        rest = &rest[end..];
-    }
-    spans.push(Span::styled(rest.to_owned(), theme.plain));
-    Line::from(spans)
-}
-
 /// A character count in a few characters: `812 chars`, `1.2k chars`.
 fn count(chars: usize) -> String {
     if chars < 1000 { format!("{chars} chars") } else { format!("{}.{}k chars", chars / 1000, chars % 1000 / 100) }
@@ -279,6 +325,8 @@ pub(crate) fn screen(app: &App, columns: u16, rows: u16) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::time::Duration;
+
     use dfh_agent::{Event, RunOutcome};
     use dfh_provider::Block;
     use insta::assert_snapshot;
@@ -307,6 +355,25 @@ mod tests {
     fn numbered(app: &mut App, call: &str, count: usize) {
         let body: String = (1..=count).map(|n| format!("line {n}\n")).collect();
         feed(app, [exec_start(call, &["seq", &count.to_string()]), tool_end(call, 0, &body)]);
+    }
+
+    #[test]
+    fn a_call_made_late_in_a_run_turns_only_400_ms_after_it_started() {
+        let mut app = app();
+        let run = Instant::now();
+        app.on_event(Event::RunStart, run);
+        let called = run + Duration::from_secs(5);
+        app.on_event(exec_start("t1", &["sleep", "9"]), called);
+        let mark = |app: &App| {
+            let shown = screen(app, 60, 12);
+            let row = shown.lines().find(|row| row.contains("t1 exec")).unwrap().to_owned();
+            row.chars().next().unwrap()
+        };
+        let turning = |c: char| "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(c);
+        app.on_tick(called + Duration::from_millis(100));
+        assert!(!turning(mark(&app)), "{}", screen(&app, 60, 12));
+        app.on_tick(called + Duration::from_millis(600));
+        assert!(turning(mark(&app)), "{}", screen(&app, 60, 12));
     }
 
     #[test]
@@ -378,9 +445,9 @@ mod tests {
         let shown = screen(&app, 80, 24);
         assert!(shown.contains("See [t1] and [t99✖], also [t7✖]."), "{shown}");
         let theme = Theme::from_env(false);
-        let row = cited("See [t1] and [t99✖], also [t7✖].", &theme);
+        let rows = markdown::render("See [t1] and [t99✖], also [t7✖].", &theme, 80);
         let failing: Vec<&str> =
-            row.spans.iter().filter(|span| span.style == theme.failure).map(|span| span.content.as_ref()).collect();
+            rows[0].spans.iter().filter(|span| span.style == theme.failure).map(|span| span.content.as_ref()).collect();
         assert_eq!(failing, ["[t99✖]", "[t7✖]"]);
     }
 

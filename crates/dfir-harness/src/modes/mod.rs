@@ -68,7 +68,8 @@ fn source(context: &Context, args: &AgentArgs, workdir: &Path) -> Result<Session
     let sessions_root = context.config.sessions_root.clone();
     let canonical = workdir.canonicalize().map_err(|source| CliError::Io { path: workdir.to_path_buf(), source })?;
     if args.continue_last {
-        return Ok(match dfh_session::list_sessions(&sessions_root, Some(&canonical))?.into_iter().next() {
+        let sessions = dfh_session::list_sessions(&sessions_root, Some(&canonical))?;
+        return Ok(match sessions.into_iter().find(|session| session.unreadable.is_none()) {
             Some(newest) => {
                 not_held(&newest.dir)?;
                 SessionSource::Attach { dir: newest.dir }

@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::allow::{AllowFile, Rule, Scope};
 use crate::approval::{Answer, ApprovalRecord, Approver, Asked, Question, QuestionKind, ask_and_log};
 use crate::error::{AgentError, Result};
-use crate::policy::{Decision, NetworkMode, PolicyRequest, Profile, Rules, decide};
+use crate::policy::{Decision, NetworkMode, PolicyRequest, Profile, Rules, TUNNEL_PORT, decide};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type Resolver = Arc<dyn Fn(String, u16) -> BoxFuture<'static, io::Result<Vec<SocketAddr>>> + Send + Sync>;
@@ -222,7 +222,8 @@ async fn handle(client: &mut UnixStream, shared: &Shared, meter: &mut Meter) {
     meter.host = Some(request.target.host.clone());
     meter.port = Some(request.target.port);
 
-    let origin = match authorize(shared, &request.target, meter).await {
+    let is_tunnel = matches!(request.kind, Kind::Connect);
+    let origin = match authorize(shared, &request.target, is_tunnel, meter).await {
         Ok(address) => match connect(stop, address, &request.target).await {
             Ok(origin) => origin,
             Err(None) => return,
@@ -469,27 +470,31 @@ async fn load_rules(allow: &AllowFile) -> Rules {
     }
 }
 
-/// Decides the connection; on allow, the one address that was checked and will be connected to.
-async fn authorize(shared: &Shared, target: &Target, meter: &mut Meter) -> std::result::Result<SocketAddr, Refusal> {
+/// Decides the connection; on allow, the one address that was checked and will be connected to. A listed host is
+/// resolved and judged by its addresses like any other, so a name pointed at a private address later still asks.
+async fn authorize(
+    shared: &Shared,
+    target: &Target,
+    tunnel: bool,
+    meter: &mut Meter,
+) -> std::result::Result<SocketAddr, Refusal> {
     let config = &shared.config;
     let rules = load_rules(&config.allow).await;
-    let decide_for =
-        |private| decide(config.profile, config.mode, &rules, &PolicyRequest::Connect { host: &target.host, private });
-    // As if private: only a profile, the mode or a listed host decide before the name is resolved.
-    let before = decide_for(true);
-    if let Decision::Deny { by, reason } = before {
+    let decide_for = |private| {
+        let request = PolicyRequest::Connect { host: &target.host, port: target.port, tunnel, private };
+        decide(config.profile, config.mode, &rules, &request)
+    };
+    // The profile and the mode deny before the name is resolved.
+    if let Decision::Deny { by, reason } = decide_for(true) {
         return Err(Refusal::forbidden(by, reason));
     }
     let addresses = resolve(shared, target).await?;
     let checked = addresses[0];
     meter.address = Some(checked.ip().to_string());
-    let by = match before {
+    let by = match decide_for(addresses.iter().any(|a| (config.classify)(a.ip()))) {
         Decision::Allow { by } => by,
-        _ => match decide_for(addresses.iter().any(|a| (config.classify)(a.ip()))) {
-            Decision::Allow { by } => by,
-            Decision::Deny { by, reason } => return Err(Refusal::forbidden(by, reason)),
-            Decision::Ask => ask(shared, target, &addresses).await?,
-        },
+        Decision::Deny { by, reason } => return Err(Refusal::forbidden(by, reason)),
+        Decision::Ask => ask(shared, target, tunnel, &addresses).await?,
     };
     meter.decision = "allow";
     meter.by = by;
@@ -511,7 +516,12 @@ async fn resolve(shared: &Shared, target: &Target) -> std::result::Result<Vec<So
     }
 }
 
-async fn ask(shared: &Shared, target: &Target, addresses: &[SocketAddr]) -> std::result::Result<&'static str, Refusal> {
+async fn ask(
+    shared: &Shared,
+    target: &Target,
+    tunnel: bool,
+    addresses: &[SocketAddr],
+) -> std::result::Result<&'static str, Refusal> {
     let config = &shared.config;
     let subject = target.subject();
     let listed: Vec<String> = addresses.iter().map(|a| a.ip().to_string()).collect();
@@ -531,9 +541,11 @@ async fn ask(shared: &Shared, target: &Target, addresses: &[SocketAddr]) -> std:
     )
     .await;
     if let Some(by) = asked.allowed_by() {
+        // A rule without a port would not cover a tunnel to another port, so that rule keeps the port.
+        let rule = if tunnel && target.port != TUNNEL_PORT { subject.clone() } else { target.host.clone() };
         match asked {
-            Asked::Answered(Answer::Directory) => remember(&config.allow, Scope::Directory, &target.host).await,
-            Asked::Answered(Answer::Always) => remember(&config.allow, Scope::Always, &target.host).await,
+            Asked::Answered(Answer::Directory) => remember(&config.allow, Scope::Directory, rule).await,
+            Asked::Answered(Answer::Always) => remember(&config.allow, Scope::Always, rule).await,
             _ => {}
         }
         return Ok(by);
@@ -556,8 +568,8 @@ async fn ask(shared: &Shared, target: &Target, addresses: &[SocketAddr]) -> std:
 }
 
 /// The user's allow stands even when it cannot be written down; the failure is a warning.
-async fn remember(allow: &AllowFile, scope: Scope, host: &str) {
-    let (allow, rule) = (allow.clone(), Rule::Host(host.to_string()));
+async fn remember(allow: &AllowFile, scope: Scope, host: String) {
+    let (allow, rule) = (allow.clone(), Rule::Host(host.clone()));
     match tokio::task::spawn_blocking(move || allow.add(scope, rule)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(%error, host, "the allowed host could not be written to the allow file"),

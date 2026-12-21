@@ -6,6 +6,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const REPLACEMENT: char = '\u{fffd}';
+/// What marks a citation of a result that does not exist, inside its brackets: `[t99✖]`.
+pub const MISSING: char = '✖';
 
 /// Text from a model, a tool or a log as it may be drawn: a control character becomes its picture, and a
 /// character that would reorder text, or that takes no room and so hides text, becomes U+FFFD. Newlines stay; a tab becomes four spaces.
@@ -49,46 +51,43 @@ pub fn width(text: &str) -> usize {
 /// indentation, else where the row is full. Line breaks and blank lines are kept.
 pub fn wrap(text: &str, width: u16) -> Vec<String> {
     let columns = usize::from(width).max(1);
-    let mut rows = Vec::new();
-    for line in text.split('\n') {
-        wrap_line(line, columns, &mut rows);
-    }
-    rows
+    text.split('\n').flat_map(|line| rows(line, columns).into_iter().map(|range| line[range].to_owned())).collect()
 }
 
-fn wrap_line(line: &str, columns: usize, rows: &mut Vec<String>) {
-    let mut row = String::new();
-    let mut used = 0;
+/// The byte ranges of `line`'s rows at `columns`; the space a row breaks at belongs to neither row.
+pub fn rows(line: &str, columns: usize) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let (mut start, mut end, mut used) = (0, 0, 0);
     let mut last_space: Option<usize> = None;
-    for grapheme in line.graphemes(true) {
+    for (at, grapheme) in line.grapheme_indices(true) {
         let wide = UnicodeWidthStr::width(grapheme);
-        if used + wide > columns && !row.is_empty() {
+        if used + wide > columns && end > start {
             if grapheme == " " {
-                rows.push(std::mem::take(&mut row));
-                (used, last_space) = (0, None);
+                out.push(start..end);
+                (start, end, used, last_space) = (at + 1, at + 1, 0, None);
                 continue;
             }
-            match last_space.filter(|at| !row[..*at].trim().is_empty()) {
-                Some(at) => {
-                    let rest = row[at + 1..].to_owned();
-                    row.truncate(at);
-                    rows.push(std::mem::replace(&mut row, rest));
-                    used = width(&row);
+            match last_space.filter(|space| !line[start..*space].trim().is_empty()) {
+                Some(space) => {
+                    out.push(start..space);
+                    start = space + 1;
+                    used = width(&line[start..end]);
                 }
                 None => {
-                    rows.push(std::mem::take(&mut row));
-                    used = 0;
+                    out.push(start..end);
+                    (start, used) = (end, 0);
                 }
             }
             last_space = None;
         }
         if grapheme == " " {
-            last_space = Some(row.len());
+            last_space = Some(at);
         }
-        row.push_str(grapheme);
+        end = at + grapheme.len();
         used += wide;
     }
-    rows.push(row);
+    out.push(start..end);
+    out
 }
 
 /// `text` on one row of `columns`, ending in `…` when it does not fit.

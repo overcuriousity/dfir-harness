@@ -348,6 +348,26 @@ fn exporting_into_a_directory_that_holds_files_is_refused() {
 }
 
 #[test]
+fn exporting_a_session_open_in_another_process_is_refused_and_writes_nothing() {
+    let root = TempDir::new().unwrap();
+    let session = sample_session(&root.path().join("sessions"), root.path(), 3);
+    let session_dir = session.dir().to_path_buf();
+    let out = root.path().join("out");
+    let none = Signing { gpg: None, key: None, seal_dir: None };
+    let expected = format!("The session {} is open in another process; close it there and export again.", session.id());
+    match export(&session_dir, &out, &none) {
+        Err(error @ SessionError::Refused(_)) => assert_eq!(error.to_string(), expected),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(!out.exists());
+    assert_eq!(std::fs::read_dir(session_dir.join("seals")).unwrap().count(), 0, "nothing was sealed");
+
+    session.close(None).unwrap();
+    export(&session_dir, &out, &none).unwrap();
+    attach_once_released(&session_dir).close(None).unwrap();
+}
+
+#[test]
 fn exporting_into_the_session_directory_is_refused() {
     let root = TempDir::new().unwrap();
     let session = sample_session(&root.path().join("sessions"), root.path(), 3);
@@ -474,9 +494,10 @@ fn the_manifest_signature_is_checked_by_both_verifiers() {
     });
     assert_eq!(both_verdicts(&python, &fixture, &out), (set(&["manifest_mismatch", "manifest_signature"]), set(&[])));
 
+    // the signed export seal shows the export was made with a key that signed
     let (fixture, _root, out) = signed_export(&keys);
     std::fs::remove_file(out.join("MANIFEST.sha256.asc")).unwrap();
-    assert_eq!(both_verdicts(&python, &fixture, &out), (set(&[]), set(&["manifest_unsigned"])));
+    assert_eq!(both_verdicts(&python, &fixture, &out), (set(&["manifest_signature_missing"]), set(&[])));
 
     // signed by a key the verifier's keyring does not hold, then holds without trust
     let stranger = dfh_session::testkit::GpgHome::new("Stranger <stranger@dfir-harness.invalid>").unwrap();
@@ -487,6 +508,93 @@ fn the_manifest_signature_is_checked_by_both_verifiers() {
     assert_eq!(both_verdicts(&python, &fixture, &out), (set(&["key_unknown"]), set(&[])));
     keys.signer.import_public_from(&stranger).unwrap();
     assert_eq!(both_verdicts(&python, &fixture, &out), (set(&["key_untrusted"]), set(&[])));
+}
+
+/// Writes `MANIFEST.sha256` anew for the files the export folder holds now, as someone who removed its signature
+/// would.
+fn rewrite_manifest(out: &Path) {
+    fn walk(dir: &Path, prefix: &str, found: &mut Vec<(String, PathBuf)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let relative = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if entry.file_type().unwrap().is_dir() {
+                walk(&entry.path(), &format!("{relative}/"), found);
+            } else if !relative.starts_with("MANIFEST") {
+                found.push((relative, entry.path()));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(out, "", &mut files);
+    files.sort();
+    let manifest: String = files
+        .iter()
+        .map(|(relative, path)| format!("{}  {relative}\n", hex::encode(Sha256::digest(std::fs::read(path).unwrap()))))
+        .collect();
+    std::fs::write(out.join("MANIFEST.sha256"), manifest).unwrap();
+}
+
+#[test]
+fn a_signed_session_exported_without_a_key_only_warns_that_the_manifest_is_unsigned() {
+    let Some(python) = which("python3") else {
+        return skip("a_signed_session_exported_without_a_key_only_warns_that_the_manifest_is_unsigned", "python3");
+    };
+    let Some(keys) = Keys::new() else {
+        return skip("a_signed_session_exported_without_a_key_only_warns_that_the_manifest_is_unsigned", "gpg");
+    };
+    let fixture = Fixture::build(&keys, &case("untouched"));
+    let out_root = TempDir::new().unwrap();
+    let out = out_root.path().join("export");
+    let gpg = keys.signer.gpg();
+    let without_key = Signing { gpg: Some(&gpg), key: None, seal_dir: fixture.seal_dir.as_deref() };
+    let outcome = export(&fixture.session_dir, &out, &without_key).unwrap();
+    assert!(!outcome.manifest_signed);
+    assert_eq!(outcome.warnings, Vec::<String>::new());
+    assert_eq!(both_verdicts(&python, &fixture, &out), (set(&[]), set(&["manifest_unsigned", "seal_unsigned"])));
+}
+
+#[test]
+fn removing_the_manifest_signature_with_the_signed_export_seal_is_caught_by_the_seal_folder() {
+    let Some(python) = which("python3") else {
+        return skip(
+            "removing_the_manifest_signature_with_the_signed_export_seal_is_caught_by_the_seal_folder",
+            "python3",
+        );
+    };
+    let Some(keys) = Keys::new() else {
+        return skip("removing_the_manifest_signature_with_the_signed_export_seal_is_caught_by_the_seal_folder", "gpg");
+    };
+    let (fixture, _root, out) = signed_export(&keys);
+    std::fs::remove_file(out.join("MANIFEST.sha256.asc")).unwrap();
+    let export_seal = fixture.newest_seal();
+    std::fs::remove_file(out.join("session").join("seals").join(export_seal.file_name().unwrap())).unwrap();
+    rewrite_manifest(&out);
+    assert_eq!(both_verdicts(&python, &fixture, &out), (set(&["seal_removed"]), set(&["manifest_unsigned"])));
+}
+
+#[test]
+fn exporting_without_a_key_after_a_signed_export_warns_that_verify_will_fail_the_manifest() {
+    let Some(python) = which("python3") else {
+        return skip(
+            "exporting_without_a_key_after_a_signed_export_warns_that_verify_will_fail_the_manifest",
+            "python3",
+        );
+    };
+    let Some(keys) = Keys::new() else {
+        return skip("exporting_without_a_key_after_a_signed_export_warns_that_verify_will_fail_the_manifest", "gpg");
+    };
+    let (fixture, out_root, _out) = signed_export(&keys);
+    let again = out_root.path().join("again");
+    let gpg = keys.signer.gpg();
+    let without_key = Signing { gpg: Some(&gpg), key: None, seal_dir: fixture.seal_dir.as_deref() };
+    let outcome = export(&fixture.session_dir, &again, &without_key).unwrap();
+    assert!(!outcome.manifest_signed);
+    assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+    assert!(outcome.warnings[0].contains("exported signed before"), "{}", outcome.warnings[0]);
+    assert_eq!(
+        both_verdicts(&python, &fixture, &again),
+        (set(&["manifest_signature_missing"]), set(&["seal_unsigned"]))
+    );
 }
 
 #[test]
@@ -567,6 +675,9 @@ fn verify_py_reads_unusual_lines_as_verify_does() {
         (with(r#""data":{}"#, r#""data":{"a":1,"a":2}"#), &[]),
         (with(r#""data":{}"#, r#""data":{},"extra":1"#), &["entry_malformed"]),
         (with(r#""seq":1"#, r#""seq":1.0"#), &["entry_malformed"]),
+        (with(r#""v":1"#, r#""v":0"#), &["entry_version"]),
+        (with(r#""v":1"#, r#""v":4294967295"#), &["entry_version"]),
+        (with(r#""id":"a0000001""#, r#""id":"a0000000""#), &["entry_id"]),
         (with(r#""v":1"#, r#""v":4294967296"#), &["entry_malformed"]),
         (with(r#""seq":1"#, r#""seq":18446744073709551617"#), &["entry_malformed"]),
         (with(r#""mono_ms":1"#, r#""mono_ms":true"#), &["entry_malformed"]),

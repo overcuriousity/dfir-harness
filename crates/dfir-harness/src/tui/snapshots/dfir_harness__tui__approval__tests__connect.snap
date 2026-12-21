@@ -1,16 +1,18 @@
 ---
 source: crates/dfir-harness/src/tui/approval.rs
-expression: "screen(&app, 90, 12)"
+expression: "screen(&app, 90, 14)"
 ---
 
-
+╭─ ▲ Allow a connection? ───────────────────────────────────────────────────── a4 · t13 ─╮
+│ host     files.lab.internal:8443                                                       │
+│ address  93.184.216.34                                                                 │
+│          ▲ private  10.0.0.5                                                           │
+│          ▲ private  fd00::1                                                            │
+│ answer   within 60 s                                                                   │
+├────────────────────────────────────────────────────────────────────────────────────────┤
+│  o  once    d  always in this directory    a  always    n  deny    e  deny with note   │
+╰────────────────────────────────────────────────────────────────────────────────────────╯
 ──────────────────────────────────────────────────────────────────────────────────────────
-▲ Allow a connection?                                                             a4 · t13
-  files.lab.internal:8443
-  93.184.216.34
-  10.0.0.5  ▲ private
-  fd00::1  ▲ private
-  answer within 60 s
-  [o] once   [d] always in this directory   [a] always   [n] no   [e] no, with a note
 ›
 ○ ready · local · 31% of 65k · ● sandbox full · net public · ○ 12 unsealed
+session 0000 · 12 entries

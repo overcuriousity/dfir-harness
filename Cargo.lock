@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "dfh-agent"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.23.1",
  "dfh-agent",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "dfh-provider"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "dfh-provider",
  "reqwest",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "dfh-sandbox"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.23.1",
  "caps",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "dfh-session"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "chrono",
  "dfh-session",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "dfir-harness"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "chrono",
  "clap",

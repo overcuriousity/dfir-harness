@@ -279,6 +279,11 @@ async fn get_through_tunnel(socket: &Path, authority: &str) -> String {
     head + &read_rest(&mut stream).await
 }
 
+/// A plain http:// GET through the proxy; the whole response.
+async fn get(socket: &Path, authority: &str) -> String {
+    send_raw(socket, format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes()).await
+}
+
 async fn send_raw(socket: &Path, bytes: &[u8]) -> String {
     let mut stream = UnixStream::connect(socket).await.unwrap();
     stream.write_all(bytes).await.unwrap();
@@ -301,8 +306,11 @@ fn resolver_of(addresses: Vec<SocketAddr>, calls: Arc<AtomicUsize>) -> Resolver 
 async fn connect_to_a_listed_host_is_tunnelled_without_a_question() {
     let origin = Origin::start().await;
     let approver = Answering::new(Answer::Deny { note: None });
-    let mut harness =
-        Harness::start(Setup { approver: approver.clone(), allow_text: listed("127.0.0.1"), ..Setup::default() });
+    let mut harness = Harness::start(Setup {
+        approver: approver.clone(),
+        allow_text: listed(&origin.authority()),
+        ..Setup::default()
+    });
     let transcript = get_through_tunnel(&harness.socket, &origin.authority()).await;
     assert!(transcript.starts_with(ESTABLISHED), "{transcript}");
     assert!(transcript.ends_with("hello"), "{transcript}");
@@ -354,7 +362,7 @@ async fn allow_always_writes_the_host_to_allow_toml_and_does_not_ask_again() {
     assert!(get_through_tunnel(&harness.socket, &origin.authority()).await.ends_with("hello"));
     assert_eq!(approver.questions().len(), 1);
     let rules = AllowFile::open(&harness.allow_path, &harness.workdir).load().unwrap();
-    assert_eq!(rules.always.hosts, vec!["127.0.0.1".to_string()]);
+    assert_eq!(rules.always.hosts, vec![origin.authority()]); // CONNECT to a port other than 443 keeps its port
     let by: Vec<_> = harness.net_records(2).await.iter().map(|r| r.by).collect();
     assert_eq!(by, ["approval_always", "rule_always"]);
     harness.stop().await;
@@ -369,7 +377,7 @@ async fn allow_in_this_directory_writes_the_host_for_the_working_directory() {
     assert!(get_through_tunnel(&harness.socket, &origin.authority()).await.ends_with("hello"));
     assert_eq!(approver.questions().len(), 1);
     let rules = AllowFile::open(&harness.allow_path, &harness.workdir).load().unwrap();
-    assert_eq!(rules.dir.hosts, vec!["127.0.0.1".to_string()]);
+    assert_eq!(rules.dir.hosts, vec![origin.authority()]);
     assert!(rules.always.hosts.is_empty());
     let by: Vec<_> = harness.net_records(2).await.iter().map(|r| r.by).collect();
     assert_eq!(by, ["approval_directory", "rule_dir"]);
@@ -386,7 +394,7 @@ async fn a_public_host_passes_in_public_mode_and_asks_in_ask_mode() {
         classify: |_| false,
         ..Setup::default()
     });
-    assert!(get_through_tunnel(&harness.socket, &origin.authority()).await.ends_with("hello"));
+    assert!(get(&harness.socket, &origin.authority()).await.ends_with("hello"));
     assert!(public.questions().is_empty());
     assert_eq!(harness.net_records(1).await[0].by, "default");
     harness.stop().await;
@@ -398,7 +406,7 @@ async fn a_public_host_passes_in_public_mode_and_asks_in_ask_mode() {
         classify: |_| false,
         ..Setup::default()
     });
-    let transcript = get_through_tunnel(&harness.socket, &origin.authority()).await;
+    let transcript = get(&harness.socket, &origin.authority()).await;
     assert!(transcript.starts_with("HTTP/1.1 403"), "{transcript}");
     assert!(transcript.contains("not during acquisition"), "{transcript}");
     assert_eq!(ask.questions().len(), 1);
@@ -446,20 +454,104 @@ async fn the_proxy_connects_to_the_address_it_checked_and_resolves_once() {
 }
 
 #[tokio::test]
-async fn a_listed_name_is_allowed_before_it_is_resolved_and_still_resolved_once() {
+async fn a_listed_name_with_only_public_addresses_passes_in_ask_mode_and_is_resolved_once() {
     let origin = Origin::start().await;
     let calls = Arc::new(AtomicUsize::new(0));
     let approver = Answering::new(Answer::Deny { note: None });
     let mut harness = Harness::start(Setup {
         approver: approver.clone(),
         resolver: resolver_of(vec![origin.addr], calls.clone()),
-        allow_text: listed(".lab.example"),
+        classify: |_| false,
+        allow_text: listed(&format!(".lab.example:{}", origin.addr.port())),
         ..Setup::default()
     });
     let authority = format!("git.lab.example:{}", origin.addr.port());
     assert!(get_through_tunnel(&harness.socket, &authority).await.ends_with("hello"));
     assert!(approver.questions().is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let record = &harness.net_records(1).await[0];
+    assert_eq!((record.decision, record.by, record.address.as_deref()), ("allow", "rule_always", Some("127.0.0.1")));
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_listed_name_that_resolves_to_a_private_address_asks_and_connects_to_the_address_it_checked() {
+    let origin = Origin::start().await;
+    let authority = format!("git.lab.example:{}", origin.addr.port());
+    let allow_text = listed(&authority);
+    for (answer, decision, by, connections) in
+        [(Answer::Deny { note: None }, "deny", "denied", 0), (Answer::Once, "allow", "approval_once", 1)]
+    {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let approver = Answering::new(answer);
+        let mut harness = Harness::start(Setup {
+            mode: NetworkMode::Public,
+            approver: approver.clone(),
+            resolver: resolver_of(vec![origin.addr], calls.clone()),
+            allow_text: allow_text.clone(),
+            ..Setup::default()
+        });
+        get_through_tunnel(&harness.socket, &authority).await;
+        let questions = approver.questions();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].subject, authority);
+        assert_eq!(questions[0].detail, serde_json::json!({"addresses": ["127.0.0.1"]}));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "resolved once, then connected to the checked address");
+        let record = &harness.net_records(1).await[0];
+        assert_eq!((record.decision, record.by, record.address.as_deref()), (decision, by, Some("127.0.0.1")));
+        assert_eq!(harness.approvals().len(), 1);
+        harness.stop().await;
+        assert_eq!(origin.connections(), connections);
+    }
+}
+
+#[tokio::test]
+async fn connect_to_a_port_other_than_443_asks_unless_a_rule_names_that_port() {
+    let origin = Origin::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resolver = resolver_of(vec![origin.addr], calls.clone());
+    let authority = format!("public.example:{}", origin.addr.port());
+    let approver = Answering::new(Answer::Deny { note: None });
+    let mut harness = Harness::start(Setup {
+        mode: NetworkMode::Public,
+        approver: approver.clone(),
+        resolver: resolver.clone(),
+        classify: |_| false,
+        allow_text: listed("public.example"),
+        ..Setup::default()
+    });
+    let transcript = get_through_tunnel(&harness.socket, &authority).await;
+    assert!(transcript.starts_with("HTTP/1.1 403"), "{transcript}");
+    assert_eq!(approver.questions().len(), 1);
+    let record = &harness.net_records(1).await[0];
+    assert_eq!((record.decision, record.by, record.port), ("deny", "denied", Some(origin.addr.port())));
+    harness.stop().await;
+    assert_eq!(origin.connections(), 0);
+
+    let approver = Answering::new(Answer::Deny { note: None });
+    let mut harness = Harness::start(Setup {
+        mode: NetworkMode::Ask,
+        approver: approver.clone(),
+        resolver,
+        classify: |_| false,
+        allow_text: listed(&authority),
+        ..Setup::default()
+    });
+    assert!(get_through_tunnel(&harness.socket, &authority).await.ends_with("hello"));
+    assert!(approver.questions().is_empty());
+    assert_eq!(harness.net_records(1).await[0].by, "rule_always");
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn an_allow_file_without_ports_still_loads_and_its_hosts_cover_plain_http_to_any_port() {
+    let origin = Origin::start().await;
+    let approver = Answering::new(Answer::Deny { note: None });
+    let allow_text = Some("[always]\nprograms = [\"yara\"]\nhosts = [\"127.0.0.1\", \".lab.internal\"]\n".to_string());
+    let mut harness = Harness::start(Setup { approver: approver.clone(), allow_text, ..Setup::default() });
+    assert!(get(&harness.socket, &origin.authority()).await.ends_with("hello"));
+    assert!(approver.questions().is_empty());
+    assert_eq!(harness.net_records(1).await[0].by, "rule_always");
     harness.stop().await;
 }
 
@@ -728,7 +820,7 @@ async fn a_body_that_ends_early_is_answered_400_and_logged_as_invalid() {
 #[tokio::test]
 async fn every_connection_is_logged_with_bytes_and_duration() {
     let origin = Origin::start().await;
-    let mut harness = Harness::start(Setup { allow_text: listed("127.0.0.1"), ..Setup::default() });
+    let mut harness = Harness::start(Setup { allow_text: listed(&origin.authority()), ..Setup::default() });
     let (mut stream, head) = open_tunnel(&harness.socket, &origin.authority()).await;
     assert_eq!(head, ESTABLISHED);
     let request = b"GET / HTTP/1.1\r\nHost: origin\r\n\r\n";
@@ -780,7 +872,7 @@ async fn with_mode_off_or_the_triage_profile_every_connection_is_denied() {
             mode,
             profile,
             approver: approver.clone(),
-            allow_text: listed("127.0.0.1"),
+            allow_text: listed(&origin.authority()),
             ..Setup::default()
         });
         let transcript = get_through_tunnel(&harness.socket, &origin.authority()).await;
@@ -796,7 +888,7 @@ async fn with_mode_off_or_the_triage_profile_every_connection_is_denied() {
 #[tokio::test]
 async fn stopping_the_proxy_closes_open_tunnels() {
     let origin = Origin::start().await;
-    let mut harness = Harness::start(Setup { allow_text: listed("127.0.0.1"), ..Setup::default() });
+    let mut harness = Harness::start(Setup { allow_text: listed(&origin.authority()), ..Setup::default() });
     let (mut tunnel, head) = open_tunnel(&harness.socket, &origin.authority()).await;
     assert_eq!(head, ESTABLISHED);
     let mut silent = UnixStream::connect(&harness.socket).await.unwrap();

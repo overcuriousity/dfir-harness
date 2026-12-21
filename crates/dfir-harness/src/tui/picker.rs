@@ -25,7 +25,8 @@ pub enum PickerKind {
 
 pub struct Picker<T> {
     title: &'static str,
-    rows: Vec<(String, T)>,
+    /// A row without a value is shown but cannot be chosen.
+    rows: Vec<(String, Option<T>)>,
     filter: String,
     /// An index among the rows the filter leaves.
     selected: usize,
@@ -33,11 +34,15 @@ pub struct Picker<T> {
 
 impl<T> Picker<T> {
     pub fn new(title: &'static str, rows: Vec<(String, T)>, selected: usize) -> Picker<T> {
+        Picker::with_unchoosable(title, rows.into_iter().map(|(label, value)| (label, Some(value))).collect(), selected)
+    }
+
+    pub fn with_unchoosable(title: &'static str, rows: Vec<(String, Option<T>)>, selected: usize) -> Picker<T> {
         Picker { title, rows, filter: String::new(), selected }
     }
 
     /// The rows whose text holds the filter, whatever the case.
-    pub fn visible(&self) -> Vec<&(String, T)> {
+    pub fn visible(&self) -> Vec<&(String, Option<T>)> {
         let wanted = self.filter.to_lowercase();
         self.rows.iter().filter(|(label, _)| label.to_lowercase().contains(&wanted)).collect()
     }
@@ -53,7 +58,7 @@ impl<T> Picker<T> {
     }
 
     pub fn chosen(&self) -> Option<&T> {
-        self.visible().get(self.selected).map(|(_, value)| value)
+        self.visible().get(self.selected).and_then(|(_, value)| value.as_ref())
     }
 }
 
@@ -83,12 +88,19 @@ impl App {
                         let created = DateTime::parse_from_rfc3339(&session.created_utc)
                             .map(|time| time.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
                             .unwrap_or_else(|_| one_line(&session.created_utc));
-                        let prompt = one_line(session.first_prompt.as_deref().unwrap_or(""));
-                        let label = format!("{created}  {:>4} entries  {prompt}", session.entries);
-                        (label, Action::Resume(session.dir))
+                        match &session.unreadable {
+                            Some(why) => {
+                                (format!("{created}  {:>4} entries  unreadable: {}", "?", one_line(why)), None)
+                            }
+                            None => {
+                                let prompt = one_line(session.first_prompt.as_deref().unwrap_or(""));
+                                let label = format!("{created}  {:>4} entries  {prompt}", session.entries);
+                                (label, Some(Action::Resume(session.dir)))
+                            }
+                        }
                     })
                     .collect();
-                Picker::new("Resume a session", rows, 0)
+                Picker::with_unchoosable("Resume a session", rows, 0)
             }
         });
     }
@@ -99,8 +111,18 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.picker = None,
-            KeyCode::Char('c') if ctrl => self.picker = None,
+            KeyCode::Char('c') if ctrl => {
+                self.picker = None;
+                // Before any session the picker is all there is: Ctrl+C leaves, where Esc opens a new session.
+                if !self.session_open {
+                    return Some(vec![Action::Quit]);
+                }
+            }
             KeyCode::Enter => {
+                let unchoosable = picker.visible().get(picker.selected).is_some_and(|(_, value)| value.is_none());
+                if unchoosable {
+                    return Some(Vec::new());
+                }
                 let chosen = picker.chosen().cloned();
                 self.picker = None;
                 return Some(chosen.into_iter().collect());
@@ -138,9 +160,12 @@ impl App {
                     .enumerate()
                     .skip(top)
                     .take(room)
-                    .map(|(at, (label, _))| {
-                        let (mark, style) =
-                            if at == picker.selected { ("› ", theme.selection) } else { ("  ", theme.plain) };
+                    .map(|(at, (label, value))| {
+                        let (mark, style) = match (at == picker.selected, value) {
+                            (true, _) => ("› ", theme.selection),
+                            (false, None) => ("  ", theme.dim),
+                            (false, Some(_)) => ("  ", theme.plain),
+                        };
                         Line::from(vec![Span::styled(mark, theme.accent), Span::styled(cut(label, inner), style)])
                     })
                     .collect();
@@ -297,7 +322,30 @@ mod tests {
             workdir: "/work".into(),
             entries,
             first_prompt: prompt.map(str::to_owned),
+            unreadable: None,
         }
+    }
+
+    fn local(utc: &str) -> String {
+        DateTime::parse_from_rfc3339(utc).unwrap().with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string()
+    }
+
+    #[test]
+    fn an_unreadable_session_is_listed_with_its_reason_and_cannot_be_chosen() {
+        let mut app = app();
+        let mut broken = session("b", "2026-11-16T09:31:05.000Z", 0, None);
+        broken.unreadable = Some("log.jsonl line 2: unknown field `not`".into());
+        app.open_picker(PickerKind::Resume(vec![broken, session("a", "2026-11-15T17:02:00.000Z", 7, None)]));
+        let shown = screen(&app, 90, 10);
+        let row = format!(
+            "› {}     ? entries  unreadable: log.jsonl line 2: unknown field `not`",
+            local("2026-11-16T09:31:05.000Z")
+        );
+        assert!(shown.contains(&row), "{shown}");
+        assert!(press(&mut app, [key(KeyCode::Enter)]).is_empty(), "the unreadable session is not chosen");
+        assert!(screen(&app, 90, 10).contains("Resume a session"), "the picker stays open");
+        let chosen = press(&mut app, [key(KeyCode::Down), key(KeyCode::Enter)]);
+        assert_eq!(chosen, [Action::Resume("/data/sessions/a".into())]);
     }
 
     #[test]
@@ -317,6 +365,20 @@ mod tests {
         assert!(shown.contains(&format!("Resume a session  filter:\n{first}\n{second}\n")), "{shown}");
         let chosen = press(&mut app, [key(KeyCode::Down), key(KeyCode::Enter)]);
         assert_eq!(chosen, [Action::Resume("/data/sessions/a".into())]);
+    }
+
+    #[test]
+    fn the_wheel_moves_the_selection_of_an_open_picker_and_not_the_transcript() {
+        let mut app = app();
+        let sessions =
+            vec![session("b", "2026-11-16T09:31:05.000Z", 40, None), session("a", "2026-11-15T17:02:00.000Z", 7, None)];
+        feed(&mut app, [user(&"a long question\n".repeat(60))]);
+        app.open_picker(PickerKind::Resume(sessions));
+        screen(&app, 70, 10);
+        app.wheel(-3);
+        assert_eq!(app.scroll_top, None, "the transcript still follows the end");
+        app.wheel(3);
+        assert_eq!(press(&mut app, [key(KeyCode::Enter)]), [Action::Resume("/data/sessions/a".into())]);
     }
 
     #[test]

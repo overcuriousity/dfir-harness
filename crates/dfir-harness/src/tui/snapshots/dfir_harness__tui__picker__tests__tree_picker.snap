@@ -4,8 +4,6 @@ expression: "screen(&app, 60, 14)"
 ---
 
 
-
-
 ────────────────────────────────────────────────────────────
 Continue from  filter:
   ● session
@@ -14,5 +12,7 @@ Continue from  filter:
       Which packer?
     ● → exec strings a.bin
 ›   ● An installer␛[2J.
+────────────────────────────────────────────────────────────
 ›
 ○ ready · local · 31% of 65k · ● sandbox full · net public
+session 0000 · 12 entries

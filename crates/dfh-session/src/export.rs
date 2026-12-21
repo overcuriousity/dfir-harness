@@ -1,8 +1,8 @@
 //! The export folder: a sealed copy of a session that verifies on its own, with `verify.py` and the signers' keys.
 
-use crate::log::writable_session_id;
+use crate::log::{hold_lock, writable_session_id};
 use crate::seal::read_seals;
-use crate::verify::file_digest;
+use crate::verify::{file_digest, is_signed_export_seal};
 use crate::{Result, SealReason, SessionError, Signing, seal};
 use std::path::{Path, PathBuf};
 
@@ -29,10 +29,18 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> SessionError + '_ {
 }
 
 /// Seals the session (reason `export`), then writes `out_dir`: `session/`, `keys/<fingerprint>.asc`, `verify.py`,
-/// `MANIFEST.sha256` and, when the key can sign, `MANIFEST.sha256.asc`. A non-empty `out_dir` is refused before
-/// anything is written.
+/// `MANIFEST.sha256` and, when the key can sign, `MANIFEST.sha256.asc`. A session open in another process and a
+/// non-empty `out_dir` are refused before anything is written.
 pub fn export(session_dir: &Path, out_dir: &Path, signing: &Signing) -> Result<ExportOutcome> {
-    writable_session_id(session_dir)?;
+    let id = writable_session_id(session_dir)?;
+    // held until the export is written: entries appended meanwhile would be copied but not sealed, and a log copied
+    // while a line is written would end in a fragment
+    let _lock = hold_lock(session_dir).map_err(|error| match error {
+        SessionError::Locked(_) => SessionError::Refused(format!(
+            "The session {id} is open in another process; close it there and export again."
+        )),
+        other => other,
+    })?;
     match std::fs::read_dir(out_dir) {
         Ok(mut entries) => {
             if entries.next().is_some() {
@@ -103,9 +111,20 @@ pub fn export(session_dir: &Path, out_dir: &Path, signing: &Signing) -> Result<E
         },
         _ => None,
     };
-    if let Some(signature) = &signature {
-        let path = out_dir.join(MANIFEST_SIGNATURE);
-        std::fs::write(&path, signature).map_err(io(&path))?;
+    match &signature {
+        Some(signature) => {
+            let path = out_dir.join(MANIFEST_SIGNATURE);
+            std::fs::write(&path, signature).map_err(io(&path))?;
+        }
+        None => {
+            if read_seals(&session_copy.join("seals")).iter().flatten().any(is_signed_export_seal) {
+                warnings.push(
+                    "The session was exported signed before, so verify fails this export's unsigned manifest; \
+                     export again with the key."
+                        .into(),
+                );
+            }
+        }
     }
     Ok(ExportOutcome {
         out_dir: out_dir.to_path_buf(),

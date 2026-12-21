@@ -332,6 +332,18 @@ mod tests {
     }
 
     #[test]
+    fn host_rules_with_and_without_a_port_load_side_by_side() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("allow.toml");
+        fs::write(&path, SPEC_EXAMPLE).unwrap();
+        let file = AllowFile::open(&path, Path::new("/home/alice/inv-42"));
+        file.add(Scope::Always, Rule::Host("git.lab.internal:2222".into())).unwrap();
+        file.add(Scope::Always, Rule::Host("[fd00::5]:22".into())).unwrap();
+        let hosts = file.load().unwrap().always.hosts;
+        assert_eq!(hosts, strings(&["gitlab.lab.internal", "git.lab.internal:2222", "[fd00::5]:22"]));
+    }
+
+    #[test]
     fn the_file_is_replaced_in_one_step_with_mode_0600() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("allow.toml");

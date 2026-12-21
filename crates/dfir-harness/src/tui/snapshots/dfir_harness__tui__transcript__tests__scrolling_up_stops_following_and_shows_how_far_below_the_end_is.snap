@@ -3,12 +3,12 @@ source: crates/dfir-harness/src/tui/transcript.rs
 expression: shown
 ---
 
-› message 20
-
 › message 21
 
 › message 22
 
 › message 23                 ↓ 14 lines
+────────────────────────────────────────
 ›
 ○ ready · local · 31% of 65k
+session 0000 · 12 entries

@@ -196,6 +196,24 @@ pub fn cases() -> Vec<Case> {
             ..BASE
         },
         Case {
+            name: "an_entry_of_another_format_version",
+            prepare: |entries| entries[2]["v"] = json!(2),
+            fails: &["entry_version"],
+            ..BASE
+        },
+        Case {
+            name: "an_id_used_twice",
+            prepare: |entries| entries[5]["id"] = json!("a0000002"),
+            fails: &["entry_id"],
+            ..BASE
+        },
+        Case {
+            name: "a_first_entry_that_is_not_the_session_entry",
+            prepare: |entries| entries[0]["type"] = json!("message"),
+            fails: &["entry_first"],
+            ..BASE
+        },
+        Case {
             name: "a_session_entry_naming_another_session",
             prepare: |entries| entries[0]["data"]["session_id"] = json!("6f1c2a3e-0000-4000-8000-0000000000aa"),
             fails: &["entry_session"],

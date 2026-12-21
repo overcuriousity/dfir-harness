@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use dfh_agent::{Answer, Question, QuestionKind, is_private};
 use ratatui::Frame;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Clear;
 
@@ -13,13 +14,15 @@ use super::input::Input;
 use super::keys::Action;
 use super::state::{App, command_line};
 use super::text::{one_line, width, wrap};
-use super::theme::Status;
+use super::theme::{Status, Theme};
 
 /// Keys that were on their way when the dialog appeared must not answer it.
 const GUARD: Duration = Duration::from_millis(500);
 /// How long the proxy waits for the answer to a connection (spec 5.5).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
-const CHOICES: &str = "[o] once   [d] always in this directory   [a] always   [n] no   [e] no, with a note";
+/// The keys that answer a question, and what each means.
+const CHOICES: [(&str, &str); 5] =
+    [("o", "once"), ("d", "always in this directory"), ("a", "always"), ("n", "deny"), ("e", "deny with note")];
 
 pub struct Dialog {
     question: Question,
@@ -141,14 +144,25 @@ impl App {
         Some(vec![Action::Answer { id, answer }])
     }
 
-    /// Draws the question over the lower rows of `area`: its title, its details (scrolling when they are many)
-    /// and the choices, which are always in view.
+    /// The mouse wheel over an open question scrolls its details; `false` when none is open.
+    pub(super) fn dialog_wheel(&mut self, rows: i32) -> bool {
+        let (_, end) = self.dialog_page.get();
+        let Some(dialog) = self.dialogs.front_mut() else { return false };
+        let moved = usize::try_from(rows.unsigned_abs()).unwrap_or(usize::MAX);
+        dialog.scroll =
+            if rows < 0 { dialog.scroll.min(end).saturating_sub(moved) } else { dialog.scroll.saturating_add(moved) }
+                .min(end);
+        true
+    }
+
+    /// Draws the question in a box over the lower rows of `area`: its title on the frame, its details as
+    /// labelled fields (scrolling when they are many) and the choices, which are always in view.
     pub(super) fn draw_dialog(&self, frame: &mut Frame, area: Rect) {
         let Some(dialog) = self.dialogs.front() else { return };
         let theme = &self.theme;
         // Until the details are drawn below, the question counts as not shown.
         self.dialog_shown.set(false);
-        if area.height < 4 || area.width < 4 {
+        if area.height < 4 || area.width < 4 + LABEL as u16 {
             if area.height > 0 {
                 let y = area.y + area.height - 1;
                 frame.render_widget(Clear, Rect { y, height: 1, ..area });
@@ -160,9 +174,8 @@ impl App {
             }
             return;
         }
-        let inner = area.width.saturating_sub(2);
-        let styled = |row: String, style| Line::from(vec![Span::raw("  "), Span::styled(row, style)]);
-        let indented = |row: String| styled(row, theme.plain);
+        // Inside the frame and a column of padding on each side.
+        let inner = usize::from(area.width) - 4;
         let question = &dialog.question;
         let detail = &question.detail;
         let mut details: Vec<Line> = Vec::new();
@@ -170,69 +183,71 @@ impl App {
             QuestionKind::Exec => {
                 let program = one_line(detail["program"].as_str().unwrap_or(""));
                 let named = one_line(&question.subject);
-                if width(&named) + width(&program) + 2 <= usize::from(inner) {
-                    details.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(named, theme.user),
-                        Span::styled(format!("  {program}"), theme.dim),
-                    ]));
+                if width(&named) + width(&program) + 2 <= inner - LABEL {
+                    let value = vec![Span::styled(named, theme.user), Span::styled(format!("  {program}"), theme.dim)];
+                    details.push(Line::from([vec![label("program", theme)], value].concat()));
                 } else {
-                    details.extend(wrap(&named, inner).into_iter().map(|row| styled(row, theme.user)));
-                    details.extend(wrap(&program, inner).into_iter().map(|row| styled(row, theme.dim)));
+                    details.extend(field("program", &named, theme.user, inner, theme));
+                    details.extend(field("", &program, theme.dim, inner, theme));
                 }
                 let argv = detail["argv"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let command = one_line(&command_line(argv.iter().map(|arg| arg.as_str().unwrap_or("?"))));
-                details.extend(wrap(&command, inner).into_iter().map(indented));
-                let network = if detail["network"].as_bool() == Some(true) { "network" } else { "no network" };
-                let place = match self.workdir.as_str() {
-                    "" => network.to_owned(),
-                    workdir => format!("in {} · {network}", one_line(workdir)),
+                details.extend(field("command", &command, theme.plain, inner, theme));
+                if !self.workdir.is_empty() {
+                    details.extend(field("in", &one_line(&self.workdir), theme.plain, inner, theme));
+                }
+                let (network, style) = match detail["network"].as_bool() {
+                    Some(true) => ("allowed", theme.attention),
+                    _ => ("none", theme.plain),
                 };
-                details.extend(wrap(&place, inner).into_iter().map(|row| Line::styled(format!("  {row}"), theme.dim)));
+                details.extend(field("network", network, style, inner, theme));
                 "Run a program?"
             }
             QuestionKind::Connect => {
-                details
-                    .extend(wrap(&one_line(&question.subject), inner).into_iter().map(|row| styled(row, theme.user)));
-                for address in detail["addresses"].as_array().map(Vec::as_slice).unwrap_or_default() {
+                details.extend(field("host", &one_line(&question.subject), theme.user, inner, theme));
+                let addresses = detail["addresses"].as_array().map(Vec::as_slice).unwrap_or_default();
+                for (at, address) in addresses.iter().enumerate() {
                     let address = address.as_str().unwrap_or("?");
-                    let mut row = vec![Span::raw("  "), Span::styled(one_line(address), theme.plain)];
-                    if address.parse().is_ok_and(is_private) {
-                        row.push(Span::styled(format!("  {} ", Status::Attention.symbol()), theme.attention));
-                        row.push(Span::styled("private", theme.plain));
+                    // The mark goes first so that no width of terminal cuts it off.
+                    let mark = address
+                        .parse()
+                        .is_ok_and(is_private)
+                        .then(|| format!("{} private  ", Status::Attention.symbol()));
+                    let lead = mark.as_deref().map_or(0, width);
+                    let columns = u16::try_from(inner.saturating_sub(LABEL + lead)).unwrap_or(u16::MAX);
+                    for (row_at, row) in wrap(&one_line(address), columns).into_iter().enumerate() {
+                        let mut spans = vec![label(if at == 0 && row_at == 0 { "address" } else { "" }, theme)];
+                        match (&mark, row_at) {
+                            (Some(mark), 0) => spans.push(Span::styled(mark.clone(), theme.attention)),
+                            _ => spans.push(Span::raw(" ".repeat(lead))),
+                        }
+                        spans.push(Span::styled(row, theme.plain));
+                        details.push(Line::from(spans));
                     }
-                    details.push(Line::from(row));
                 }
                 let left = CONNECT_TIMEOUT.saturating_sub(self.clock.duration_since(dialog.received)).as_secs();
-                details.push(Line::styled(format!("  answer within {left} s"), theme.dim));
+                let style = if left <= 10 { theme.attention } else { theme.plain };
+                details.extend(field("answer", &format!("within {left} s"), style, inner, theme));
                 "Allow a connection?"
             }
         };
-        let mut head = vec![
-            Span::styled(format!("{} ", Status::Attention.symbol()), theme.attention),
-            Span::styled(title, theme.user),
-        ];
-        if self.dialogs.len() > 1 {
-            head.push(Span::styled(format!(" (1 of {})", self.dialogs.len()), theme.plain));
-        }
-        let tag = format!("{} · {}", one_line(&question.id), one_line(&question.call));
-        let used: usize = head.iter().map(|span| width(&span.content)).sum();
-        let gap = usize::from(area.width).saturating_sub(used + width(&tag)).max(2);
-        head.push(Span::styled(format!("{}{tag}", " ".repeat(gap)), theme.dim));
         let mut foot: Vec<Line> = Vec::new();
         let mut cursor = None;
         match &dialog.note {
-            None => foot.extend(wrap(CHOICES, inner).into_iter().map(indented)),
+            None => foot.extend(choices(theme, inner)),
             Some(note) => {
-                let lead = "  note: ";
-                let shown = note.text();
-                cursor = Some(width(lead) + note.cursor_position(u16::MAX).0);
-                foot.push(Line::from(vec![Span::styled(lead, theme.dim), Span::styled(shown, theme.plain)]));
-                foot.push(Line::styled("  Enter sends the denial · Esc goes back", theme.dim));
+                cursor = Some(LABEL + note.cursor_position(u16::MAX).0);
+                foot.push(Line::from(vec![label("note", theme), Span::styled(note.text(), theme.plain)]));
+                foot.push(Line::from(vec![
+                    key_chip("Enter", theme),
+                    Span::styled(" deny with this note   ", theme.plain),
+                    key_chip("Esc", theme),
+                    Span::styled(" back", theme.plain),
+                ]));
             }
         }
-        // A rule, the title, the details that fit, the choices.
-        let fixed = 2 + foot.len();
+        // The top of the frame with the title, the details that fit, a rule, the choices, the bottom.
+        let fixed = 3 + foot.len();
         let room = usize::from(area.height).saturating_sub(fixed);
         if room == 0 {
             // The choices alone would ask for an answer to something unseen.
@@ -241,7 +256,7 @@ impl App {
                 Span::styled("Enlarge the terminal to see what is asked.", theme.plain),
             ])];
         }
-        let fixed = 2 + foot.len();
+        let fixed = 3 + foot.len();
         let shown = details.len().min(room);
         self.dialog_shown.set(shown > 0);
         let top = dialog.scroll.min(details.len() - shown);
@@ -250,30 +265,113 @@ impl App {
         let over = Rect { x: area.x, y: area.y + area.height - height, width: area.width, height };
         frame.render_widget(Clear, over);
         let below = details.len() - top - shown;
+        let span = usize::from(over.width) - 2;
+        let edge = theme.attention;
         let buffer = frame.buffer_mut();
-        let rule = "─".repeat(usize::from(over.width));
-        buffer.set_stringn(over.x, over.y, rule, usize::from(over.width), theme.dim);
-        let mut rows = vec![Line::from(head)];
-        rows.extend(details[top..top + shown].iter().cloned());
-        rows.extend(foot);
-        for (y, line) in (over.y + 1..over.y + over.height).zip(&rows) {
-            buffer.set_line(over.x, y, line, over.width);
+        // The title sits on the frame: `╭─ ▲ Run a program? (1 of 2) ──── a3 · t12 ─╮`.
+        let mut head = vec![
+            Span::styled("╭─ ", edge),
+            Span::styled(format!("{} ", Status::Attention.symbol()), theme.attention),
+            Span::styled(title, theme.user),
+        ];
+        if self.dialogs.len() > 1 {
+            head.push(Span::styled(format!(" (1 of {})", self.dialogs.len()), theme.plain));
         }
-        // The note is the first row below the details.
-        let note_row = over.y + 2 + u16::try_from(shown).unwrap_or(0);
-        // On the rule, so that it covers none of the details.
-        if below > 0 {
-            let note = format!(" ↓ {below} line{} ", if below == 1 { "" } else { "s" });
-            let wide = u16::try_from(width(&note)).unwrap_or(u16::MAX).min(over.width);
-            buffer.set_stringn(over.x + over.width - wide, over.y, note, usize::from(wide), theme.dim);
+        head.push(Span::raw(" "));
+        let tag = format!(" {} · {} ", one_line(&question.id), one_line(&question.call));
+        let used: usize = head.iter().map(|span| width(&span.content)).sum();
+        let tag = if used + width(&tag) + 2 <= usize::from(over.width) { tag } else { String::new() };
+        let rule = usize::from(over.width).saturating_sub(used + width(&tag) + 2);
+        head.extend([Span::styled("─".repeat(rule), edge), Span::styled(tag, theme.dim), Span::styled("─╮", edge)]);
+        buffer.set_line(over.x, over.y, &Line::from(head), over.width);
+        let boxed = |line: &Line<'static>| -> Line<'static> {
+            let mut spans = vec![Span::styled("│ ", edge)];
+            spans.extend(line.spans.iter().cloned());
+            let used = line.width().min(inner);
+            spans.push(Span::raw(" ".repeat(inner - used)));
+            Line::from(spans)
+        };
+        let mut y = over.y + 1;
+        let bottom = over.y + over.height - 1;
+        for line in &details[top..top + shown] {
+            buffer.set_line(over.x, y, &boxed(line), over.width - 1);
+            buffer.set_stringn(over.x + over.width - 1, y, "│", 1, edge);
+            y += 1;
         }
+        if y < bottom {
+            let mut rule = format!("├{}┤", "─".repeat(span));
+            if below > 0 {
+                let note = format!(" ↓ {below} line{} ", if below == 1 { "" } else { "s" });
+                let keep = span.saturating_sub(width(&note) + 1);
+                rule = format!("├{}{note}─┤", "─".repeat(keep));
+            }
+            buffer.set_stringn(over.x, y, rule, usize::from(over.width), edge);
+            y += 1;
+        }
+        let note_row = y;
+        for line in &foot {
+            if y >= bottom {
+                break;
+            }
+            buffer.set_line(over.x, y, &boxed(line), over.width - 1);
+            buffer.set_stringn(over.x + over.width - 1, y, "│", 1, edge);
+            y += 1;
+        }
+        buffer.set_stringn(over.x, bottom, format!("╰{}╯", "─".repeat(span)), usize::from(over.width), edge);
         if let Some(column) = cursor
-            && note_row < over.y + over.height
+            && note_row < bottom
         {
-            let x = u16::try_from(column).unwrap_or(u16::MAX).min(over.width - 1);
-            frame.set_cursor_position((over.x + x, note_row));
+            let x = u16::try_from(column).unwrap_or(u16::MAX).min(over.width - 3);
+            frame.set_cursor_position((over.x + 2 + x, note_row));
         }
     }
+}
+
+/// The width of a field's label column.
+const LABEL: usize = 9;
+
+/// A field's label, padded to the label column.
+fn label(name: &str, theme: &Theme) -> Span<'static> {
+    Span::styled(format!("{name:<LABEL$}"), theme.dim)
+}
+
+/// `value` wrapped beside its label, its later rows under the first.
+fn field(name: &str, value: &str, style: Style, inner: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let columns = u16::try_from(inner.saturating_sub(LABEL)).unwrap_or(u16::MAX);
+    wrap(value, columns)
+        .into_iter()
+        .enumerate()
+        .map(|(at, row)| Line::from(vec![label(if at == 0 { name } else { "" }, theme), Span::styled(row, style)]))
+        .collect()
+}
+
+/// A key as it is pressed, set apart from the words beside it.
+fn key_chip(key: &str, theme: &Theme) -> Span<'static> {
+    Span::styled(format!(" {key} "), theme.selection)
+}
+
+/// The answers, each a key and its meaning, on as many rows as they need; one is never split.
+fn choices(theme: &Theme, inner: usize) -> Vec<Line<'static>> {
+    let mut rows: Vec<Line> = Vec::new();
+    let mut row: Vec<Span> = Vec::new();
+    let mut used = 0;
+    for (key, meaning) in CHOICES {
+        let wide = width(key) + 2 + 1 + width(meaning);
+        let gap = if row.is_empty() { 0 } else { 3 };
+        if !row.is_empty() && used + gap + wide > inner {
+            rows.push(Line::from(std::mem::take(&mut row)));
+            used = 0;
+        }
+        if !row.is_empty() {
+            row.push(Span::raw("   "));
+            used += 3;
+        }
+        row.push(key_chip(key, theme));
+        row.push(Span::styled(format!(" {meaning}"), theme.plain));
+        used += wide;
+    }
+    rows.push(Line::from(row));
+    rows
 }
 
 #[cfg(test)]
@@ -321,6 +419,11 @@ mod tests {
         vec![Action::Answer { id: id.into(), answer }]
     }
 
+    /// The dialog's rows without its frame and padding, joined: what wrapped reads as one again.
+    fn unboxed(shown: &str) -> String {
+        shown.lines().map(|row| row.trim_matches(|c| c == '│' || c == ' ')).collect()
+    }
+
     const DOTNET: [&str; 6] = ["dotnet", "./tools/ilspycmd.dll", "-o", "out dir", "sample.dll", ""];
 
     #[test]
@@ -346,17 +449,49 @@ mod tests {
             assert!(seen.contains(argument.as_str()), "{argument} was never shown");
         }
         let end = screen(&app, 60, 16);
-        assert!(end.contains("argument-200") && end.contains("[o] once"), "{end}");
+        assert!(end.contains("argument-200") && end.contains(" o  once"), "{end}");
         press_at(&mut app, [key(KeyCode::PageUp), key(KeyCode::Up)], later);
         assert!(!screen(&app, 60, 16).contains("argument-200"));
     }
 
     #[test]
+    fn the_wheel_scrolls_the_details_of_an_open_question_and_not_the_transcript() {
+        let arguments: Vec<String> = (1..=200).map(|n| format!("argument-{n}")).collect();
+        let mut argv = vec!["yara"];
+        argv.extend(arguments.iter().map(String::as_str));
+        let (mut app, _) = asked([user(&"a long question\n".repeat(60)), exec("a1", &argv)]);
+        let before = screen(&app, 60, 16);
+        app.wheel(3);
+        assert_ne!(screen(&app, 60, 16), before);
+        app.wheel(-3);
+        assert_eq!(screen(&app, 60, 16), before);
+        assert_eq!(app.scroll_top, None, "the transcript still follows the end");
+    }
+
+    #[test]
     fn a_connect_question_shows_the_addresses_and_marks_private_ones() {
         let (mut app, later) = asked([connect("a4")]);
-        assert_snapshot!("connect", screen(&app, 90, 12));
+        assert_snapshot!("connect", screen(&app, 90, 14));
         app.on_tick(later - Duration::from_millis(600) + Duration::from_secs(20));
-        assert!(screen(&app, 90, 12).contains("answer within 40 s"), "{}", screen(&app, 90, 12));
+        assert!(screen(&app, 90, 14).contains("answer   within 40 s"), "{}", screen(&app, 90, 14));
+    }
+
+    #[test]
+    fn a_private_address_keeps_its_mark_in_a_narrow_terminal() {
+        let detail = json!({"addresses": ["fd00:1234:5678:9abc:def0:1234:5678:9abc"]});
+        let question = Question {
+            id: "a5".into(),
+            kind: QuestionKind::Connect,
+            call: "t14".into(),
+            subject: "nas".into(),
+            detail,
+        };
+        let (app, _) = asked([Event::ApprovalRequest { question }]);
+        for columns in [30, 50, 62] {
+            let shown = screen(&app, columns, 24);
+            assert!(shown.contains("▲ private"), "{shown}");
+            assert!(unboxed(&shown).contains("fd00:1234:5678:9abc:def0:1234:5678:9abc"), "{shown}");
+        }
     }
 
     #[test]
@@ -439,7 +574,7 @@ mod tests {
         let shown = screen(&app, 90, 14);
         assert!(shown.contains("Run a program? (1 of 2)") && !shown.contains("Allow a connection?"), "{shown}");
         assert_eq!(press_at(&mut app, [key(KeyCode::Char('o'))], later), answer("a1", Answer::Once));
-        assert!(screen(&app, 90, 14).contains("▲ Allow a connection?  "));
+        assert!(screen(&app, 90, 14).contains("▲ Allow a connection? ─"));
         // The key that answered the first must not answer the second by repeating.
         assert!(press_at(&mut app, [key(KeyCode::Char('o'))], later + Duration::from_millis(100)).is_empty());
         let sent = press_at(&mut app, [key(KeyCode::Char('n'))], later + Duration::from_millis(700));
@@ -501,14 +636,14 @@ mod tests {
             detail: json!({"addresses": ["203.0.113.9"]}),
         };
         let (app, _) = asked([Event::ApprovalRequest { question }]);
-        let shown = screen(&app, 80, 16).replace("\n  ", "");
+        let shown = unboxed(&screen(&app, 80, 16));
         assert!(shown.contains("aaaa.evil.example:443"), "{shown}");
         let long = format!("/opt/{}/bin/tool", "deep/".repeat(30));
         let detail = json!({"argv": [long, "x"], "program": long, "network": false});
         let question =
             Question { id: "a2".into(), kind: QuestionKind::Exec, call: "t2".into(), subject: long.clone(), detail };
         let (app, _) = asked([Event::ApprovalRequest { question }]);
-        let shown = screen(&app, 80, 24).replace("\n  ", "");
+        let shown = unboxed(&screen(&app, 80, 24));
         assert_eq!(shown.matches("deep//bin/tool").count(), 3, "subject, program and command line:\n{shown}");
     }
 }

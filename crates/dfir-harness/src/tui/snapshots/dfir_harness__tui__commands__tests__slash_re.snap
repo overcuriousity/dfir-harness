@@ -7,10 +7,10 @@ expression: "screen(&app, 60, 12)"
 
 
 
-
-
 ────────────────────────────────────────────────────────────
 Commands
   /resume   open another session
+────────────────────────────────────────────────────────────
 › /re
 ○ ready · local · 31% of 65k · ● sandbox full · net public
+session 0000 · 12 entries
