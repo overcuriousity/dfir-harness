@@ -20,7 +20,8 @@ pub fn run(context: &Context) -> Result<i32> {
 }
 
 /// One line per session of `workdir` (canonical): the first eight characters of its id, when it was created in
-/// local time, its number of entries and the start of its first prompt.
+/// local time, its number of entries and the start of its first prompt; for a session whose log cannot be read,
+/// `?` entries and why.
 pub fn listing(sessions_root: &Path, workdir: &Path) -> Result<String> {
     let sessions = list_sessions(sessions_root, Some(workdir))?;
     if sessions.is_empty() {
@@ -32,8 +33,14 @@ pub fn listing(sessions_root: &Path, workdir: &Path) -> Result<String> {
         let created = DateTime::parse_from_rfc3339(&session.created_utc)
             .map(|time| time.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|_| term::line(&session.created_utc));
-        let prompt = clip(&term::line(session.first_prompt.as_deref().unwrap_or("")));
-        out.push_str(format!("{id:<8}  {created:<16}  {:>7}  {prompt}", session.entries).trim_end());
+        let line = match &session.unreadable {
+            Some(why) => format!("{id:<8}  {created:<16}  {:>7}  unreadable: {}", "?", term::line(why)),
+            None => {
+                let prompt = clip(&term::line(session.first_prompt.as_deref().unwrap_or("")));
+                format!("{id:<8}  {created:<16}  {:>7}  {prompt}", session.entries)
+            }
+        };
+        out.push_str(line.trim_end());
         out.push('\n');
     }
     Ok(out)

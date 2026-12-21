@@ -291,6 +291,9 @@ pub struct SessionInfo {
     pub workdir: String,
     pub entries: u64,
     pub first_prompt: Option<String>,
+    /// Why the log cannot be read, for a session that cannot be resumed; `created_utc` then comes from the
+    /// directory name, and `entries` is 0.
+    pub unreadable: Option<String>,
 }
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -347,14 +350,57 @@ pub(crate) fn writable_session_id(dir: &Path) -> Result<String> {
     })
 }
 
+/// The entries of a session's log for its listing, or why they cannot be read, naming the log by its file name.
+fn listed_entries(session_dir: &Path) -> std::result::Result<Vec<Entry>, String> {
+    let bytes = std::fs::read(session_dir.join(LOG)).map_err(|error| format!("{LOG} cannot be read: {error}"))?;
+    let (lines, _) = split_log(&bytes);
+    match parse_lines(&lines, Path::new(LOG)) {
+        Ok(parsed) => Ok(parsed.into_iter().map(|(entry, _)| entry).collect()),
+        Err(SessionError::Malformed(why)) => Err(why),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// `2026-11-12T10:40:00.417Z` from `20261112T104000417Z`, the form `is_compact_utc` accepts.
+fn utc_of_compact(compact: &str) -> String {
+    let part = |range: std::ops::Range<usize>| compact.get(range).unwrap_or_default();
+    format!(
+        "{}-{}-{}T{}:{}:{}.{}Z",
+        part(0..4),
+        part(4..6),
+        part(6..8),
+        part(9..11),
+        part(11..13),
+        part(13..15),
+        part(15..18)
+    )
+}
+
 /// The sessions of `workdir`, or of every directory, newest first. A session whose log cannot be read or does not
-/// parse is left out, so that one broken session does not hide the others; `resolve_session` still finds it by
-/// its id, and `verify` says what is wrong with it.
+/// parse is listed with the reason in `unreadable`, so that one broken session neither hides the others nor
+/// disappears; `verify` says what is wrong with it.
 pub fn list_sessions(sessions_root: &Path, workdir: Option<&Path>) -> Result<Vec<SessionInfo>> {
     let mut sessions = Vec::new();
     for dir in session_dirs(sessions_root, workdir) {
         let Some(id) = session_id(&dir) else { continue };
-        let Ok(entries) = read_entries(&dir) else { continue };
+        let workdir =
+            dir.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let entries = match listed_entries(&dir) {
+            Ok(entries) => entries,
+            Err(why) => {
+                let made = dir.file_name().and_then(|name| name.to_str()).and_then(|name| name.split_once('_'));
+                sessions.push(SessionInfo {
+                    id,
+                    created_utc: made.map(|(time, _)| utc_of_compact(time)).unwrap_or_default(),
+                    workdir,
+                    entries: 0,
+                    first_prompt: None,
+                    unreadable: Some(why),
+                    dir,
+                });
+                continue;
+            }
+        };
         let first_prompt = entries
             .iter()
             .filter(|entry| entry.ty == EntryType::Message && entry.data["role"] == "user")
@@ -362,13 +408,10 @@ pub fn list_sessions(sessions_root: &Path, workdir: Option<&Path>) -> Result<Vec
         sessions.push(SessionInfo {
             id,
             created_utc: entries.first().map(|entry| entry.t.clone()).unwrap_or_default(),
-            workdir: dir
-                .parent()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            workdir,
             entries: entries.len() as u64,
             first_prompt,
+            unreadable: None,
             dir,
         });
     }
