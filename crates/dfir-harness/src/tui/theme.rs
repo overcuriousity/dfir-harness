@@ -13,6 +13,12 @@ pub struct Theme {
     pub attention: Style,
     pub failure: Style,
     pub selection: Style,
+    /// Model text set as Markdown: headings, bold, italics, code, links.
+    pub heading: Style,
+    pub strong: Style,
+    pub emphasis: Style,
+    pub code: Style,
+    pub link: Style,
 }
 
 impl Theme {
@@ -28,12 +34,32 @@ impl Theme {
             attention: colour(Color::Yellow),
             failure: colour(Color::Red),
             selection: Style::new().add_modifier(Modifier::REVERSED),
+            heading: colour(Color::Cyan).add_modifier(Modifier::BOLD),
+            strong: Style::new().add_modifier(Modifier::BOLD),
+            emphasis: Style::new().add_modifier(Modifier::ITALIC),
+            // No state uses magenta, so code is not read as one.
+            code: colour(Color::Magenta),
+            link: colour(Color::Cyan).add_modifier(Modifier::UNDERLINED),
         }
     }
 
     #[cfg(test)]
-    pub fn styles(&self) -> [Style; 8] {
-        [self.plain, self.dim, self.accent, self.user, self.good, self.attention, self.failure, self.selection]
+    pub fn styles(&self) -> [Style; 13] {
+        [
+            self.plain,
+            self.dim,
+            self.accent,
+            self.user,
+            self.good,
+            self.attention,
+            self.failure,
+            self.selection,
+            self.heading,
+            self.strong,
+            self.emphasis,
+            self.code,
+            self.link,
+        ]
     }
 }
 

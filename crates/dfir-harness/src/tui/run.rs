@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::keys::{Action, OPENING};
 use super::picker::PickerKind;
 use super::state::{App, Item};
+use super::status::FRAME_TIME;
 use super::theme::Status;
 use crate::error::{CliError, Result};
 
@@ -27,6 +28,8 @@ const BATCH: usize = 512;
 pub enum UiInput {
     Key(KeyEvent),
     Paste(String),
+    /// The mouse wheel: rows to move the transcript, down when positive.
+    Scroll(i32),
     Resize,
 }
 
@@ -124,6 +127,9 @@ where
     let mut drawn: Option<Instant> = None;
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The activity mark turns while something goes on.
+    let mut turn = tokio::time::interval(FRAME_TIME);
+    turn.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let ended = loop {
         let wait = drawn.map_or(Duration::ZERO, |drawn| FRAME.saturating_sub(drawn.elapsed()));
         if dirty && wait.is_zero() {
@@ -141,6 +147,10 @@ where
                     Some(UiInput::Key(key)) => driver.app.on_key(key, Instant::now()),
                     Some(UiInput::Paste(text)) => {
                         driver.app.on_paste(text);
+                        Vec::new()
+                    }
+                    Some(UiInput::Scroll(rows)) => {
+                        driver.app.scroll(rows);
                         Vec::new()
                     }
                     Some(UiInput::Resize) => Vec::new(),
@@ -196,6 +206,10 @@ where
             }
             () = tokio::time::sleep(wait), if dirty => {}
             _ = ticker.tick(), if driver.app.counts_down() => {
+                driver.app.on_tick(Instant::now());
+                dirty = true;
+            }
+            _ = turn.tick(), if driver.app.animates() => {
                 driver.app.on_tick(Instant::now());
                 dirty = true;
             }
@@ -706,9 +720,8 @@ mod tests {
         let call = Reply::ToolCalls(vec![("exec".into(), r#"{"argv":["sh","-c","echo approved"]}"#.into())]);
         let mut ui = Ui::start(vec![call, text("it ran")]).await;
         ui.line("run it");
-        // The working directory can be long enough to wrap the row that ends in "no network".
-        let asked = ui.shows("Run a program?").await.replace("\n  ", " ");
-        assert!(asked.contains("sh -c 'echo approved'") && asked.contains("no network"), "{asked}");
+        let asked = ui.shows("Run a program?").await;
+        assert!(asked.contains("sh -c 'echo approved'") && asked.contains("network  none"), "{asked}");
         // Keys are taken once the dialog has been up for a moment.
         tokio::time::sleep(Duration::from_millis(600)).await;
         ui.key(KeyCode::Char('o'));
@@ -743,10 +756,10 @@ mod tests {
         // Keys are still taken: typing shows, and a prompt waits in the input.
         ui.line("held back");
         let frame = ui.shows("Another session is being opened").await;
-        // Only in the input row, above the status row; it did not go to the transcript.
+        // Only in the input row, above the status row and the footer; it did not go to the transcript.
         let rows: Vec<&str> = frame.lines().collect();
         assert_eq!(frame.matches("held back").count(), 1, "{frame}");
-        assert!(rows[rows.len() - 2].contains("held back"), "{frame}");
+        assert!(rows[rows.len() - 3].contains("held back"), "{frame}");
         ui.key(KeyCode::Esc);
         ui.shows("The other session was given up; this one goes on.").await;
         let dirs = ui.session_dirs();
@@ -832,7 +845,7 @@ mod tests {
     async fn a_signal_closes_and_seals_the_session() {
         let mut ui = Ui::start(vec![Reply::Stall]).await;
         ui.line("hang");
-        ui.shows("● working").await;
+        ui.shows("waiting for model").await;
         ui.stop.send(()).unwrap();
         let dir = ui.ended().await;
         assert!(closed_and_sealed(&dir), "{:?}", types(&dir));
