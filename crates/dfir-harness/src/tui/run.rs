@@ -127,7 +127,7 @@ where
     let mut drawn: Option<Instant> = None;
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // The activity mark turns while something goes on.
+    // Ten times a second, but only while the spinner shows: an idle interface wakes once a second.
     let mut turn = tokio::time::interval(FRAME_TIME);
     turn.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let ended = loop {

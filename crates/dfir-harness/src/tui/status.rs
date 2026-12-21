@@ -153,7 +153,6 @@ pub fn footer_line(place: &str, state: &State, theme: &Theme, columns: u16) -> L
     let place = if width(place) <= room {
         place.to_owned()
     } else {
-        // The end of the path, after a `…`.
         let kept: String = place
             .chars()
             .rev()

@@ -230,7 +230,6 @@ fn lines(item: &Item, theme: &Theme, known: &HashSet<String>, key: Key) -> Vec<L
                     head.push_str(" · truncated");
                 }
             }
-            // The id quiet, the tool to the fore, what it was given plain, how it went quiet again.
             let lead = [(format!("{} ", status.symbol()), status.style(theme))];
             let failed = if matches!(status, Status::Failure) { theme.failure } else { theme.dim };
             let runs = vec![

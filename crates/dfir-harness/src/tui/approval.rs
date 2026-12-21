@@ -298,7 +298,6 @@ impl App {
             buffer.set_stringn(over.x + over.width - 1, y, "│", 1, edge);
             y += 1;
         }
-        // Between the details and the choices; it tells how many rows of details are below.
         if y < bottom {
             let mut rule = format!("├{}┤", "─".repeat(span));
             if below > 0 {

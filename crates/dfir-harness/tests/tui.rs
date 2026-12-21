@@ -23,10 +23,7 @@ enum Step<'a> {
 /// Runs the binary with `args` on a terminal of script(1), does each of `steps` once the screen has shown the
 /// text before it, and returns everything the terminal was sent and the exit code. `None`: no script(1) here.
 fn on_a_terminal(env: &Env, args: &str, steps: &[(&str, Step)]) -> Option<(String, Option<i32>)> {
-    let Some(script) = ["/usr/bin/script", "/bin/script"]
-        .into_iter()
-        .find(|path| Path::new(path).exists())
-    else {
+    let Some(script) = ["/usr/bin/script", "/bin/script"].into_iter().find(|path| Path::new(path).exists()) else {
         eprintln!("SKIPPED: script(1), to run the interface on a terminal");
         return None;
     };
